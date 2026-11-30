@@ -1967,7 +1967,7 @@ function Invoke-LanguageNode([string[]]$Arguments) {
     $result = @'
 const fs = require('node:fs');
 const [command, ...args] = process.argv.slice(2);
-const read = (file) => JSON.parse(fs.readFileSync(file, 'utf8').replace(/^﻿/, ''));
+const read = (file) => JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
 const write = (file, value, indent) => fs.writeFileSync(file, JSON.stringify(value, null, indent) + (indent ? '\n' : ''));
 if (command === 'products') {
     const [stock, names, out] = args;
