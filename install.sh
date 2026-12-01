@@ -237,6 +237,7 @@ REMOTE_DATABASE='${REMOTE_DATABASE:-}'
 AIR='${AIR:-}'
 AIR_GAME_HOST='${AIR_GAME_HOST:-}'
 HOTEL_LANGUAGE='${HOTEL_LANGUAGE:-en}'
+HOTEL_THEME='${HOTEL_THEME:-dusk}'
 FURNI_LANGUAGE='${FURNI_LANGUAGE:-en}'
 EOF
     chmod 600 "$STATE_FILE"
@@ -466,6 +467,30 @@ select_air() { # select_air [saved choice]: sets AIR to yes with --with-air, PLU
 
 air_on() { [ "${AIR:-}" = yes ]; }
 
+theme_name() { # theme_name <answer>: atom, dusk or official for a number or name, nothing otherwise
+    case ${1,,} in
+        1 | atom) printf atom ;;
+        2 | dusk) printf dusk ;;
+        3 | official) printf official ;;
+    esac
+}
+
+select_theme() { # sets HOTEL_THEME from PLUSEMU_THEME or the answer, and dusk otherwise
+    if [ -n "${PLUSEMU_THEME:-}" ]; then
+        HOTEL_THEME=$(theme_name "$PLUSEMU_THEME")
+        [ -n "$HOTEL_THEME" ] || die "Unknown theme: $PLUSEMU_THEME. Choose 1 (atom), 2 (dusk) or 3 (official)."
+        return
+    fi
+    say "  Website themes: 1) Atom  2) Dusk  3) Official (looks like Habbo). You can switch later in Housekeeping."
+    local choice
+    while true; do
+        ask choice "Website theme (1, 2 or 3)" "2"
+        HOTEL_THEME=$(theme_name "$choice")
+        if [ -n "$HOTEL_THEME" ]; then return; fi
+        say "  ${yellow}Type 1, 2 or 3.${reset}"
+    done
+}
+
 select_language() { # select_language [saved choice]: sets HOTEL_LANGUAGE from --language, PLUSEMU_LANGUAGE or the saved choice, and en otherwise
     HOTEL_LANGUAGE=${LANGUAGE_OPTION:-${PLUSEMU_LANGUAGE:-${1:-en}}}
     case " $LANGUAGES " in
@@ -586,14 +611,14 @@ choose_ssh_key() { # with --setup-ssh, the key is asked first, while the owner i
 ask_questions() {
     select_guide_mode
     unset DISCORD_WEBHOOK CROWDSEC
-    AIR='' AIR_GAME_HOST='' REMOTE_DATABASE='' HOTEL_LANGUAGE='' FURNI_LANGUAGE=en
+    AIR='' AIR_GAME_HOST='' REMOTE_DATABASE='' HOTEL_LANGUAGE='' HOTEL_THEME='' FURNI_LANGUAGE=en
     say ""
     say "${bold}Welcome to the PlusEMU hotel installer!${reset}"
     say "This sets up your emulator, client and website on this server in about 10 minutes."
     say ""
 
     if [ -f "$STATE_FILE" ]; then
-        GUIDE_MODE=simple LOCAL=no AIR='' AIR_GAME_HOST='' REMOTE_DATABASE='' HOTEL_LANGUAGE='' FURNI_LANGUAGE=en
+        GUIDE_MODE=simple LOCAL=no AIR='' AIR_GAME_HOST='' REMOTE_DATABASE='' HOTEL_LANGUAGE='' HOTEL_THEME='' FURNI_LANGUAGE=en
         # An older state file has no answer for these, so the questions are asked once.
         local trace=${-//[^x]/}
         { set +x; } 2> /dev/null
@@ -626,6 +651,7 @@ ask_questions() {
     select_remote_database
     select_air
     select_language
+    select_theme
     choose_ssh_key
     if is_local; then
         # The game connects through the same nginx as the website, so the browser sees one origin.
@@ -663,6 +689,7 @@ ask_questions() {
     say "  WebSocket:  ${bold}$WS_URL${reset}"
     say "  Hotel name: ${bold}$HOTEL_NAME${reset}"
     say "  Admin:      ${bold}$ADMIN_USER${reset} ($ADMIN_EMAIL)"
+    say "  Theme:      ${bold}$HOTEL_THEME${reset}"
     if air_on; then say "  AIR client: on (players can also use HabboCustomLauncher)"; fi
     if is_local; then
         say "  Local install: only this PC can open the hotel. There is no HTTPS and no Cloudflare."
@@ -1141,6 +1168,23 @@ install_camera() {
     fi
 }
 
+atom_theme_option() { # the chosen theme for a new website; a finished website keeps the theme its owner chose in housekeeping
+    if [ "$(sql -N plus -e 'SELECT COUNT(*) FROM website_installation WHERE completed = 1' 2>/dev/null || echo 0)" = 0 ]; then
+        printf -- '--theme=%s' "${HOTEL_THEME:-dusk}"
+    fi
+}
+
+build_website_themes() { # build_website_themes <active theme>: run in the website folder
+    local theme
+    for theme in resources/themes/*/; do
+        theme=$(basename "$theme")
+        if [ "$theme" = "$1" ] || ! jq -e --arg script "build:$theme" '.scripts[$script]' package.json > /dev/null; then continue; fi
+        npm run "build:$theme" || say "      ${yellow}The $theme theme did not build, so it cannot be switched on yet. Details: $LOG${reset}"
+    done
+    # Older websites share one build folder, so the active theme builds last.
+    npm run "build:$1" || die "The $1 website theme did not build. Details: $LOG. Run the installer again to retry."
+}
+
 install_cms() {
     step "Installing the Atom CMS website"
     local cms=$HOTEL_ROOT/cms env=$HOTEL_ROOT/cms/.env
@@ -1175,7 +1219,10 @@ install_cms() {
 
     composer install --no-dev --optimize-autoloader
     npm ci --no-audit --no-fund
-    php artisan atom:install --emulator=plus --theme=dusk --no-interaction
+    local theme_option
+    theme_option=$(atom_theme_option)
+    php artisan atom:install --emulator=plus ${theme_option:+"$theme_option"} --skip-build --no-interaction
+    build_website_themes "$(sql -N plus -e "SELECT value FROM website_settings WHERE \`key\` = 'theme'")"
 
     if [ "$(sql -N plus -e 'SELECT COUNT(*) FROM website_installation WHERE completed = 1' 2>/dev/null || echo 0)" = 0 ]; then
         repair_admin_password
@@ -2651,7 +2698,7 @@ language_main() { # --language <code> on an installed hotel: switch its language
     exec >> "$LOG" 2>&1
     local trace=${-//[^x]/}
     { set +x; } 2> /dev/null
-    LOCAL=no AIR='' AIR_GAME_HOST='' REMOTE_DATABASE='' HOTEL_LANGUAGE='' FURNI_LANGUAGE=en
+    LOCAL=no AIR='' AIR_GAME_HOST='' REMOTE_DATABASE='' HOTEL_LANGUAGE='' HOTEL_THEME='' FURNI_LANGUAGE=en
     # shellcheck disable=SC1090
     . "$STATE_FILE"
     if [ -n "$trace" ]; then set -x; fi
@@ -3280,7 +3327,7 @@ cloudflare_setup() { # runs every step with CLOUDFLARE_TOKEN; on failure CLOUDFL
 }
 
 read_secret() { # read_secret <variable> <question>: a hidden answer from the terminal; fails without one
-    local answer
+    local choice
     [ "${PLUSEMU_YES:-0}" != 1 ] || return 1
     printf '  %s: ' "$2" >&3
     IFS= read -rs answer < "$TTY" 2> /dev/null || return 1
