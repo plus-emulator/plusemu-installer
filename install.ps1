@@ -553,12 +553,14 @@ function Read-Answers {
     $webhook = if ($isLocal) { '' } else { Select-DiscordWebhook '' $false }
     $script:DiscordWebhookNew = [bool]$webhook
     $air = Resolve-Air $false
+    $theme = Select-Theme
 
     Write-Host ''
     Write-Host "  Website:    $(if ($isLocal) { 'http://localhost' } else { "https://$domain" })"
     Write-Host "  WebSocket:  $ws"
     Write-Host "  Hotel name: $name"
     Write-Host "  Admin:      $user ($mail)"
+    Write-Host "  Theme:      $theme"
     if ($air) { Write-Host '  AIR client: on (players can also use HabboCustomLauncher)' }
     if ($isLocal) {
         Write-Host '  Local install: only this PC can open the hotel. There is no HTTPS and no Cloudflare.'
@@ -576,7 +578,7 @@ function Read-Answers {
     $script:state = [pscustomobject]@{
         Domain = $domain; WsUrl = $ws; HotelName = $name; AdminUser = $user; AdminEmail = $mail
         GuideMode = $selectedMode; DiscordWebhook = $webhook; Local = $isLocal; Air = $air; AirGameHost = ''
-        Language = Resolve-Language; FurniLanguage = 'en'
+        Language = Resolve-Language; FurniLanguage = 'en'; Theme = $theme
         AdminPassword = New-AdminPassword; DbPassword = New-Secret 32; DbRootPassword = New-Secret 32
     }
     $state | ConvertTo-Json | Set-Content $StateFile -Encoding UTF8
@@ -1058,6 +1060,50 @@ function Move-Folder($From, $To) {
 
 function Start-EmulatorService { Start-Service PlusEMU }
 
+function Get-ThemeName($Answer) {
+    switch ("$Answer".Trim().ToLowerInvariant()) {
+        { $_ -in '1', 'atom' } { return 'atom' }
+        { $_ -in '2', 'dusk' } { return 'dusk' }
+        { $_ -in '3', 'official' } { return 'official' }
+    }
+    return ''
+}
+
+function Select-Theme {
+    $preset = Get-Setting 'PLUSEMU_THEME' ''
+    if ($preset) {
+        $theme = Get-ThemeName $preset
+        if (-not $theme) { throw "Unknown theme: $preset. Choose 1 (atom), 2 (dusk) or 3 (official)." }
+        return $theme
+    }
+    Write-Host '  Website themes: 1) Atom  2) Dusk  3) Official (looks like Habbo). You can switch later in Housekeeping.'
+    while ($true) {
+        $theme = Get-ThemeName (Ask 'Website theme (1, 2 or 3)' '2')
+        if ($theme) { return $theme }
+        Write-Host '  Type 1, 2 or 3.' -ForegroundColor Yellow
+    }
+}
+
+# The chosen theme for a new website. A finished website keeps the theme its owner chose in housekeeping.
+function Get-AtomThemeOption {
+    $done = "$(Sql 'SELECT COUNT(*) FROM website_installation WHERE completed = 1' 'plus')".Trim()
+    if ($done -eq '1') { return @() }
+    $theme = if ("$($state.Theme)") { "$($state.Theme)" } else { 'dusk' }
+    return "--theme=$theme"
+}
+
+# Run in the website folder. Older websites share one build folder, so the active theme builds last.
+function Build-WebsiteThemes($Active) {
+    $scripts = (Get-Content package.json -Raw | ConvertFrom-Json).scripts
+    foreach ($theme in (Get-ChildItem (Join-Path 'resources' 'themes') -Directory).Name) {
+        if ($theme -eq $Active -or -not $scripts."build:$theme") { continue }
+        try { Run npm.cmd run "build:$theme" }
+        catch { Say "      The $theme theme did not build, so it cannot be switched on yet. Details: $script:Log" 'Yellow' }
+    }
+    try { Run npm.cmd run "build:$Active" }
+    catch { throw "The $Active website theme did not build. Details: $script:Log. Run the installer again to retry." }
+}
+
 function Install-Cms {
     Step 'Installing the Atom CMS website'
     $cms = Join-Path $HotelRoot 'cms'
@@ -1090,7 +1136,9 @@ function Install-Cms {
     $env:COMPOSER_ALLOW_SUPERUSER = '1'; $env:COMPOSER_NO_INTERACTION = '1'
     Run "$PhpDir\composer.bat" install --no-dev --optimize-autoloader
     Run npm.cmd ci --no-audit --no-fund
-    Run "$PhpDir\php.exe" artisan atom:install --emulator=plus --theme=dusk --no-interaction
+    $themeOption = @(Get-AtomThemeOption)
+    Run "$PhpDir\php.exe" artisan atom:install --emulator=plus @themeOption --skip-build --no-interaction
+    Build-WebsiteThemes "$(Sql "SELECT value FROM website_settings WHERE ``key`` = 'theme'" 'plus')".Trim()
 
     $done = Sql 'SELECT COUNT(*) FROM website_installation WHERE completed = 1' 'plus'
     if ("$done".Trim() -ne '1') {
