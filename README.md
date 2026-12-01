@@ -694,6 +694,7 @@ To install without questions, set the answers in environment variables:
 | `PLUSEMU_HOTEL_NAME` | Hotel name |
 | `PLUSEMU_ADMIN_USER` | Admin username (default `admin`) |
 | `PLUSEMU_ADMIN_EMAIL` | Admin email (default `admin@<domain>`, or `admin@localhost.test` for a local install) |
+| `PLUSEMU_THEME` | Website theme: `1` or `atom`, `2` or `dusk` (default), `3` or `official`. All three are built, so you can switch later in Housekeeping, under CMS settings, `theme`. |
 | `PLUSEMU_YES=1` | Skip the confirmation question |
 | `PLUSEMU_AIR=1` | Set up the [Habbo AIR client](#habbo-air-client) (the same as `--with-air` or `-WithAir`). Once on, it stays on. |
 | `PLUSEMU_LANGUAGE=<code>` | The [hotel language](#hotel-language) (the same as `--language` or `-Language`): `en`, `de`, `nl`, `fr`, `es`, `it`, `fi`, `tr` or `br`. |
