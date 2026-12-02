@@ -645,6 +645,7 @@ NGINX_TEST=ok
     [[ -f $HOTEL_ROOT/emulator/plugins/levels.dll && -d $HOTEL_ROOT/client/plugins/battlepass ]]
     [[ -d $HOTEL_ROOT/client/themes && $(stat -c %a "$HOTEL_ROOT/client/themes") == 755 ]]
     # A rerun writes the installer's client settings again and keeps the owner's plugin list and theme.
+    # shellcheck disable=SC1090
     . "$STATE_FILE"
     derive_settings
     load_installer_files
