@@ -878,19 +878,20 @@ write_client_config() { # write_client_config [dir]
     if curl -fsS -o /dev/null http://127.0.0.1:8080/api/gamedata/furnidata; then
         FURNIDATA_URL="$SITE_URL/api/gamedata/furnidata"
     fi
-    local config=${1:-$HOTEL_ROOT/client/configuration} file owner=''
-    # The owner chooses the client plugins and the theme, so a rerun keeps these two settings.
-    if [ -f "$config/ui-config.json" ]; then
-        owner=$(jq -c 'with_entries(select(.key == "plugins.enabled" or .key == "theme.active"))' "$config/ui-config.json" 2> /dev/null) || owner=''
-    fi
+    local config=${1:-$HOTEL_ROOT/client/configuration} file kept
     for file in renderer-config.json ui-config.json client-mode.json; do
+        # The owner chooses the client plugins, the theme and the form of the client language, so a rerun keeps them.
+        kept=''
+        if [ -f "$config/$file" ]; then
+            kept=$(jq -c 'with_entries(select(.key | IN("plugins.enabled", "theme.active", "base.locale")))' "$config/$file" 2> /dev/null) || kept=''
+        fi
         render "$TEMPLATES/$file" "$config/$file"
+        if [ -n "$kept" ] && ! jq -e --argjson kept "$kept" '. + $kept == .' "$config/$file" > /dev/null; then
+            jq --indent 4 --argjson kept "$kept" '. + $kept' "$config/$file" > "$config/$file.new"
+            cat "$config/$file.new" > "$config/$file"
+            rm -f "$config/$file.new"
+        fi
     done
-    if [ -n "$owner" ] && [ "$owner" != '{}' ]; then
-        jq --indent 4 --argjson owner "$owner" '. + $owner' "$config/ui-config.json" > "$config/ui-config.json.new"
-        cat "$config/ui-config.json.new" > "$config/ui-config.json"
-        rm -f "$config/ui-config.json.new"
-    fi
 }
 
 setup_database() {
@@ -2623,13 +2624,15 @@ language_product_data() { # hotel-files/language/ProductData.json: the stock pro
 }
 
 language_client_config() { # language_client_config <renderer-config.json>: the client loads the active language's texts after the stock ones
-    local file=$1 dir on='' ui=false products=false
+    local file=$1 dir on='' ui=false products=false locale
     [ -f "$file" ] || return 0
     dir=$(language_dir)
-    if [ "$(language_active)" != en ]; then on=1; fi
+    locale=$(language_active)
+    if [ "$locale" != en ]; then on=1; fi
     if [ -f "$dir/UITexts.jsonc" ]; then ui=true; fi
     if [ -f "$dir/ProductData.json" ]; then products=true; fi
-    if ! jq --arg base "$(site_url)/hotel-files/language" --arg on "$on" --argjson ui "$ui" --argjson products "$products" '
+    # Client plugins read base.locale. A regional form of the active language set by hand, such as de-AT, stays.
+    if ! jq --arg base "$(site_url)/hotel-files/language" --arg on "$on" --argjson ui "$ui" --argjson products "$products" --arg locale "$locale" '
         def ours: test("/hotel-files/language/");
         def after($pattern; $add): (reduce .[] as $url ([]; . + [$url] + (if ($url | test($pattern)) then $add else [] end))) as $list
             | if ($list | length) == length then $list + $add else $list end;
@@ -2637,7 +2640,8 @@ language_client_config() { # language_client_config <renderer-config.json>: the 
             | if $on == "1" then after("/ExternalTexts[.]json"; ["\($base)/ExternalTexts.json?t=%timestamp%"])
                 | after("/UITexts[.]jsonc"; if $ui then ["\($base)/UITexts.jsonc?t=%timestamp%"] else [] end) else . end)
         | .["productdata.url"] |= (if $on == "1" and $products then "\($base)/ProductData.json?t=%timestamp%"
-            elif (. // "" | ours) then "${gamedata.url}/ProductData.json?t=%timestamp%" else . end)' "$file" > "$file.new" 2> /dev/null; then
+            elif (. // "" | ours) then "${gamedata.url}/ProductData.json?t=%timestamp%" else . end)
+        | .["base.locale"] |= (if type == "string" and (ascii_downcase | split("-")[0] | split("_")[0]) == $locale then . else $locale end)' "$file" > "$file.new" 2> /dev/null; then
         rm -f "$file.new"
         say "      ${yellow}Kept configuration/renderer-config.json as it is: it is not plain JSON, so the client language was not set in it.${reset}"
         return 0
