@@ -835,25 +835,26 @@ function Write-ClientConfig($Dir = (Join-Path (Join-Path $HotelRoot 'client') 'c
         $furnidata = "$(Get-SiteUrl)/api/gamedata/furnidata"
     } catch { }
     $values = @{ DOMAIN = $state.Domain; SITE_URL = Get-SiteUrl; SOCKET_URL = $state.WsUrl; FURNIDATA_URL = $furnidata }
-    # The owner chooses the client plugins and the theme, so a rerun keeps these two settings.
-    $uiConfig = Join-Path $Dir 'ui-config.json'
-    $owner = @{}
-    if (Test-Path $uiConfig) {
-        try {
-            $installed = Get-Content $uiConfig -Raw -Encoding UTF8 | ConvertFrom-Json
-            foreach ($name in 'plugins.enabled', 'theme.active') {
-                if ($installed.PSObject.Properties[$name]) { $owner[$name] = $installed.$name }
-            }
-        } catch { }
-    }
     New-Item -ItemType Directory -Force -Path $Dir | Out-Null
     foreach ($file in 'renderer-config.json', 'ui-config.json', 'client-mode.json') {
-        Render (Join-Path $Templates $file) (Join-Path $Dir $file) $values
-    }
-    if ($owner.Count) {
-        $rendered = Get-Content $uiConfig -Raw -Encoding UTF8 | ConvertFrom-Json
-        foreach ($name in $owner.Keys) { $rendered | Add-Member -NotePropertyName $name -NotePropertyValue $owner[$name] -Force }
-        Write-Utf8 $uiConfig ($rendered | ConvertTo-Json -Depth 20)
+        $path = Join-Path $Dir $file
+        # The owner chooses the client plugins, the theme and the form of the client language, so a rerun keeps them.
+        $kept = @{}
+        if (Test-Path $path) {
+            try {
+                $installed = Get-Content $path -Raw -Encoding UTF8 | ConvertFrom-Json
+                foreach ($name in 'plugins.enabled', 'theme.active', 'base.locale') {
+                    if ($installed.PSObject.Properties[$name]) { $kept[$name] = $installed.$name }
+                }
+            } catch { }
+        }
+        Render (Join-Path $Templates $file) $path $values
+        if (-not $kept.Count) { continue }
+        $rendered = Get-Content $path -Raw -Encoding UTF8 | ConvertFrom-Json
+        $before = $rendered | ConvertTo-Json -Depth 20
+        foreach ($name in $kept.Keys) { Set-JsonValue $rendered $name $kept[$name] }
+        $after = $rendered | ConvertTo-Json -Depth 20
+        if ($after -cne $before) { Write-Utf8 $path $after }
     }
 }
 
@@ -2063,7 +2064,7 @@ if (command === 'products') {
     data.productdata.product = data.productdata.product.map((product) => ({ ...product, ...(translated[product.code] || {}) }));
     write(out, data, 0);
 } else if (command === 'renderer') {
-    const [file, base, on, ui, products] = args;
+    const [file, base, on, ui, products, locale] = args;
     let settings;
     try {
         const text = new TextDecoder('utf-8', { fatal: true }).decode(fs.readFileSync(file));
@@ -2088,6 +2089,9 @@ if (command === 'products') {
     settings['external.texts.url'] = texts;
     if (on === '1' && products === '1') settings['productdata.url'] = `${base}/ProductData.json?t=%timestamp%`;
     else if (ours(settings['productdata.url'])) settings['productdata.url'] = '${gamedata.url}/ProductData.json?t=%timestamp%';
+    // Client plugins read base.locale. A regional form of the active language set by hand, such as de-AT, stays.
+    const current = settings['base.locale'];
+    if (typeof current !== 'string' || current.toLowerCase().split(/[-_]/)[0] !== locale) settings['base.locale'] = locale;
     if (JSON.stringify(settings) !== before) write(file, settings, 4);
     console.log('ok');
 } else if (command === 'sql') {
@@ -2128,7 +2132,7 @@ function Set-LanguageClientConfig($File) {
     $on = if ((Get-ActiveLanguage) -ne 'en') { '1' } else { '' }
     $ui = if (Test-Path (Join-Path $dir 'UITexts.jsonc')) { '1' } else { '' }
     $products = if (Test-Path (Join-Path $dir 'ProductData.json')) { '1' } else { '' }
-    $result = Invoke-LanguageNode @('renderer', $File, "$(Get-SiteUrl)/hotel-files/language", $on, $ui, $products)
+    $result = Invoke-LanguageNode @('renderer', $File, "$(Get-SiteUrl)/hotel-files/language", $on, $ui, $products, (Get-ActiveLanguage))
     if ("$result" -eq 'invalid') {
         Say '      Kept configuration/renderer-config.json as it is: it is not plain JSON, so the client language was not set in it.' 'Yellow'
     }
