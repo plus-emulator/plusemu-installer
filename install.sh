@@ -314,6 +314,8 @@ stage_emulator() { # stage_emulator <version> <dir>: unpack the emulator release
     tar xzf "$file" --no-same-owner -C "$2"
     rm -f "$file"
     [ -x "$2/Plus Emulator" ] || die "The PlusEMU $1 download is incomplete. Nothing was changed. Try again later."
+    # The plugins folder belongs to the hotel owner, so a release never brings files into it.
+    rm -rf "${2:?}/plugins"
 }
 
 stage_client() { # stage_client <version> <dir>: unpack the client release into a new dir
@@ -330,6 +332,16 @@ stage_client() { # stage_client <version> <dir>: unpack the client release into 
     unzip -q "$file" -d "$2"
     rm -f "$file"
     [ -f "$2/index.html" ] || die "The Volt $1 download is incomplete. Nothing was changed. Try again later."
+    # The plugins and themes folders belong to the hotel owner, so a release never brings files into them.
+    rm -rf "${2:?}/plugins" "${2:?}/themes"
+}
+
+owner_folders() { # owner_folders <dir> <folder>...: creates the owner's folders that <dir> lacks, empty and readable by every service
+    local dir=$1 folder
+    shift
+    for folder in "$@"; do
+        if [ ! -d "$dir/$folder" ]; then install -d -m 755 "$dir/$folder"; fi
+    done
 }
 
 wait_for_emulator() {
@@ -817,7 +829,7 @@ install_toolchains() {
 download_releases() {
     step "Downloading PlusEMU, the Volt client and Atom CMS"
     # A re-run repairs and keeps the installed releases; `install.sh update` updates them.
-    local out=$HOTEL_ROOT/emulator client=$HOTEL_ROOT/client
+    local out=$HOTEL_ROOT/emulator client=$HOTEL_ROOT/client folder
     EMULATOR_VERSION=unknown CLIENT_VERSION=unknown ASSETS_VERSION=unknown
     # shellcheck disable=SC1090
     if [ -f "$VERSIONS_FILE" ]; then . "$VERSIONS_FILE"; fi
@@ -830,6 +842,7 @@ download_releases() {
         save_versions
         ok "PlusEMU $EMULATOR_VERSION"
     fi
+    owner_folders "$out" plugins
 
     if [ -f "$client/index.html" ]; then
         ok "Volt client (already installed)"
@@ -837,11 +850,15 @@ download_releases() {
         CLIENT_VERSION=$(release_version "$CLIENT_REPO" "$CLIENT_URL") || die "Could not find the latest Volt release. Check the server's internet connection."
         rm -rf "$client.new"
         stage_client "$CLIENT_VERSION" "$client.new"
+        for folder in plugins themes; do
+            if [ -d "$client/$folder" ]; then mv "$client/$folder" "$client.new/$folder"; fi
+        done
         rm -rf "$client"
         mv "$client.new" "$client"
         save_versions
         ok "Volt client $CLIENT_VERSION"
     fi
+    owner_folders "$client" plugins themes
 
     local atom=$ATOM_REF
     if [ "$atom" = auto ]; then
@@ -861,10 +878,19 @@ write_client_config() { # write_client_config [dir]
     if curl -fsS -o /dev/null http://127.0.0.1:8080/api/gamedata/furnidata; then
         FURNIDATA_URL="$SITE_URL/api/gamedata/furnidata"
     fi
-    local config=${1:-$HOTEL_ROOT/client/configuration} file
+    local config=${1:-$HOTEL_ROOT/client/configuration} file owner=''
+    # The owner chooses the client plugins and the theme, so a rerun keeps these two settings.
+    if [ -f "$config/ui-config.json" ]; then
+        owner=$(jq -c 'with_entries(select(.key == "plugins.enabled" or .key == "theme.active"))' "$config/ui-config.json" 2> /dev/null) || owner=''
+    fi
     for file in renderer-config.json ui-config.json client-mode.json; do
         render "$TEMPLATES/$file" "$config/$file"
     done
+    if [ -n "$owner" ] && [ "$owner" != '{}' ]; then
+        jq --indent 4 --argjson owner "$owner" '. + $owner' "$config/ui-config.json" > "$config/ui-config.json.new"
+        cat "$config/ui-config.json.new" > "$config/ui-config.json"
+        rm -f "$config/ui-config.json.new"
+    fi
 }
 
 setup_database() {
@@ -1437,6 +1463,24 @@ add_camera_route() { # adds the camera block to a site written by an older insta
     systemctl reload nginx
 }
 
+# Browsers check these client files on each load, so a changed setting, plugin or theme reaches players on their next load.
+CLIENT_FRESH_RULE='        location ~ ^/client/(index\.html|configuration/|plugins/|themes/) { expires -1; }'
+
+add_client_fresh_rule() { # gives a site written by an older installer the rule above; keeps the owner's own changes
+    local site=$NGINX_DIR/sites-available/hotel.conf previous
+    local old='        location ~ ^/client/(index\.html|configuration/) { expires -1; }'
+    [ -f "$site" ] || return 0
+    if grep -qxF -- "$CLIENT_FRESH_RULE" "$site"; then return 0; fi
+    grep -qxF -- "$old" "$site" || return 3
+    previous=$(cat "$site")
+    OLD=$old NEW=$CLIENT_FRESH_RULE awk '$0 == ENVIRON["OLD"] { $0 = ENVIRON["NEW"] } { print }' <<< "$previous" > "$site"
+    if ! nginx -t; then
+        printf '%s\n' "$previous" > "$site"
+        return 1
+    fi
+    systemctl reload nginx
+}
+
 avatar_locations() { # the nginx block that serves avatar images
     local limit='limit_req zone=plusemu_avatars burst=200 nodelay;'
     if is_local; then limit=''; fi
@@ -1723,12 +1767,12 @@ server {
 
 $ws_main
 
-    # The game client (Volt). Hashed bundles never change; config is re-read every load.
+    # The game client (Volt). Hashed bundles never change; config, plugins and themes are re-read every load.
     location /client/ {
         alias $HOTEL_ROOT/client/;
         index index.html;
         location ~ ^/client/(src/)?assets/ { expires max; }
-        location ~ ^/client/(index\.html|configuration/) { expires -1; }
+$CLIENT_FRESH_RULE
     }
     location = /client { return 301 /client/; }
     location = /ads.txt { alias $HOTEL_ROOT/client/ads.txt; }
@@ -2233,7 +2277,7 @@ EOF
 }
 
 # The plusemu-backup command. It saves what a download cannot bring back: the database,
-# the settings, the website's uploads and the hotel's texts.
+# the settings, the website's uploads, the hotel's texts and the owner's plugins and themes.
 nightly_backup() {
     local target partial free_mb database_mb path saved=() settings=()
     exec 9> "$LOCK_FILE"
@@ -2252,11 +2296,11 @@ nightly_backup() {
     partial=$target.partial
     install -d -m 700 "$partial"
     mariadb-dump --protocol=socket -uroot --single-transaction --routines --triggers --events plus | gzip > "$partial/database.sql.gz"
-    for path in emulator/Config client/configuration cms/.env cms/storage/app hotel-files/gamedata camera; do
+    for path in emulator/Config emulator/plugins client/configuration client/plugins client/themes cms/.env cms/storage/app hotel-files/gamedata camera; do
         if [ -e "$HOTEL_ROOT/$path" ]; then saved+=("$path"); fi
     done
-    # Exit code 1 only means a file changed while it was read.
-    tar -C "$HOTEL_ROOT" --warning=no-file-changed -czf "$partial/hotel.tar.gz" "${saved[@]}" || [ "$?" = 1 ]
+    # Exit code 1 only means a file changed while it was read. The staged plugin copies are the emulator's own cache.
+    tar -C "$HOTEL_ROOT" --exclude=emulator/plugins/.staging --warning=no-file-changed -czf "$partial/hotel.tar.gz" "${saved[@]}" || [ "$?" = 1 ]
     for path in "$STATE_FILE" "$VERSIONS_FILE" "$SSL_DIR"; do
         if [ -e "$path" ]; then settings+=("${path#/}"); fi
     done
@@ -2268,6 +2312,11 @@ nightly_backup() {
 }
 
 install_backup_command() {
+    write_backup_command
+    ok "Nightly backups at 04:00 in $NIGHTLY_ROOT (the newest $KEEP_NIGHTLY are kept)"
+}
+
+write_backup_command() {
     mkdir -p "$(dirname "$BACKUP_COMMAND")" "$(dirname "$BACKUP_CRON")"
     {
         echo '#!/usr/bin/env bash'
@@ -2279,7 +2328,6 @@ install_backup_command() {
     } > "$BACKUP_COMMAND"
     chmod 700 "$BACKUP_COMMAND"
     echo "0 4 * * * root $BACKUP_COMMAND >> $BACKUP_LOG 2>&1" > "$BACKUP_CRON"
-    ok "Nightly backups at 04:00 in $NIGHTLY_ROOT (the newest $KEEP_NIGHTLY are kept)"
 }
 
 # ---------------------------------------------------------------- AIR client
@@ -3513,7 +3561,8 @@ keep_emulator_files() { # keep_emulator_files <installed dir> <new dir>
     local old=$1 new=$2 defaults
     defaults=$(sed '1s/^\xEF\xBB\xBF//' "$new/Config/config.json")
     # The release's own libraries replace the old ones; the other files it lacks are the hotel's.
-    carry_over "$old" "$new" '^([^/]+\.(dll|so|pdb|json)|backups/.*)$'
+    # The emulator's backups and the owner's plugins move over after the emulator stops.
+    carry_over "$old" "$new" '^([^/]+\.(dll|so|pdb|json)|(backups|plugins)/.*)$'
     cp -a "$old/Config/." "$new/Config/"
     # Keep every installed setting and add the settings this release introduced.
     jq -s '.[0] * .[1]' <(printf '%s' "$defaults") <(sed '1s/^\xEF\xBB\xBF//' "$old/Config/config.json") > "$new/Config/config.json.new" ||
@@ -3526,7 +3575,8 @@ keep_emulator_files() { # keep_emulator_files <installed dir> <new dir>
 keep_client_files() { # keep_client_files <installed dir> <new dir>
     local old=$1 new=$2 rendered file example
     # Hashed bundles belong to one release; the other files the release lacks are the hotel's.
-    carry_over "$old" "$new" '^(src/)?assets/'
+    # The owner's plugins and themes move over as whole folders when the client is installed.
+    carry_over "$old" "$new" '^((src/)?assets|plugins|themes)/'
     rendered=$(mktemp -d)
     # The release ships the defaults of every setting it knows; the hotel's own files replace them below.
     mkdir -p "$rendered/shipped"
@@ -3762,8 +3812,24 @@ rollback_update() {
     say "  ${green}${bold}Done.${reset} To undo this, run the same command again: sudo plusemu-update --rollback"
 }
 
+refresh_installed_hotel() { # an update brings the newest web server rule and backup command to an installed hotel
+    local site=$NGINX_DIR/sites-available/hotel.conf result=0
+    add_client_fresh_rule || result=$?
+    if [ "$result" = 3 ]; then
+        say "      ${yellow}The /client/ rules in $site were changed by hand, so they were left as they are.${reset}"
+    elif [ "$result" != 0 ]; then
+        say "      ${yellow}Could not add a rule to $site. Nothing was changed there. See $LOG${reset}"
+    fi
+    if [ "$result" != 0 ]; then
+        say "      ${yellow}Players get changed plugin and theme files only when their browser asks again. Add this line to the /client/ block:${reset}"
+        say "      ${yellow}$CLIENT_FRESH_RULE${reset}"
+        say "      ${yellow}Then reload nginx: sudo nginx -t && sudo systemctl reload nginx${reset}"
+    fi
+    if [ -f "$BACKUP_COMMAND" ]; then write_backup_command; fi
+}
+
 update_main() {
-    local check=0 rollback=0 assets_only=0 arg latest_emulator latest_client latest_assets
+    local check=0 rollback=0 assets_only=0 arg folder latest_emulator latest_client latest_assets
     local update_emulator=0 update_client=0 update_assets=0
     while [ "$#" -gt 0 ]; do
         arg=$1
@@ -3859,7 +3925,10 @@ update_main() {
     fi
     if [ "$update_emulator" = 0 ] && [ "$update_client" = 0 ] && [ "$update_assets" = 0 ]; then
         say ""
-        if [ "$check" = 0 ]; then use_current_habbicons "$HOTEL_ROOT/client"; fi
+        if [ "$check" = 0 ]; then
+            use_current_habbicons "$HOTEL_ROOT/client"
+            refresh_installed_hotel
+        fi
         say "  ${green}Everything is up to date.${reset}"
         return
     fi
@@ -3918,7 +3987,11 @@ update_main() {
 
     step "Installing the new versions"
     if [ "$update_emulator" = 1 ]; then
-        if [ -d "$HOTEL_ROOT/emulator/backups" ]; then mv "$HOTEL_ROOT/emulator/backups" "$WORK/emulator/backups"; fi
+        for folder in backups plugins; do
+            if [ -d "$HOTEL_ROOT/emulator/$folder" ]; then mv "$HOTEL_ROOT/emulator/$folder" "$WORK/emulator/$folder"; fi
+        done
+        owner_folders "$WORK/emulator" plugins
+        chown plusemu:plusemu "$WORK/emulator/plugins"
         mv "$HOTEL_ROOT/emulator" "$WORK/emulator.old"
         mv "$WORK/emulator" "$HOTEL_ROOT/emulator"
         RESTORE_DATABASE=1
@@ -3926,6 +3999,10 @@ update_main() {
         ok "PlusEMU $latest_emulator installed and the database updated"
     fi
     if [ "$update_client" = 1 ]; then
+        for folder in plugins themes; do
+            if [ -d "$HOTEL_ROOT/client/$folder" ]; then mv "$HOTEL_ROOT/client/$folder" "$WORK/client/$folder"; fi
+        done
+        owner_folders "$WORK/client" plugins themes
         mv "$HOTEL_ROOT/client" "$WORK/client.old"
         mv "$WORK/client" "$HOTEL_ROOT/client"
         ok "Volt $latest_client installed"
@@ -3963,6 +4040,7 @@ update_main() {
     save_versions
     prune_snapshots
     install_update_command
+    refresh_installed_hotel
 
     say ""
     say "${green}${bold}✓ Your hotel is up to date.${reset}"
