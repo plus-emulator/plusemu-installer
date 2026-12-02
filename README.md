@@ -338,7 +338,7 @@ An unattended run takes the key from `PLUSEMU_SSH_KEY`. With `PLUSEMU_YES=1` it 
 Every night at 04:00 server time, the installer's backup saves what a download cannot bring back. It keeps the newest 7 backups, each in its own folder named by its time (UTC):
 
 - `database.sql.gz`: the whole `plus` database.
-- `hotel.tar.gz`: the emulator's `Config` folder, the client's `configuration` folder, the website's `.env` file and uploads (`cms/storage/app`), the hotel's texts (`hotel-files/gamedata`) and the camera photos (`camera`).
+- `hotel.tar.gz`: the emulator's `Config` folder, the client's `configuration` folder, your [plugins and themes](#plugins-and-themes) (`emulator/plugins` without the emulator's staged copies in `.staging`, `client/plugins` and `client/themes`), the website's `.env` file and uploads (`cms/storage/app`), the hotel's texts (`hotel-files/gamedata`) and the camera photos (`camera`).
 - `settings.tar.gz`: the saved answers, passwords and versions. On Linux also the HTTPS certificate in `/etc/ssl/plusemu`. On Windows the certificate stays in the Windows certificate store; export it yourself if you need a copy.
 
 The backup leaves out what the installer or `plusemu-update` downloads again: the emulator and client programs and the stock hotel files. Furniture, clothes or badges that you added to `hotel-files` yourself are not in the backup, so keep your own copy of them. When an update is running, the backup waits for it. When the disk has less than 2 GB free plus the size of the database, it makes no backup and writes the reason in the backup log. The update backups (newest 3) stay separate.
@@ -354,6 +354,38 @@ sudo systemctl start plusemu
 ```
 
 To get files back, unpack the file you need from `hotel.tar.gz`, for example `sudo tar -xzf /var/backups/plusemu/nightly/<time>/hotel.tar.gz -C /var/www/hotel emulator/Config`.
+
+To get your plugins and themes back, stop the emulator, unpack the three folders and start it again. On Linux:
+
+```bash
+sudo systemctl stop plusemu
+sudo tar -xzf /var/backups/plusemu/nightly/<time>/hotel.tar.gz -C /var/www/hotel emulator/plugins client/plugins client/themes
+sudo systemctl start plusemu
+```
+
+On Windows, in Administrator PowerShell:
+
+```powershell
+Stop-Service PlusEMU
+tar -xzf C:\ProgramData\PlusEMU\backups\nightly\<time>\hotel.tar.gz -C C:\Hotel emulator/plugins client/plugins client/themes
+Start-Service PlusEMU
+```
+
+Players get the restored client plugins and themes when they load the hotel page again.
+
+## Plugins and themes
+
+Three folders belong to you. The installer creates them empty, an update never changes them, and the [nightly backup](#nightly-backups) holds them:
+
+| Folder | What goes in it |
+|---|---|
+| `emulator/plugins` | Server plugins: a DLL file, or a folder with the DLL and the DLLs it needs. The emulator keeps plugin data in `.data` and copies of the running plugins in `.staging`. |
+| `client/plugins` | Client plugins of Volt: one folder per plugin, with its `plugin.json`. |
+| `client/themes` | Themes of Volt: one folder per theme, with its `theme.json`. |
+
+In `client/configuration/ui-config.json`, `plugins.enabled` lists the client plugins that Volt loads, and `theme.active` names the theme. For example `"plugins.enabled": ["battlepass"]` and `"theme.active": "neon"`. A rerun of the installer and every update keep these two settings.
+
+The web server makes browsers check the files in `client/plugins` and `client/themes` on each load, so a changed file reaches players when they load the hotel page again. An installed hotel gets this rule with its next `plusemu-update` or installer run. On Linux, when you changed the `/client/` rules in `/etc/nginx/sites-available/hotel.conf` yourself, the update leaves them alone and shows the line to add.
 
 ## Health check and Discord alerts
 
@@ -508,6 +540,7 @@ plusemu-update -Language de
 
 **What it sets up**
 - Downloads the language pack list from `https://assets.plusemu.dev/language/<code>.json`, then the pack. It checks the pack's SHA-256 and unpacks it into `hotel-files/language/`. When a download fails, a hotel that already has the pack keeps it; otherwise the client stays English until the next try.
+- Sets `base.locale` in `configuration/renderer-config.json` to the language code, for example `de`. Client plugins load their texts in this language. A regional form of the same language that you set by hand, for example `de-AT`, stays. Another value is replaced, because older installers wrote `en` on every hotel. A rerun and `plusemu-update` keep the value.
 - Volt loads the pack's `ExternalTexts.json` right after the stock one, and its `UITexts.jsonc` right after the stock one, in `configuration/renderer-config.json`. The hotel's own text files (for example `hotel-texts.json`) still load later, so they still win. Volt has its own interface texts for `de`, `nl`, `fr`, `es` and `it`; the other languages keep Volt's English interface texts.
 - Builds `hotel-files/language/ProductData.json`: every stock product, with the name and description from the pack. Volt and the AIR client load this file.
 - The AIR client (with `--with-air`) gets the pack's texts after its other texts in `Config/config.json`.
@@ -565,6 +598,8 @@ plusemu-update
 - Installs the new versions and runs the database migrations.
 - Installs the newest hotel files pack (furniture, clothing, effects, badges, texts, icons, sounds, about 550 MB) whenever it changed, so the hotel never misses stock content. Files you added to `hotel-files` stay. The emulator's clothing data (`Config/figuredata.xml`) is replaced by the release's one that matches the pack.
 - Keeps your `Config/` and `configuration/` files and anything you added. New settings are added, your own values stay.
+- Keeps your [plugins and themes](#plugins-and-themes) as they are: `emulator/plugins`, `client/plugins` and `client/themes`. A release never brings files into these folders.
+- Sets the web server rules and the nightly backup command to the newest version, also when nothing needs an update.
 - Sets up the camera when the new emulator release has it (see [Camera on an installed hotel](#camera-on-an-installed-hotel)).
 - With the [AIR client](#habbo-air-client) on: installs the newest AIR texts and client version, and keeps the handshake key.
 - With a [hotel language](#hotel-language) other than English: installs the newest language pack and keeps the hotel in that language.
