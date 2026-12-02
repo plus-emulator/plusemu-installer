@@ -347,6 +347,9 @@ function Expand-EmulatorRelease($Version, $Dir) {
     Expand-Archive $file $Dir -Force
     Remove-Item $file
     if (-not (Test-Path (Join-Path $Dir 'Plus Emulator.exe'))) { throw "The PlusEMU $Version download is incomplete. Nothing was changed. Try again later." }
+    # The plugins folder belongs to the hotel owner, so a release never brings files into it.
+    $plugins = Join-Path $Dir 'plugins'
+    if (Test-Path $plugins) { Remove-Item $plugins -Recurse -Force }
     # Older releases ignore unknown arguments and would start the hotel.
     if (Test-Path (Join-Path $Dir 'check-runtime.cmd')) {
         try { Run (Join-Path $Dir 'Plus Emulator.exe') --check-runtime }
@@ -367,6 +370,16 @@ function Expand-ClientRelease($Version, $Dir) {
     Expand-Archive $file $Dir -Force
     Remove-Item $file
     if (-not (Test-Path (Join-Path $Dir 'index.html'))) { throw "The Volt $Version download is incomplete. Nothing was changed. Try again later." }
+    # The plugins and themes folders belong to the hotel owner, so a release never brings files into them.
+    foreach ($folder in 'plugins', 'themes') {
+        $path = Join-Path $Dir $folder
+        if (Test-Path $path) { Remove-Item $path -Recurse -Force }
+    }
+}
+
+# Creates the owner's folders that $Dir lacks, empty. They get the rights of the folder they are in.
+function Add-OwnerFolders($Dir, [string[]]$Folders) {
+    foreach ($folder in $Folders) { New-Item -ItemType Directory -Force -Path (Join-Path $Dir $folder) | Out-Null }
 }
 
 function Write-UpdateCommand {
@@ -759,7 +772,7 @@ function Install-Database {
 function Get-EmulatorRelease {
     Read-Versions
     $out = Join-Path $HotelRoot 'emulator'
-    if (Test-Path (Join-Path $out 'Plus Emulator.exe')) { return }
+    if (Test-Path (Join-Path $out 'Plus Emulator.exe')) { Add-OwnerFolders $out 'plugins'; return }
     $version = Get-ReleaseVersion $EmulatorRepo $EmulatorUrl
     if (-not $version) { throw "Could not find the latest PlusEMU release. Check the server's internet connection." }
     $staged = Join-Path $HotelRoot ".emulator-$([guid]::NewGuid())"
@@ -772,6 +785,7 @@ function Get-EmulatorRelease {
     }
     $script:Versions.EmulatorVersion = $version
     Save-Versions
+    Add-OwnerFolders $out 'plugins'
     Ok "PlusEMU $version"
 }
 
@@ -787,12 +801,17 @@ function Get-Releases {
         $staged = "$client.new"
         if (Test-Path $staged) { Remove-Item $staged -Recurse -Force }
         Expand-ClientRelease $version $staged
+        foreach ($folder in 'plugins', 'themes') {
+            $path = Join-Path $client $folder
+            if (Test-Path $path) { Move-Item $path (Join-Path $staged $folder) }
+        }
         if (Test-Path $client) { Remove-Item $client -Recurse -Force }
         Move-Item $staged $client
         $script:Versions.ClientVersion = $version
         Save-Versions
         Ok "Volt client $version"
     }
+    Add-OwnerFolders $client 'plugins', 'themes'
 
     $atom = $AtomRef
     if ($atom -eq 'auto') {
@@ -816,9 +835,25 @@ function Write-ClientConfig($Dir = (Join-Path (Join-Path $HotelRoot 'client') 'c
         $furnidata = "$(Get-SiteUrl)/api/gamedata/furnidata"
     } catch { }
     $values = @{ DOMAIN = $state.Domain; SITE_URL = Get-SiteUrl; SOCKET_URL = $state.WsUrl; FURNIDATA_URL = $furnidata }
+    # The owner chooses the client plugins and the theme, so a rerun keeps these two settings.
+    $uiConfig = Join-Path $Dir 'ui-config.json'
+    $owner = @{}
+    if (Test-Path $uiConfig) {
+        try {
+            $installed = Get-Content $uiConfig -Raw -Encoding UTF8 | ConvertFrom-Json
+            foreach ($name in 'plugins.enabled', 'theme.active') {
+                if ($installed.PSObject.Properties[$name]) { $owner[$name] = $installed.$name }
+            }
+        } catch { }
+    }
     New-Item -ItemType Directory -Force -Path $Dir | Out-Null
     foreach ($file in 'renderer-config.json', 'ui-config.json', 'client-mode.json') {
         Render (Join-Path $Templates $file) (Join-Path $Dir $file) $values
+    }
+    if ($owner.Count) {
+        $rendered = Get-Content $uiConfig -Raw -Encoding UTF8 | ConvertFrom-Json
+        foreach ($name in $owner.Keys) { $rendered | Add-Member -NotePropertyName $name -NotePropertyValue $owner[$name] -Force }
+        Write-Utf8 $uiConfig ($rendered | ConvertTo-Json -Depth 20)
     }
 }
 
@@ -1525,9 +1560,10 @@ function Invoke-NightlyBackup {
         $zip = New-Object IO.Compression.GZipStream($out, [IO.Compression.CompressionMode]::Compress)
         try { $in.CopyTo($zip) } finally { $zip.Dispose(); $out.Dispose(); $in.Dispose() }
         Remove-Item $sql
-        $files = @('emulator/Config', 'client/configuration', 'cms/.env', 'cms/storage/app', 'hotel-files/gamedata', 'camera') | Where-Object { Test-Path (Join-Path $HotelRoot $_) }
-        # Exit code 1 only means a file changed while it was read.
-        $code = Invoke-Tar (@('-C', $HotelRoot, '-czf', (Join-Path $partial 'hotel.tar.gz')) + $files)
+        $files = @('emulator/Config', 'emulator/plugins', 'client/configuration', 'client/plugins', 'client/themes', 'cms/.env', 'cms/storage/app', 'hotel-files/gamedata', 'camera') |
+            Where-Object { Test-Path (Join-Path $HotelRoot $_) }
+        # Exit code 1 only means a file changed while it was read. The staged plugin copies are the emulator's own cache.
+        $code = Invoke-Tar (@('-C', $HotelRoot, '--exclude=emulator/plugins/.staging', '-czf', (Join-Path $partial 'hotel.tar.gz')) + $files)
         if ($code -notin 0, 1) { throw "Backing up the hotel files failed (tar exit code $code)." }
         $settings = @('hotel.json', 'versions.json') | Where-Object { Test-Path (Join-Path $StateDir $_) }
         if ((Invoke-Tar (@('-C', $StateDir, '-czf', (Join-Path $partial 'settings.tar.gz')) + $settings)) -ne 0) { throw 'Backing up the settings failed.' }
@@ -1543,6 +1579,14 @@ function Invoke-NightlyBackup {
 
 # Writes plusemu-backup.ps1 from the installer's own functions and runs it every night at 04:00.
 function Write-BackupCommand {
+    Write-BackupScript
+    $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$BackupScript`""
+    $trigger = New-ScheduledTaskTrigger -Daily -At '04:00'
+    Register-ScheduledTask -TaskName 'PlusEMU nightly backup' -Action $action -Trigger $trigger -User 'SYSTEM' -RunLevel Highest -Force | Out-Null
+    Ok "Nightly backups at 04:00 in $NightlyRoot (the newest $KeepNightly are kept)"
+}
+
+function Write-BackupScript {
     $text = "# Installed by the PlusEMU installer. The `"PlusEMU nightly backup`" task runs this every night at 04:00.`r`n"
     $text += "`$ErrorActionPreference = 'Stop'`r`n"
     foreach ($name in 'HotelRoot', 'StateDir', 'StateFile', 'NightlyRoot', 'LockFile', 'KeepNightly', 'BackupLockWait') {
@@ -1554,10 +1598,6 @@ function Write-BackupCommand {
     }
     $text += "try { Invoke-NightlyBackup } catch { Write-Log `"`$(Get-Date -Format s) Backup failed: `$_`"; exit 1 }`r`n"
     Write-Utf8 $BackupScript $text
-    $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$BackupScript`""
-    $trigger = New-ScheduledTaskTrigger -Daily -At '04:00'
-    Register-ScheduledTask -TaskName 'PlusEMU nightly backup' -Action $action -Trigger $trigger -User 'SYSTEM' -RunLevel Highest -Force | Out-Null
-    Ok "Nightly backups at 04:00 in $NightlyRoot (the newest $KeepNightly are kept)"
 }
 
 function Protect-Server {
@@ -2940,7 +2980,8 @@ function Copy-EmulatorSettings($Old, $New) {
     $newConfig = Join-Path $New 'Config'
     $defaults = Get-Content (Join-Path $newConfig 'config.json') -Raw -Encoding UTF8 | ConvertFrom-Json
     # The release's own libraries replace the old ones; the other files it lacks are the hotel's.
-    Copy-MissingFiles $Old $New '^([^/]+\.(dll|so|pdb|json)|backups/.*)$'
+    # The emulator's backups and the owner's plugins move over after the emulator stops.
+    Copy-MissingFiles $Old $New '^([^/]+\.(dll|so|pdb|json)|(backups|plugins)/.*)$'
     if (Test-Path $oldConfig) { Copy-Item -Path (Join-Path $oldConfig '*') -Destination $newConfig -Recurse -Force }
     try { $installed = Get-Content (Join-Path $oldConfig 'config.json') -Raw -Encoding UTF8 | ConvertFrom-Json }
     catch { throw "Could not read $(Join-Path $oldConfig 'config.json'). Fix the file, then run the update again. Nothing was changed." }
@@ -2952,7 +2993,8 @@ function Copy-EmulatorSettings($Old, $New) {
 
 function Copy-ClientSettings($Old, $New) {
     # Hashed bundles belong to one release; the other files the release lacks are the hotel's.
-    Copy-MissingFiles $Old $New '^(src/)?assets/'
+    # The owner's plugins and themes move over as whole folders when the client is installed.
+    Copy-MissingFiles $Old $New '^((src/)?assets|plugins|themes)/'
     $oldConfig = Join-Path $Old 'configuration'
     $newConfig = Join-Path $New 'configuration'
     New-Item -ItemType Directory -Force -Path $newConfig | Out-Null
@@ -3273,7 +3315,10 @@ function Update-Hotel([switch]$Check) {
     else { Say "  Hotel files:        $($installed.AssetsVersion) (up to date)" }
     if (-not $updateEmulator -and -not $updateClient -and -not $updateAssets) {
         Say ''
-        if (-not $Check) { Use-CurrentHabbicons (Join-Path $HotelRoot 'client') }
+        if (-not $Check) {
+            Use-CurrentHabbicons (Join-Path $HotelRoot 'client')
+            if (Test-Path $BackupScript) { Write-BackupScript }
+        }
         Say '  Everything is up to date.' 'Green'
         return
     }
@@ -3339,15 +3384,24 @@ function Update-Hotel([switch]$Check) {
         $oldEmulator = Join-Path $script:Work 'emulator.old'
         Move-Folder $emulator $oldEmulator
         Move-Item $newEmulator $emulator
-        $backups = Join-Path $oldEmulator 'backups'
-        if (Test-Path $backups) { Move-Item $backups (Join-Path $emulator 'backups') }
+        foreach ($folder in 'backups', 'plugins') {
+            $path = Join-Path $oldEmulator $folder
+            if (Test-Path $path) { Move-Item $path (Join-Path $emulator $folder) }
+        }
+        Add-OwnerFolders $emulator 'plugins'
         $script:RestoreDatabase = $true
         Invoke-Migration $emulator
         Ok "PlusEMU $latestEmulator installed and the database updated"
     }
     if ($updateClient) {
-        Move-Folder $client (Join-Path $script:Work 'client.old')
+        $oldClient = Join-Path $script:Work 'client.old'
+        Move-Folder $client $oldClient
         Move-Item $newClient $client
+        foreach ($folder in 'plugins', 'themes') {
+            $path = Join-Path $oldClient $folder
+            if (Test-Path $path) { Move-Item $path (Join-Path $client $folder) }
+        }
+        Add-OwnerFolders $client 'plugins', 'themes'
         Ok "Volt $latestClient installed"
     }
     if ($updateAssets) {
@@ -3390,6 +3444,7 @@ function Update-Hotel([switch]$Check) {
     Save-Versions
     Remove-OldSnapshots
     Write-UpdateCommand
+    if (Test-Path $BackupScript) { Write-BackupScript }
 
     Say ''
     Say 'Your hotel is up to date.' 'Green'
