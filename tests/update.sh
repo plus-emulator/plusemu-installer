@@ -565,7 +565,7 @@ printf '{"id": "battlepass"}\n' > "$client/plugins/battlepass/plugin.json"
 printf 'my builder\n' > "$client/plugins/room-builder.js"
 printf '{"id": "neon"}\n' > "$client/themes/neon/theme.json"
 ui=$client/configuration/ui-config.json
-jq '. + {"plugins.enabled": ["battlepass"], "theme.active": "neon"}' "$ui" > "$TEST_DIR/ui" && cat "$TEST_DIR/ui" > "$ui"
+jq '. + {"plugins.enabled": ["battlepass"], "theme.active": "neon", "theme.choices": ["liquid-glass", "neon"]}' "$ui" > "$TEST_DIR/ui" && cat "$TEST_DIR/ui" > "$ui"
 jq '."base.locale" = "en-GB"' "$renderer" > "$TEST_DIR/renderer" && cat "$TEST_DIR/renderer" > "$renderer"
 mkdir -p "$TEST_DIR/owner/emulator" "$TEST_DIR/owner/client"
 cp -a "$emulator/plugins" "$TEST_DIR/owner/emulator/"
@@ -587,6 +587,7 @@ diff -r "$TEST_DIR/owner/emulator/plugins" "$emulator/plugins"
 diff -r "$TEST_DIR/owner/client/plugins" "$client/plugins"
 diff -r "$TEST_DIR/owner/client/themes" "$client/themes"
 [[ $(jq -c '."plugins.enabled"' "$ui") == '["battlepass"]' && $(jq -r '."theme.active"' "$ui") == neon ]]
+[[ $(jq -c '."theme.choices"' "$ui") == '["liquid-glass","neon"]' ]]
 # The update keeps a client language set by hand.
 [[ $(jq -r '."base.locale"' "$renderer") == en-GB ]]
 # The update brings the newest rules: the web server checks plugin and theme files on each load, and the nightly backup holds them.
@@ -654,10 +655,11 @@ NGINX_TEST=ok
     write_client_config "$TEST_DIR/stock-config"
     write_client_config
     cmp "$config/ui-config.json" "$TEST_DIR/stock-config/ui-config.json"
-    jq '. + {"plugins.enabled": ["battlepass", "clock"], "theme.active": "neon"}' "$config/ui-config.json" > "$TEST_DIR/ui" && cat "$TEST_DIR/ui" > "$config/ui-config.json"
+    jq '. + {"plugins.enabled": ["battlepass", "clock"], "theme.active": "neon", "theme.choices": ["neon"]}' "$config/ui-config.json" > "$TEST_DIR/ui" && cat "$TEST_DIR/ui" > "$config/ui-config.json"
     write_client_config
     [[ $(jq -c '."plugins.enabled"' "$config/ui-config.json") == '["battlepass","clock"]' && $(jq -r '."theme.active"' "$config/ui-config.json") == neon ]]
-    [[ $(jq -S 'del(."plugins.enabled", ."theme.active")' "$config/ui-config.json") == "$(jq -S . "$TEST_DIR/stock-config/ui-config.json")" ]]
+    [[ $(jq -c '."theme.choices"' "$config/ui-config.json") == '["neon"]' ]]
+    [[ $(jq -S 'del(."plugins.enabled", ."theme.active", ."theme.choices")' "$config/ui-config.json") == "$(jq -S . "$TEST_DIR/stock-config/ui-config.json")" ]]
     # It keeps the client language too, also a form set by hand. The language step that follows sets it when the language changed.
     cmp "$config/renderer-config.json" "$TEST_DIR/stock-config/renderer-config.json"
     jq '."base.locale" = "de-AT"' "$config/renderer-config.json" > "$TEST_DIR/renderer" && cat "$TEST_DIR/renderer" > "$config/renderer-config.json"

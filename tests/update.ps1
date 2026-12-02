@@ -594,6 +594,7 @@ try {
     $ui = Get-Json $uiFile
     $ui | Add-Member -NotePropertyName 'plugins.enabled' -NotePropertyValue @('battlepass') -Force
     $ui | Add-Member -NotePropertyName 'theme.active' -NotePropertyValue 'neon' -Force
+    $ui | Add-Member -NotePropertyName 'theme.choices' -NotePropertyValue @('liquid-glass', 'neon') -Force
     Write-Utf8 $uiFile ($ui | ConvertTo-Json -Depth 20)
     $settings = Get-Json $rendererFile
     $settings | Add-Member -NotePropertyName 'base.locale' -NotePropertyValue 'en-GB' -Force
@@ -622,6 +623,7 @@ try {
     }
     $ui = Get-Json $uiFile
     Assert ((@($ui.'plugins.enabled') -join ',') -eq 'battlepass' -and $ui.'theme.active' -eq 'neon') "The plugin list or the theme was lost: $(Get-Content $uiFile -Raw)"
+    Assert ((@($ui.'theme.choices') -join ',') -eq 'liquid-glass,neon') "The list of themes that players can pick was lost: $(Get-Content $uiFile -Raw)"
     Assert ((Get-Json $rendererFile).'base.locale' -eq 'en-GB') 'The update replaced a client language set by hand'
     # The update brings the newest backup command, which holds the plugins and themes. -Check leaves it alone.
     Assert ((Get-Content $BackupScript -Raw).Contains('client/themes')) 'The update did not bring the newest backup command'
@@ -662,11 +664,13 @@ try {
         $ui = Get-Json (Join-Path $config 'ui-config.json')
         $ui | Add-Member -NotePropertyName 'plugins.enabled' -NotePropertyValue @('battlepass', 'clock') -Force
         $ui | Add-Member -NotePropertyName 'theme.active' -NotePropertyValue 'neon' -Force
+        $ui | Add-Member -NotePropertyName 'theme.choices' -NotePropertyValue @('neon') -Force
         Write-Utf8 (Join-Path $config 'ui-config.json') ($ui | ConvertTo-Json -Depth 20)
         Write-ClientConfig $config
         $ui = Get-Json (Join-Path $config 'ui-config.json')
         Assert ((@($ui.'plugins.enabled') -join ',') -eq 'battlepass,clock' -and $ui.'theme.active' -eq 'neon') "A rerun lost the plugin list or the theme: $(Get-Content (Join-Path $config 'ui-config.json') -Raw)"
-        $ui.PSObject.Properties.Remove('plugins.enabled'); $ui.PSObject.Properties.Remove('theme.active')
+        Assert ((@($ui.'theme.choices') -join ',') -eq 'neon') "A rerun lost the list of themes that players can pick: $(Get-Content (Join-Path $config 'ui-config.json') -Raw)"
+        $ui.PSObject.Properties.Remove('plugins.enabled'); $ui.PSObject.Properties.Remove('theme.active'); $ui.PSObject.Properties.Remove('theme.choices')
         Assert (($ui | ConvertTo-Json -Depth 20) -ceq ((Get-Json (Join-Path $stock 'ui-config.json')) | ConvertTo-Json -Depth 20)) 'A rerun did not write the installer''s client settings'
         # It keeps the client language too, also a form set by hand. The language step that follows sets it when the language changed.
         $rendererConfig = Join-Path $config 'renderer-config.json'
