@@ -72,7 +72,8 @@ cat > "$renderer" <<'EOF'
         "${gamedata.url}/hotel-texts.json?t=%timestamp%"
     ],
     "productdata.url": "${gamedata.url}/ProductData.json?t=%timestamp%",
-    "furni.rotation.bounce.height": 0.0625
+    "furni.rotation.bounce.height": 0.0625,
+    "base.locale": "en"
 }
 EOF
 stock_renderer=$(< "$renderer")
@@ -142,6 +143,8 @@ grep -q 'German language pack downloaded and checked' "$TEST_DIR/terminal"
 [ "$(renderer_value '."external.texts.url" | join(",")')" = '${gamedata.url}/ExternalTexts.json?t=%timestamp%,https://example.com/hotel-files/language/ExternalTexts.json?t=%timestamp%,${gamedata.url}/UITexts.jsonc?t=%timestamp%,https://example.com/hotel-files/language/UITexts.jsonc?t=%timestamp%,${gamedata.url}/hotel-texts.json?t=%timestamp%' ]
 [ "$(renderer_value '."productdata.url"')" = 'https://example.com/hotel-files/language/ProductData.json?t=%timestamp%' ]
 grep -q '"furni.rotation.bounce.height": 0.0625' "$renderer"
+# Client plugins load their texts in the client's language.
+[ "$(renderer_value '."base.locale"')" = de ]
 # The products keep every stock entry and field, with the German names where the pack has them.
 [ "$(jq -c '.productdata.product' "$files/language/ProductData.json")" = '[{"code":"shelves_norja","name":"Beiges Regal","description":"Für Bücher.","extra":1},{"code":"chair","name":"Chair","description":"Sit."},{"code":25,"name":"Schulset","description":"Blau."}]' ]
 # The AIR client gets the German texts last and the German products; its other settings stay.
@@ -161,7 +164,8 @@ grep -q 'Furniture names are now German' "$TEST_DIR/terminal"
 # The running emulator restarts to read its new settings.
 grep -q 'systemctl restart plusemu' "$TEST_DIR/calls"
 
-# A second run changes nothing: no names written again, no restart, no website rebuild.
+# A second run changes nothing: no names written again, no restart, no website rebuild. A regional form of the language set by hand stays.
+jq --indent 4 '."base.locale" = "de-AT"' "$renderer" > "$TEST_DIR/renderer" && cat "$TEST_DIR/renderer" > "$renderer"
 renderer_after=$(< "$renderer") config_after=$(< "$config")
 : > "$TEST_DIR/calls"
 language_apply 1
@@ -190,6 +194,7 @@ rm -rf "$files/language"
 : > "$TEST_DIR/terminal"
 language_apply 1
 grep -q 'stays English for now. Try again later: sudo plusemu-update --language de' "$TEST_DIR/terminal"
+[ "$(renderer_value '."base.locale"')" = en ]
 [ "$(renderer_value '."productdata.url"')" = '${gamedata.url}/ProductData.json?t=%timestamp%' ]
 [ "$(config_value .AirClient.ProductDataFile)" = "$files/gamedata/ProductData.json" ]
 # The furniture names follow what the client shows, so they go back to English.
