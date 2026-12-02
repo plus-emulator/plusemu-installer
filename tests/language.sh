@@ -129,9 +129,14 @@ fetch_language_pack && exit 1
 
 # ---------------------------------------------------------------- switching to German
 
+ui=$HOTEL_ROOT/client/configuration/ui-config.json
+printf '{"hotel.name": "Mine", "plugins.enabled": ["battlepass"], "theme.active": "neon"}\n' > "$ui"
+stock_ui=$(< "$ui")
 publish de Hallo
 : > "$TEST_DIR/calls"
 language_apply 1
+# The owner's plugin list and theme stay.
+[ "$(< "$ui")" = "$stock_ui" ]
 grep -q 'German language pack downloaded and checked' "$TEST_DIR/terminal"
 # The client loads the German texts right after the stock ones, so the hotel's own texts still win.
 [ "$(renderer_value '."external.texts.url" | join(",")')" = '${gamedata.url}/ExternalTexts.json?t=%timestamp%,https://example.com/hotel-files/language/ExternalTexts.json?t=%timestamp%,${gamedata.url}/UITexts.jsonc?t=%timestamp%,https://example.com/hotel-files/language/UITexts.jsonc?t=%timestamp%,${gamedata.url}/hotel-texts.json?t=%timestamp%' ]
@@ -202,6 +207,7 @@ save_state
 : > "$TEST_DIR/calls"
 language_apply 1
 [ ! -e "$files/language" ]
+[ "$(< "$ui")" = "$stock_ui" ]
 [ "$(jq -S . "$renderer")" = "$(jq -S . <<< "$stock_renderer")" ]
 [ "$(jq -S . "$config")" = "$(jq -S . <<< "$stock_config")" ]
 grep -qx 'APP_LOCALE="en"' "$HOTEL_ROOT/cms/.env"

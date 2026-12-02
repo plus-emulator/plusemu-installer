@@ -52,6 +52,8 @@ expect_site '    location ~ "^/camera/(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-
 expect_site "        root $HOTEL_ROOT;"
 expect_site '        try_files $uri =404;'
 expect_site '    location /camera/ { return 404; }'
+# Browsers check the client's start page, settings, plugins and themes on each load, so a changed file reaches players on the next load.
+expect_site '        location ~ ^/client/(index\.html|configuration/|plugins/|themes/) { expires -1; }'
 # Avatar images come from the avatar folder; a missing one is drawn by the camera service.
 expect_site '    location /avatars/ {'
 expect_site '        try_files $uri @avatar;'

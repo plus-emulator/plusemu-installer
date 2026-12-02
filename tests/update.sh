@@ -16,19 +16,25 @@ HOTEL_ROOT=$TEST_DIR/hotel
 STATE_FILE=$TEST_DIR/etc/hotel.env
 VERSIONS_FILE=$TEST_DIR/etc/versions.env
 BACKUP_ROOT=$TEST_DIR/backups
+NIGHTLY_ROOT=$BACKUP_ROOT/nightly
+BACKUP_COMMAND=$TEST_DIR/bin/plusemu-backup
+BACKUP_CRON=$TEST_DIR/cron.d/plusemu-backup
+NGINX_DIR=$TEST_DIR/nginx
 UPDATE_COMMAND=$TEST_DIR/bin/plusemu-update
 UPDATE_LOG=$TEST_DIR/update.log
 LOCK_FILE=$TEST_DIR/update.lock
 RELEASES=$TEST_DIR/releases
 MIGRATION=ok
+NGINX_TEST=ok
 
 preflight() { ARCH=x64; }
 uname() { echo x86_64; }
 CPUINFO=$TEST_DIR/cpuinfo
 printf 'flags\t\t: fpu sse2 pni cx16 ssse3 sse4_1 sse4_2 popcnt\n' > "$CPUINFO"
 load_installer_files() { TEMPLATES=$ROOT/templates; }
-chown() { :; }
+chown() { printf '%s\n' "$*" >> "$TEST_DIR/chown"; }
 systemctl() { printf 'systemctl %s\n' "$*" >> "$TEST_DIR/calls"; }
+nginx() { printf 'nginx %s\n' "$*" >> "$TEST_DIR/calls"; [ "$NGINX_TEST" = ok ]; }
 runuser() {
     printf 'runuser %s\n' "$*" >> "$TEST_DIR/calls"
     if [ "$MIGRATION" = interrupted ]; then kill -TERM "$BASHPID"; fi
@@ -67,10 +73,12 @@ curl() {
 
 make_emulator_release() { # make_emulator_release <tag>
     local dir=$TEST_DIR/build/$1
-    mkdir -p "$dir/Config" "$dir/Database" "$RELEASES/$1"
+    mkdir -p "$dir/Config" "$dir/Database" "$dir/plugins" "$RELEASES/$1"
     printf 'emulator %s\n' "$1" > "$dir/Plus Emulator"
     chmod 755 "$dir/Plus Emulator"
     printf '%s' "$1" > "$dir/new-$1.dll"
+    # A release never brings files into the owner's plugins folder, even when it ships some.
+    printf 'stock\n' > "$dir/plugins/stock.dll"
     printf '\xEF\xBB\xBF{"Database": {"Password": "", "Port": 3306, "Timeout": 30}, "NewSection": {"Enabled": true}}\n' > "$dir/Config/config.json"
     printf 'default nlog\n' > "$dir/Config/nlog.config"
     printf 'default figuredata\n' > "$dir/Config/figuredata.xml"
@@ -81,7 +89,7 @@ make_emulator_release() { # make_emulator_release <tag>
 
 make_client_release() { # make_client_release <tag> [habbicon set the release ships]
     local dir=$TEST_DIR/build/$1
-    mkdir -p "$dir/assets" "$dir/configuration" "$dir/plugins" "$RELEASES/$1"
+    mkdir -p "$dir/assets" "$dir/configuration" "$dir/plugins" "$dir/themes/demo" "$RELEASES/$1"
     if [ -n "${2:-}" ]; then mkdir -p "$dir/habbicons/$2" && printf 'icons\n' > "$dir/habbicons/$2/icons.png"; fi
     printf 'client %s\n' "$1" > "$dir/index.html"
     printf 'bundle\n' > "$dir/assets/index-$1.js"
@@ -90,7 +98,8 @@ make_client_release() { # make_client_release <tag> [habbicon set the release sh
     printf '{"socket.url": "wss://example.invalid/game", "room.planes.direct": true}\n' > "$dir/configuration/renderer-config.json.example.json"
     printf '{"pets": []}\n' > "$dir/configuration/pets.json"
     printf 'builder\n' > "$dir/plugins/room-builder.js"
-    (cd "$dir" && python3 -m zipfile -c "$RELEASES/$1/volt-client.zip" index.html assets configuration plugins ${2:+habbicons})
+    printf '{"id": "demo"}\n' > "$dir/themes/demo/theme.json"
+    (cd "$dir" && python3 -m zipfile -c "$RELEASES/$1/volt-client.zip" index.html assets configuration plugins themes ${2:+habbicons})
 }
 
 # Each run gets its own process state; set -e is re-enabled because a negated subshell disables it.
@@ -227,7 +236,10 @@ config=$emulator/Config/config.json
 grep -q 'runuser .*--migrate' "$TEST_DIR/calls"
 [[ $(< "$client/index.html") == 'client client-v2.0.0' ]]
 [[ -f "$client/assets/index-client-v2.0.0.js" && ! -e "$client/assets/index-old.js" ]]
-[[ -f "$client/ads.txt" && -f "$client/plugins/mine.js" && -f "$client/plugins/room-builder.js" ]]
+[[ -f "$client/ads.txt" && -f "$client/plugins/mine.js" ]]
+[[ ! -e "$emulator/plugins/stock.dll" && ! -e "$client/plugins/room-builder.js" && ! -e "$client/themes/demo" ]]
+# A hotel installed before themes existed gets an empty themes folder.
+[[ -d "$client/themes" && -z $(ls -A "$client/themes") ]]
 [[ -f "$client/configuration/pets.json" && -f "$client/configuration/UITexts_en.jsonc" ]]
 renderer=$client/configuration/renderer-config.json
 [[ $(jq -r '."socket.url"' "$renderer") == wss://custom.example.com/game ]]
@@ -533,5 +545,115 @@ run_update --yes
 [[ $(< "$emulator/Config/air/external_flash_texts.txt") == 'texts=38-1' && $(jq -r .AirClient.ClientVersion "$config") == 38-1 ]]
 [[ $(< "$emulator/Config/rsa-private.pem") == 'the hotel key' ]]
 grep -q 'keeps the texts it had' "$TEST_DIR/terminal"
+
+# ---------------------------------------------------------------- the owner's plugins and themes
+
+site=$NGINX_DIR/sites-available/hotel.conf
+old_rule='        location ~ ^/client/(index\.html|configuration/) { expires -1; }'
+new_rule='        location ~ ^/client/(index\.html|configuration/|plugins/|themes/) { expires -1; }'
+write_site() { # write_site <rule>: the hotel's site, with this rule for the client files checked on each load
+    mkdir -p "$NGINX_DIR/sites-available"
+    printf '%s\n' 'server {' '    location /client/ {' "        alias $client/;" '        location ~ ^/client/(src/)?assets/ { expires max; }' "$1" '    }' '}' > "$site"
+}
+write_site "$old_rule"
+mkdir -p "$(dirname "$BACKUP_COMMAND")"
+printf 'old backup command\n' > "$BACKUP_COMMAND"
+mkdir -p "$emulator/plugins/.data/levels" "$emulator/plugins/.data/empty" "$client/plugins/battlepass" "$client/themes/neon" "$client/themes/empty"
+printf 'levels\n' > "$emulator/plugins/levels.dll"
+printf '{"xp": 5}\n' > "$emulator/plugins/.data/levels/state.json"
+printf '{"id": "battlepass"}\n' > "$client/plugins/battlepass/plugin.json"
+printf 'my builder\n' > "$client/plugins/room-builder.js"
+printf '{"id": "neon"}\n' > "$client/themes/neon/theme.json"
+ui=$client/configuration/ui-config.json
+jq '. + {"plugins.enabled": ["battlepass"], "theme.active": "neon"}' "$ui" > "$TEST_DIR/ui" && cat "$TEST_DIR/ui" > "$ui"
+mkdir -p "$TEST_DIR/owner/emulator" "$TEST_DIR/owner/client"
+cp -a "$emulator/plugins" "$TEST_DIR/owner/emulator/"
+cp -a "$client/plugins" "$client/themes" "$TEST_DIR/owner/client/"
+# A plugin saves its data while the emulator stops, so that data comes through the update too.
+printf '{"xp": 6}\n' > "$TEST_DIR/owner/emulator/plugins/.data/levels/state.json"
+systemctl() {
+    printf 'systemctl %s\n' "$*" >> "$TEST_DIR/calls"
+    if [ "$*" = 'stop plusemu' ]; then printf '{"xp": 6}\n' > "$emulator/plugins/.data/levels/state.json"; fi
+}
+make_air_emulator_release v4.0.0
+make_client_release v5.0.0
+LATEST_EMULATOR=v4.0.0 LATEST_CLIENT=v5.0.0
+: > "$TEST_DIR/calls"
+run_update --yes
+[[ $(< "$emulator/Plus Emulator") == 'emulator v4.0.0' && $(< "$client/index.html") == 'client v5.0.0' ]]
+# The folders come through as they were, empty folders too, and the releases bring no files into them.
+diff -r "$TEST_DIR/owner/emulator/plugins" "$emulator/plugins"
+diff -r "$TEST_DIR/owner/client/plugins" "$client/plugins"
+diff -r "$TEST_DIR/owner/client/themes" "$client/themes"
+[[ $(jq -c '."plugins.enabled"' "$ui") == '["battlepass"]' && $(jq -r '."theme.active"' "$ui") == neon ]]
+# The update brings the newest rules: the web server checks plugin and theme files on each load, and the nightly backup holds them.
+grep -qxF -- "$new_rule" "$site"
+if grep -qxF -- "$old_rule" "$site"; then exit 1; fi
+grep -qx 'nginx -t' "$TEST_DIR/calls" && grep -qx 'systemctl reload nginx' "$TEST_DIR/calls"
+grep -Fq 'client/themes' "$BACKUP_COMMAND"
+# An update with nothing to install brings them too.
+write_site "$old_rule"
+printf 'old backup command\n' > "$BACKUP_COMMAND"
+: > "$TEST_DIR/terminal"
+run_update --yes
+grep -qi 'everything is up to date' "$TEST_DIR/terminal"
+grep -qxF -- "$new_rule" "$site"
+grep -Fq 'client/themes' "$BACKUP_COMMAND"
+# --check changes neither.
+write_site "$old_rule"
+printf 'old backup command\n' > "$BACKUP_COMMAND"
+run_update --check
+grep -qxF -- "$old_rule" "$site"
+[[ $(< "$BACKUP_COMMAND") == 'old backup command' ]]
+# A rule the owner changed stays as it is, and the update says what to add.
+write_site '        location ~ ^/client/(index\.html|configuration/|extra/) { expires -1; }'
+cp "$site" "$TEST_DIR/site-before"
+: > "$TEST_DIR/terminal"
+run_update --yes
+cmp "$site" "$TEST_DIR/site-before"
+grep -Fq "$new_rule" "$TEST_DIR/terminal"
+# When nginx refuses the new rule, the site goes back to what it was.
+write_site "$old_rule"
+cp "$site" "$TEST_DIR/site-before"
+NGINX_TEST=failed
+: > "$TEST_DIR/terminal"
+run_update --yes
+cmp "$site" "$TEST_DIR/site-before"
+grep -Fq "$new_rule" "$TEST_DIR/terminal"
+NGINX_TEST=ok
+
+# ---------------------------------------------------------------- a new install
+
+(
+    HOTEL_ROOT=$TEST_DIR/new-hotel VERSIONS_FILE=$TEST_DIR/new-hotel-versions.env
+    mkdir -p "$HOTEL_ROOT"
+    clone() { mkdir -p "$3"; }
+    preflight
+    download_releases
+    # The owner's folders start empty, also when the releases ship files in them.
+    for folder in emulator/plugins client/plugins client/themes; do
+        [[ -d $HOTEL_ROOT/$folder && -z $(ls -A "$HOTEL_ROOT/$folder") && $(stat -c %a "$HOTEL_ROOT/$folder") == 755 ]]
+    done
+    # A rerun keeps what the owner added and brings back a missing folder.
+    printf 'levels\n' > "$HOTEL_ROOT/emulator/plugins/levels.dll"
+    mkdir -p "$HOTEL_ROOT/client/plugins/battlepass"
+    rm -rf "$HOTEL_ROOT/client/themes"
+    download_releases
+    [[ -f $HOTEL_ROOT/emulator/plugins/levels.dll && -d $HOTEL_ROOT/client/plugins/battlepass ]]
+    [[ -d $HOTEL_ROOT/client/themes && $(stat -c %a "$HOTEL_ROOT/client/themes") == 755 ]]
+    # A rerun writes the installer's client settings again and keeps the owner's plugin list and theme.
+    . "$STATE_FILE"
+    derive_settings
+    load_installer_files
+    config=$HOTEL_ROOT/client/configuration
+    mkdir -p "$config" "$TEST_DIR/stock-config"
+    write_client_config "$TEST_DIR/stock-config"
+    write_client_config
+    cmp "$config/ui-config.json" "$TEST_DIR/stock-config/ui-config.json"
+    jq '. + {"plugins.enabled": ["battlepass", "clock"], "theme.active": "neon"}' "$config/ui-config.json" > "$TEST_DIR/ui" && cat "$TEST_DIR/ui" > "$config/ui-config.json"
+    write_client_config
+    [[ $(jq -c '."plugins.enabled"' "$config/ui-config.json") == '["battlepass","clock"]' && $(jq -r '."theme.active"' "$config/ui-config.json") == neon ]]
+    [[ $(jq -S 'del(."plugins.enabled", ."theme.active")' "$config/ui-config.json") == "$(jq -S . "$TEST_DIR/stock-config/ui-config.json")" ]]
+)
 
 printf 'Bash update checks passed\n' >&4
