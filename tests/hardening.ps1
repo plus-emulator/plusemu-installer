@@ -39,7 +39,9 @@ try {
 
     foreach ($file in @('emulator/Config/config.json', 'emulator/Plus Emulator.exe', 'emulator/backups/old.sql', 'client/configuration/ui-config.json',
                         'client/assets/index.js', 'cms/.env', 'cms/storage/app/public/avatar.png', 'cms/storage/logs/laravel.log',
-                        'hotel-files/gamedata/ExternalTexts.json', 'hotel-files/assets/chair.hab')) {
+                        'hotel-files/gamedata/ExternalTexts.json', 'hotel-files/assets/chair.hab', 'emulator/plugins/levels.dll',
+                        'emulator/plugins/.data/levels/state.json', 'emulator/plugins/.staging/levels/levels.dll', 'client/plugins/battlepass/plugin.json',
+                        'client/themes/neon/theme.json')) {
         $path = Join-Path $HotelRoot $file
         New-Item -ItemType Directory -Force -Path (Split-Path $path) | Out-Null
         Set-Content $path $file
@@ -65,11 +67,13 @@ try {
     $reader.Dispose()
     Assert ($restored -eq 'CREATE TABLE users (id INT);') 'The database dump was not saved'
     $files = @(& tar -tzf (Join-Path $latest 'hotel.tar.gz'))
-    foreach ($kept in 'emulator/Config/config.json', 'client/configuration/ui-config.json', 'cms/.env', 'cms/storage/app/public/avatar.png', 'hotel-files/gamedata/ExternalTexts.json') {
+    foreach ($kept in 'emulator/Config/config.json', 'client/configuration/ui-config.json', 'cms/.env', 'cms/storage/app/public/avatar.png', 'hotel-files/gamedata/ExternalTexts.json',
+                      'emulator/plugins/levels.dll', 'emulator/plugins/.data/levels/state.json', 'client/plugins/battlepass/plugin.json', 'client/themes/neon/theme.json') {
         Assert ($files -contains $kept) "Missing from the backup: $kept"
     }
-    # Files that come back with a download or an update are left out.
-    foreach ($left in 'emulator/Plus Emulator.exe', 'emulator/backups/old.sql', 'client/assets/index.js', 'hotel-files/assets/chair.hab', 'cms/storage/logs/laravel.log') {
+    # Files that come back with a download or an update are left out, and so are the emulator's staged plugin copies.
+    foreach ($left in 'emulator/Plus Emulator.exe', 'emulator/backups/old.sql', 'client/assets/index.js', 'hotel-files/assets/chair.hab', 'cms/storage/logs/laravel.log',
+                      'emulator/plugins/.staging/levels/levels.dll') {
         Assert ($files -notcontains $left) "Backed up a downloadable file: $left"
     }
     $settings = @(& tar -tzf (Join-Path $latest 'settings.tar.gz'))

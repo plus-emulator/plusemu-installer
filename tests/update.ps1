@@ -30,6 +30,11 @@ $StateDir = Join-Path $testDir 'state'
 $StateFile = Join-Path $StateDir 'hotel.json'
 $VersionsFile = Join-Path $StateDir 'versions.json'
 $BackupRoot = Join-Path $StateDir 'backups'
+$NightlyRoot = Join-Path $BackupRoot 'nightly'
+$BackupScript = Join-Path $StateDir 'plusemu-backup.ps1'
+$BackupLog = Join-Path $StateDir 'backup.log'
+$KeepNightly = 7
+$BackupLockWait = 3600
 $UpdateCommand = Join-Path $StateDir 'plusemu-update.ps1'
 $Log = Join-Path $StateDir 'install.log'
 $UpdateLog = Join-Path $StateDir 'update.log'
@@ -118,6 +123,9 @@ function New-EmulatorRelease($Tag) {
     Set-Content (Join-Path $dir 'Plus Emulator.exe') "emulator $Tag"
     Set-Content (Join-Path $dir 'check-runtime.cmd') 'runtime check'
     Set-Content (Join-Path $dir "new-$Tag.dll") $Tag
+    # A release never brings files into the owner's plugins folder, even when it ships some.
+    New-Item -ItemType Directory -Force (Join-Path $dir 'plugins') | Out-Null
+    Set-Content (Join-Path (Join-Path $dir 'plugins') 'stock.dll') 'stock'
     Write-Bom (Join-Path (Join-Path $dir 'Config') 'config.json') '{"Database": {"Password": "", "Port": 3306, "Timeout": 30}, "NewSection": {"Enabled": true}}'
     Set-Content (Join-Path (Join-Path $dir 'Config') 'nlog.config') 'default nlog'
     Set-Content (Join-Path (Join-Path $dir 'Config') 'figuredata.xml') 'default figuredata'
@@ -141,6 +149,8 @@ function New-ClientRelease($Tag, $HabbiconSet = '') {
     Set-Content (Join-Path (Join-Path $dir 'configuration') 'renderer-config.json.example.json') '{"socket.url": "wss://example.invalid/game", "room.planes.direct": true}'
     Set-Content (Join-Path (Join-Path $dir 'configuration') 'pets.json') '{"pets": []}'
     Set-Content (Join-Path (Join-Path $dir 'plugins') 'room-builder.js') 'builder'
+    New-Item -ItemType Directory -Force (Join-Path (Join-Path $dir 'themes') 'demo') | Out-Null
+    Set-Content (Join-Path (Join-Path (Join-Path $dir 'themes') 'demo') 'theme.json') '{"id": "demo"}'
     # Client releases publish no SHA256SUMS, like the releases made before checksums existed.
     Compress-Archive -Path (Join-Path $dir '*') -DestinationPath (Join-Path $release 'volt-client.zip') -Force
 }
@@ -302,7 +312,11 @@ try {
     Assert ($Calls -contains 'permissions') 'Permissions were not applied again'
     Assert ((Get-Text (Join-Path $client 'index.html')) -eq 'client client-v2.0.0') 'The new client was not installed'
     Assert ((Test-Path (Join-Path (Join-Path $client 'assets') 'index-client-v2.0.0.js')) -and -not (Test-Path (Join-Path (Join-Path $client 'assets') 'index-old.js'))) 'Old client bundles were kept'
-    Assert ((Test-Path (Join-Path $client 'ads.txt')) -and (Test-Path (Join-Path (Join-Path $client 'plugins') 'mine.js')) -and (Test-Path (Join-Path (Join-Path $client 'plugins') 'room-builder.js'))) 'Client files were lost'
+    Assert ((Test-Path (Join-Path $client 'ads.txt')) -and (Test-Path (Join-Path (Join-Path $client 'plugins') 'mine.js'))) 'Client files were lost'
+    Assert (-not (Test-Path (Join-Path (Join-Path $emulator 'plugins') 'stock.dll')) -and -not (Test-Path (Join-Path (Join-Path $client 'plugins') 'room-builder.js')) -and
+        -not (Test-Path (Join-Path (Join-Path $client 'themes') 'demo'))) 'A release brought files into the owner''s plugins or themes'
+    # A hotel installed before themes existed gets an empty themes folder.
+    Assert ((Test-Path (Join-Path $client 'themes') -PathType Container) -and -not (Get-ChildItem -Force (Join-Path $client 'themes'))) 'The empty themes folder is missing'
     Assert ((Test-Path (Join-Path $clientConfig 'pets.json')) -and (Test-Path (Join-Path $clientConfig 'UITexts_en.jsonc'))) 'Client configuration files were lost'
     $renderer = Get-Json (Join-Path $clientConfig 'renderer-config.json')
     Assert ($renderer.'socket.url' -eq 'wss://custom.example.com/game' -and $renderer.'my.setting' -eq 1) 'Custom renderer settings were lost'
@@ -565,6 +579,92 @@ try {
     Assert ($Calls -contains 'air server' -and $Calls -contains 'air check') "Calls: $($Calls -join '; ')"
     Assert ((Get-Json $StateFile).Air -eq $true) 'The update turned the AIR client off'
     Assert ($Calls -contains 'language de True') "Calls: $($Calls -join '; ')"
+
+    # The owner's plugins and themes.
+    $emulatorPlugins = Join-Path $emulator 'plugins'
+    $levelsData = Join-Path (Join-Path $emulatorPlugins '.data') 'levels'
+    New-Item -ItemType Directory -Force $levelsData, (Join-Path (Join-Path $emulatorPlugins '.data') 'empty'), (Join-Path (Join-Path $client 'plugins') 'battlepass'),
+        (Join-Path (Join-Path $client 'themes') 'neon'), (Join-Path (Join-Path $client 'themes') 'empty') | Out-Null
+    Set-Content (Join-Path $emulatorPlugins 'levels.dll') 'levels'
+    Set-Content (Join-Path $levelsData 'state.json') '{"xp": 5}'
+    Set-Content (Join-Path (Join-Path (Join-Path $client 'plugins') 'battlepass') 'plugin.json') '{"id": "battlepass"}'
+    Set-Content (Join-Path (Join-Path $client 'plugins') 'room-builder.js') 'my builder'
+    Set-Content (Join-Path (Join-Path (Join-Path $client 'themes') 'neon') 'theme.json') '{"id": "neon"}'
+    $uiFile = Join-Path $clientConfig 'ui-config.json'
+    $ui = Get-Json $uiFile
+    $ui | Add-Member -NotePropertyName 'plugins.enabled' -NotePropertyValue @('battlepass') -Force
+    $ui | Add-Member -NotePropertyName 'theme.active' -NotePropertyValue 'neon' -Force
+    Write-Utf8 $uiFile ($ui | ConvertTo-Json -Depth 20)
+    $owner = Join-Path $testDir 'owner'
+    New-Item -ItemType Directory -Force (Join-Path $owner 'emulator'), (Join-Path $owner 'client') | Out-Null
+    Copy-Item $emulatorPlugins (Join-Path $owner 'emulator') -Recurse
+    Copy-Item (Join-Path $client 'plugins'), (Join-Path $client 'themes') (Join-Path $owner 'client') -Recurse
+    # A plugin saves its data while the emulator stops, so that data comes through the update too.
+    Set-Content (Join-Path (Join-Path (Join-Path (Join-Path (Join-Path $owner 'emulator') 'plugins') '.data') 'levels') 'state.json') '{"xp": 6}'
+    function Stop-EmulatorService { $Calls.Add('stop'); Set-Content (Join-Path $levelsData 'state.json') '{"xp": 6}' }
+    Set-Content $BackupScript 'old backup command'
+    New-EmulatorRelease 'v4.0.0'
+    $build = Join-Path (Join-Path $testDir 'build') 'v4.0.0'
+    Write-Bom (Join-Path (Join-Path $build 'Config') 'config.json') '{"Database": {"Password": ""}, "Flash": {"Hostname": "127.0.0.1", "Port": 1232}, "Encryption": {"RsaPrivateKeyFile": ""}, "AirClient": {"GameHost": "", "GamePorts": "30000"}}'
+    Compress-Archive -Path (Join-Path $build '*') -DestinationPath (Join-Path (Join-Path $Releases 'v4.0.0') 'plusemu-win-x64.zip') -Force
+    Write-Sums (Join-Path $Releases 'v4.0.0') 'plusemu-win-x64.zip'
+    New-ClientRelease 'v5.0.0'
+    $script:LatestEmulator = 'v4.0.0'; $script:LatestClient = 'v5.0.0'
+    Invoke-TestUpdate -Yes
+    Assert ((Get-Text (Join-Path $emulator 'Plus Emulator.exe')) -eq 'emulator v4.0.0' -and (Get-Text (Join-Path $client 'index.html')) -eq 'client v5.0.0') 'The releases were not installed'
+    # The folders come through as they were, empty folders too, and the releases bring no files into them.
+    Assert ((Get-Tree $emulatorPlugins) -ceq (Get-Tree (Join-Path (Join-Path $owner 'emulator') 'plugins'))) "Emulator plugins changed:`n$(Get-Tree $emulatorPlugins)"
+    foreach ($folder in 'plugins', 'themes') {
+        Assert ((Get-Tree (Join-Path $client $folder)) -ceq (Get-Tree (Join-Path (Join-Path $owner 'client') $folder))) "Client $folder changed:`n$(Get-Tree (Join-Path $client $folder))"
+    }
+    $ui = Get-Json $uiFile
+    Assert ((@($ui.'plugins.enabled') -join ',') -eq 'battlepass' -and $ui.'theme.active' -eq 'neon') "The plugin list or the theme was lost: $(Get-Content $uiFile -Raw)"
+    # The update brings the newest backup command, which holds the plugins and themes. -Check leaves it alone.
+    Assert ((Get-Content $BackupScript -Raw).Contains('client/themes')) 'The update did not bring the newest backup command'
+    Set-Content $BackupScript 'old backup command'
+    Invoke-TestUpdate -Check
+    Assert ((Get-Text $BackupScript) -eq 'old backup command') 'Check changed the backup command'
+    Invoke-TestUpdate -Yes
+    Assert ($Terminal -match 'Everything is up to date' -and (Get-Content $BackupScript -Raw).Contains('client/themes')) 'An up-to-date run did not bring the newest backup command'
+
+    # A new install creates the owner's folders empty, also when the releases ship files in them.
+    & {
+        $HotelRoot = Join-Path $testDir 'new install'
+        $VersionsFile = Join-Path $HotelRoot 'versions.json'
+        New-Item -ItemType Directory $HotelRoot | Out-Null
+        $AtomRepo = 'atomcms/atom'; $AtomRef = 'auto'
+        function Clone($Repo, $Ref, $Dir) { New-Item -ItemType Directory -Force $Dir | Out-Null }
+        Get-EmulatorRelease *> $null
+        Get-Releases *> $null
+        foreach ($folder in 'emulator/plugins', 'client/plugins', 'client/themes') {
+            $path = Join-Path $HotelRoot $folder
+            Assert ((Test-Path $path -PathType Container) -and -not (Get-ChildItem -Force $path)) "$folder is missing or not empty"
+        }
+        # A rerun keeps what the owner added and brings back a missing folder.
+        Set-Content (Join-Path (Join-Path (Join-Path $HotelRoot 'emulator') 'plugins') 'levels.dll') 'levels'
+        New-Item -ItemType Directory (Join-Path (Join-Path (Join-Path $HotelRoot 'client') 'plugins') 'battlepass') | Out-Null
+        Remove-Item (Join-Path (Join-Path $HotelRoot 'client') 'themes')
+        Get-EmulatorRelease *> $null
+        Get-Releases *> $null
+        Assert (Test-Path (Join-Path (Join-Path (Join-Path $HotelRoot 'emulator') 'plugins') 'levels.dll')) 'A rerun lost a server plugin'
+        Assert (Test-Path (Join-Path (Join-Path (Join-Path $HotelRoot 'client') 'plugins') 'battlepass')) 'A rerun lost a client plugin'
+        Assert (Test-Path (Join-Path (Join-Path $HotelRoot 'client') 'themes') -PathType Container) 'A rerun did not bring back the themes folder'
+        # A rerun writes the installer's client settings again and keeps the owner's plugin list and theme.
+        $stock = Join-Path $testDir 'stock-configuration'
+        $config = Join-Path (Join-Path $HotelRoot 'client') 'configuration'
+        Write-ClientConfig $stock
+        Write-ClientConfig $config
+        Assert ((Get-Content (Join-Path $config 'ui-config.json') -Raw) -ceq (Get-Content (Join-Path $stock 'ui-config.json') -Raw)) 'A rerun without the owner settings changed ui-config.json'
+        $ui = Get-Json (Join-Path $config 'ui-config.json')
+        $ui | Add-Member -NotePropertyName 'plugins.enabled' -NotePropertyValue @('battlepass', 'clock') -Force
+        $ui | Add-Member -NotePropertyName 'theme.active' -NotePropertyValue 'neon' -Force
+        Write-Utf8 (Join-Path $config 'ui-config.json') ($ui | ConvertTo-Json -Depth 20)
+        Write-ClientConfig $config
+        $ui = Get-Json (Join-Path $config 'ui-config.json')
+        Assert ((@($ui.'plugins.enabled') -join ',') -eq 'battlepass,clock' -and $ui.'theme.active' -eq 'neon') "A rerun lost the plugin list or the theme: $(Get-Content (Join-Path $config 'ui-config.json') -Raw)"
+        $ui.PSObject.Properties.Remove('plugins.enabled'); $ui.PSObject.Properties.Remove('theme.active')
+        Assert (($ui | ConvertTo-Json -Depth 20) -ceq ((Get-Json (Join-Path $stock 'ui-config.json')) | ConvertTo-Json -Depth 20)) 'A rerun did not write the installer''s client settings'
+    }
     Write-Host 'PowerShell update checks passed'
 } catch {
     Write-Host "Failed: $_" -ForegroundColor Red

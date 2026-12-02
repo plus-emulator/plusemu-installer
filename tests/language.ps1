@@ -128,10 +128,14 @@ try {
     Assert (-not (Get-LanguagePack)) 'A list for another language was accepted'
     Assert ($script:LanguageError -like "*$LanguageManifestUrl/de.json*") "Reason: $script:LanguageError"
 
-    # Switching to German.
+    # Switching to German. The owner's plugin list and theme stay.
+    $ui = Join-Path (Split-Path $renderer) 'ui-config.json'
+    Write-Utf8 $ui "{`"hotel.name`": `"Mine`", `"plugins.enabled`": [`"battlepass`"], `"theme.active`": `"neon`"}`n"
+    $stockUi = Get-Content $ui -Raw
     Publish 'de' 'Hallo'
     $script:Calls.Clear()
     $output = Set-HotelLanguage -Restart 6>&1 | Out-String
+    Assert ((Get-Content $ui -Raw) -ceq $stockUi) "The language change rewrote ui-config.json: $(Get-Content $ui -Raw)"
     Assert ($output -like '*German language pack downloaded and checked*') "Output: $output"
     $settings = Read-Json $renderer
     $base = 'https://example.com/hotel-files/language'
@@ -189,6 +193,7 @@ try {
     $script:Calls.Clear()
     $null = Set-HotelLanguage -Restart 6>&1
     Assert (-not (Test-Path $languageDir)) 'The language folder stayed'
+    Assert ((Get-Content $ui -Raw) -ceq $stockUi) "Going back to English rewrote ui-config.json: $(Get-Content $ui -Raw)"
     Assert (((Read-Json $renderer) | ConvertTo-Json -Depth 5) -eq (($stockRenderer | ConvertFrom-Json) | ConvertTo-Json -Depth 5)) "Renderer: $(Get-Content $renderer -Raw)"
     Assert (((Read-Json $config) | ConvertTo-Json -Depth 5) -eq (($stockConfig | ConvertFrom-Json) | ConvertTo-Json -Depth 5)) "Config: $(Get-Content $config -Raw)"
     Assert (@(Get-Content $envFile) -contains 'APP_LOCALE="en"') 'The website stayed German'
