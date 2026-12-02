@@ -838,12 +838,12 @@ function Write-ClientConfig($Dir = (Join-Path (Join-Path $HotelRoot 'client') 'c
     New-Item -ItemType Directory -Force -Path $Dir | Out-Null
     foreach ($file in 'renderer-config.json', 'ui-config.json', 'client-mode.json') {
         $path = Join-Path $Dir $file
-        # The owner chooses the client plugins, the theme and the form of the client language, so a rerun keeps them.
+        # The owner chooses the client plugins, the themes and the form of the client language, so a rerun keeps them.
         $kept = @{}
         if (Test-Path $path) {
             try {
                 $installed = Get-Content $path -Raw -Encoding UTF8 | ConvertFrom-Json
-                foreach ($name in 'plugins.enabled', 'theme.active', 'base.locale') {
+                foreach ($name in 'plugins.enabled', 'theme.active', 'theme.choices', 'base.locale') {
                     if ($installed.PSObject.Properties[$name]) { $kept[$name] = $installed.$name }
                 }
             } catch { }

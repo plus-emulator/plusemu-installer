@@ -383,7 +383,13 @@ Three folders belong to you. The installer creates them empty, an update never c
 | `client/plugins` | Client plugins of Volt: one folder per plugin, with its `plugin.json`. |
 | `client/themes` | Themes of Volt: one folder per theme, with its `theme.json`. |
 
-In `client/configuration/ui-config.json`, `plugins.enabled` lists the client plugins that Volt loads, and `theme.active` names the theme. For example `"plugins.enabled": ["battlepass"]` and `"theme.active": "neon"`. A rerun of the installer and every update keep these two settings.
+In `client/configuration/ui-config.json`, three settings are yours:
+
+- `plugins.enabled` lists the client plugins that Volt loads, for example `["battlepass"]`.
+- `theme.choices` lists the themes that a player can pick in the settings of the client, for example `["liquid-glass", "neon"]`. An empty list means players cannot pick.
+- `theme.active` names the theme of a player who did not pick one, for example `"neon"`. Empty means the standard look of Volt.
+
+A rerun of the installer and every update keep these three settings.
 
 The web server makes browsers check the files in `client/plugins` and `client/themes` on each load, so a changed file reaches players when they load the hotel page again. An installed hotel gets this rule with its next `plusemu-update` or installer run. On Linux, when you changed the `/client/` rules in `/etc/nginx/sites-available/hotel.conf` yourself, the update leaves them alone and shows the line to add.
 

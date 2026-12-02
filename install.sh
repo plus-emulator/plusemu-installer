@@ -880,10 +880,10 @@ write_client_config() { # write_client_config [dir]
     fi
     local config=${1:-$HOTEL_ROOT/client/configuration} file kept
     for file in renderer-config.json ui-config.json client-mode.json; do
-        # The owner chooses the client plugins, the theme and the form of the client language, so a rerun keeps them.
+        # The owner chooses the client plugins, the themes and the form of the client language, so a rerun keeps them.
         kept=''
         if [ -f "$config/$file" ]; then
-            kept=$(jq -c 'with_entries(select(.key | IN("plugins.enabled", "theme.active", "base.locale")))' "$config/$file" 2> /dev/null) || kept=''
+            kept=$(jq -c 'with_entries(select(.key | IN("plugins.enabled", "theme.active", "theme.choices", "base.locale")))' "$config/$file" 2> /dev/null) || kept=''
         fi
         render "$TEMPLATES/$file" "$config/$file"
         if [ -n "$kept" ] && ! jq -e --argjson kept "$kept" '. + $kept == .' "$config/$file" > /dev/null; then
