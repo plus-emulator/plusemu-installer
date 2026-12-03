@@ -239,6 +239,7 @@ AIR_GAME_HOST='${AIR_GAME_HOST:-}'
 HOTEL_LANGUAGE='${HOTEL_LANGUAGE:-en}'
 HOTEL_THEME='${HOTEL_THEME:-dusk}'
 FURNI_LANGUAGE='${FURNI_LANGUAGE:-en}'
+CLIENT_THEMES_OFF='${CLIENT_THEMES_OFF:-}'
 EOF
     chmod 600 "$STATE_FILE"
     umask 022
@@ -318,7 +319,7 @@ stage_emulator() { # stage_emulator <version> <dir>: unpack the emulator release
     rm -rf "${2:?}/plugins"
 }
 
-stage_client() { # stage_client <version> <dir>: unpack the client release into a new dir
+stage_client() { # stage_client <version> <dir> [themes dir]: unpack the client release into a new dir, and its theme folders into [themes dir]
     local file
     mkdir -p "$2"
     file=$(mktemp -p "$(dirname "$2")")
@@ -333,6 +334,16 @@ stage_client() { # stage_client <version> <dir>: unpack the client release into 
     rm -f "$file"
     [ -f "$2/index.html" ] || die "The Volt $1 download is incomplete. Nothing was changed. Try again later."
     # The plugins and themes folders belong to the hotel owner, so a release never brings files into them.
+    # The release's own themes wait apart; the owner picks which of them go into the themes folder.
+    if [ -n "${3:-}" ] && [ -d "$2/themes" ]; then
+        rm -rf "$3"
+        mv "$2/themes" "$3"
+        local folder ids
+        ids=$(client_theme_ids "$3")
+        for folder in "$3"/*; do
+            if ! grep -qxF -- "${folder##*/}" <<< "$ids"; then rm -rf "$folder"; fi
+        done
+    fi
     rm -rf "${2:?}/plugins" "${2:?}/themes"
 }
 
@@ -511,6 +522,234 @@ select_language() { # select_language [saved choice]: sets HOTEL_LANGUAGE from -
     esac
 }
 
+# ---------------------------------------------------------------- client themes
+# A Volt release ships theme folders. The installed release keeps them in $HOTEL_ROOT/client-themes, outside the web root,
+# and the owner picks which of them go into client/themes. The state file keeps the ones turned off, so new themes arrive on.
+
+client_theme_ids() { # client_theme_ids <dir>: the theme folders in <dir> with an id that Volt accepts, one per line, sorted
+    local folder id
+    for folder in "$1"/*/; do
+        id=${folder%/}
+        id=${id##*/}
+        if [[ $id =~ ^[a-z][a-z0-9]*(-[a-z0-9]+)*$ ]] && ((${#id} >= 3 && ${#id} <= 24)) && [ -f "$folder/theme.json" ]; then
+            printf '%s\n' "$id"
+        fi
+    done | LC_ALL=C sort
+}
+
+client_theme_name() { # client_theme_name <theme folder>: the name in its theme.json, or its id
+    local name
+    name=$(jq -r 'if (.name | type) == "string" then .name else empty end' "$1/theme.json" 2> /dev/null | tr -d '[:cntrl:]') || name=''
+    printf '%s' "${name:-${1##*/}}"
+}
+
+client_theme_on() { [[ ,${CLIENT_THEMES_OFF:-}, != *",$1,"* ]]; }
+
+client_themes_answer() { # client_themes_answer <answer> <id>...: sets PICKED to the themes that all, none, or numbers and ids name; fails on anything else
+    local answer=${1,,} word id
+    shift
+    local -A named=()
+    PICKED=()
+    case ${answer//[[:space:]]/} in
+        all) PICKED=("$@") && return ;;
+        none) return ;;
+        '' | *[!a-z0-9,-]*) return 1 ;;
+    esac
+    for word in ${answer//,/ }; do
+        if [[ $word =~ ^[0-9]+$ ]]; then
+            word=$((10#$word))
+            ((word >= 1 && word <= $#)) || return 1
+            word=${!word}
+        fi
+        printf '%s\n' "$@" | grep -qxF -- "$word" || return 1
+        named[$word]=1
+    done
+    for id in "$@"; do
+        if [ -n "${named[$id]:-}" ]; then PICKED+=("$id"); fi
+    done
+}
+
+client_themes_off() { # client_themes_off <id>...: sets CLIENT_THEMES_OFF to the release's themes that PICKED leaves out, and keeps the saved ones the release lacks
+    local id off=()
+    for id in ${CLIENT_THEMES_OFF:+${CLIENT_THEMES_OFF//,/ }}; do
+        if ! printf '%s\n' "$@" | grep -qxF -- "$id"; then off+=("$id"); fi
+    done
+    for id in "$@"; do
+        if ! printf '%s\n' "${PICKED[@]}" | grep -qxF -- "$id"; then off+=("$id"); fi
+    done
+    CLIENT_THEMES_OFF=$(printf '%s\n' "${off[@]}" | sed '/^$/d' | LC_ALL=C sort -u | paste -sd, -)
+}
+
+client_themes_intro() {
+    say ""
+    say "  ${bold}Client themes${reset} change how the game windows look. Players pick one in the client settings."
+    say "  The standard look is always there, also when every theme is off."
+}
+
+client_themes_checklist() { # client_themes_checklist <dir> <id>...: arrow keys move, Space turns a theme on or off, Enter continues; sets PICKED
+    local dir=$1 key rest at=0 i in
+    shift
+    local -a ids=("$@") names=() marks=()
+    for i in "${!ids[@]}"; do
+        names[i]=$(client_theme_name "$dir/${ids[i]}")
+        marks[i]=' '
+        if client_theme_on "${ids[i]}"; then marks[i]=x; fi
+    done
+    exec {in}< "$TTY"
+    printf '\n' >&3
+    while true; do
+        for i in "${!ids[@]}"; do
+            if ((i == at)); then
+                printf '\r\e[K  %s> [%s] %s%s\n' "$bold$cyan" "${marks[i]}" "${names[i]}" "$reset" >&3
+            else
+                printf '\r\e[K    [%s] %s\n' "${marks[i]}" "${names[i]}" >&3
+            fi
+        done
+        printf '\r\e[K  Up and Down: move    Space: turn on or off    Enter: continue' >&3
+        IFS= read -rsn1 -u "$in" key || break
+        case $key in
+            '') break ;;
+            ' ') if [ "${marks[at]}" = x ]; then marks[at]=' '; else marks[at]=x; fi ;;
+            k) key=up ;;
+            j) key=down ;;
+            $'\e')
+                IFS= read -rsn2 -t 1 -u "$in" rest || rest=''
+                case $rest in
+                    '[A' | OA) key=up ;;
+                    '[B' | OB) key=down ;;
+                esac
+                ;;
+        esac
+        if [ "$key" = up ] && ((at > 0)); then at=$((at - 1)); fi
+        if [ "$key" = down ] && ((at < ${#ids[@]} - 1)); then at=$((at + 1)); fi
+        printf '\e[%dA' "${#ids[@]}" >&3
+    done
+    printf '\n' >&3
+    exec {in}<&-
+    PICKED=()
+    for i in "${!ids[@]}"; do
+        if [ "${marks[i]}" = x ]; then PICKED+=("${ids[i]}"); fi
+    done
+}
+
+client_themes_question() { # client_themes_question <dir> <id>...: the numbered question, for a terminal without the checklist; sets PICKED
+    local dir=$1 i id mark themes numbers=()
+    shift
+    for ((i = 1; i <= $#; i++)); do
+        id=${!i} mark=' '
+        if client_theme_on "$id"; then mark=x numbers+=("$i"); fi
+        say "    $i) [$mark] $(client_theme_name "$dir/$id")"
+    done
+    while true; do
+        ask themes "Themes to install: their numbers, all or none" "${numbers[*]:-none}"
+        if client_themes_answer "$themes" "$@"; then return; fi
+        say "  ${yellow}Type the numbers of the themes you want, for example 1 2. Or type all, or none.${reset}"
+    done
+}
+
+select_client_themes() { # select_client_themes <dir>: sets CLIENT_THEMES_OFF from PLUSEMU_CLIENT_THEMES, the terminal or the saved choice
+    local dir=$1 id names=()
+    local -a ids
+    mapfile -t ids < <(client_theme_ids "$dir")
+    [ "${#ids[@]}" -gt 0 ] || return 0
+    if [ -n "${PLUSEMU_CLIENT_THEMES:-}" ]; then
+        client_themes_answer "$PLUSEMU_CLIENT_THEMES" "${ids[@]}" ||
+            die "PLUSEMU_CLIENT_THEMES=$PLUSEMU_CLIENT_THEMES names a theme this client does not have. Use all, none, or ids separated by commas from: $(paste -sd, - < <(printf '%s\n' "${ids[@]}")). Nothing was changed."
+    elif [ "${PLUSEMU_YES:-0}" = 1 ]; then
+        PICKED=()
+        for id in "${ids[@]}"; do
+            if client_theme_on "$id"; then PICKED+=("$id"); fi
+        done
+    else
+        client_themes_intro
+        # The checklist needs a terminal that understands cursor keys; the numbered question also works without one.
+        if [[ ${TERM:-dumb} != dumb ]] && { [ -t 0 ]; } 2> /dev/null < "$TTY"; then
+            client_themes_checklist "$dir" "${ids[@]}"
+        else
+            client_themes_question "$dir" "${ids[@]}"
+        fi
+    fi
+    client_themes_off "${ids[@]}"
+    THEMES_SELECTED=1
+    for id in "${PICKED[@]}"; do names+=("$(client_theme_name "$dir/$id")"); done
+    if [ "${#names[@]}" -gt 0 ]; then
+        ok "Client themes: $(printf '%s\n' "${names[@]}" | paste -sd, - | sed 's/,/, /g')"
+    else
+        ok "Client themes: none, so players see the standard look"
+    fi
+}
+
+remember_client_themes() { # keeps CLIENT_THEMES_OFF in the state file, so updates keep the choice
+    local line="CLIENT_THEMES_OFF='${CLIENT_THEMES_OFF:-}'"
+    if grep -q '^CLIENT_THEMES_OFF=' "$STATE_FILE"; then
+        sed -i "s/^CLIENT_THEMES_OFF=.*/$line/" "$STATE_FILE"
+    else
+        printf '%s\n' "$line" >> "$STATE_FILE"
+    fi
+}
+
+apply_client_themes() { # apply_client_themes <dir> <client dir> [previous dir]: the picked themes of <dir> into client/themes, and the theme settings
+    local dir=$1 client=$2 previous=${3:-} id config=$2/configuration/ui-config.json picked managed new active
+    local -a ids known
+    mapfile -t ids < <(client_theme_ids "$dir")
+    [ "${#ids[@]}" -gt 0 ] || return 0
+    # Theme folders that the previous release shipped are the installer's too, so a theme that a release drops goes away.
+    mapfile -t known < <({ printf '%s\n' "${ids[@]}"; if [ -n "$previous" ]; then client_theme_ids "$previous"; fi; } | LC_ALL=C sort -u)
+    mkdir -p "$client/themes"
+    for id in "${known[@]}"; do
+        rm -rf "${client:?}/themes/$id"
+        if [ -d "$dir/$id" ] && client_theme_on "$id"; then cp -a "$dir/$id" "$client/themes/$id"; fi
+    done
+    [ -f "$config" ] || return 0
+    picked=$(for id in "${ids[@]}"; do if client_theme_on "$id"; then printf '%s\n' "$id"; fi; done | jq -Rsc 'split("\n") | map(select(. != ""))')
+    managed=$(printf '%s\n' "${known[@]}" | jq -Rsc 'split("\n") | map(select(. != ""))')
+    # theme.choices: the picked themes, then the owner's own themes that it already lists.
+    if ! new=$(jq --indent 4 --argjson picked "$picked" --argjson managed "$managed" \
+        '."theme.choices" = ($picked + [(."theme.choices" // []) | if type == "array" then .[] else empty end | select(IN($managed[]) | not)])' "$config" 2> /dev/null); then
+        say "      ${yellow}Kept configuration/ui-config.json as it is: it is not plain JSON, so the list of client themes was not changed.${reset}"
+        return 0
+    fi
+    active=$(jq -r '."theme.active" | if type == "string" then . else "" end' <<< "$new")
+    if [ -n "$active" ] && printf '%s\n' "${known[@]}" | grep -qxF -- "$active" && [ ! -d "$client/themes/$active" ]; then
+        new=$(jq --indent 4 'del(."theme.active")' <<< "$new")
+        say "      ${yellow}The default client theme of the hotel was $active. It is not installed now, so players who did not pick a theme see the standard look.${reset}"
+    fi
+    if [ "$(jq -c . <<< "$new")" != "$(jq -c . "$config")" ]; then
+        printf '%s\n' "$new" > "$config.new"
+        cat "$config.new" > "$config"
+        rm -f "$config.new"
+    fi
+}
+
+client_themes_main() { # --themes on an installed hotel: choose its client themes again, from the theme folders of the installed release
+    MODE=update
+    trap 'on_error $LINENO' ERR
+    preflight 1
+    if [ ! -f "$STATE_FILE" ] || [ ! -f "$HOTEL_ROOT/client/index.html" ]; then
+        die "No hotel from the PlusEMU installer was found on this server. Install one first."
+    fi
+    exec 9> "$LOCK_FILE"
+    flock -n 9 || die "An update or a backup is running. Try again in a few minutes."
+    exec >> "$LOG" 2>&1
+    local trace=${-//[^x]/} shipped=$HOTEL_ROOT/client-themes
+    { set +x; } 2> /dev/null
+    CLIENT_THEMES_OFF=''
+    # shellcheck disable=SC1090
+    . "$STATE_FILE"
+    if [ -n "$trace" ]; then set -x; fi
+    if [ -z "$(client_theme_ids "$shipped")" ]; then
+        say ""
+        say "  Your Volt client has no themes to choose from yet. Get the newest client first: sudo plusemu-update"
+        return
+    fi
+    PLUSEMU_YES=0 select_client_themes "$shipped"
+    apply_client_themes "$shipped" "$HOTEL_ROOT/client"
+    remember_client_themes
+    say ""
+    say "${green}${bold}✓ The client themes are saved.${reset} Players see the change when they reload the hotel page."
+    say "  Change them again at any time with: sudo plusemu-update --themes"
+}
+
 remote_database_list() { # remote_database_list <addresses>: each IPv4 address or network on a line, as ufw shows it; fails on anything else
     local entry ip bits part value=0 mask
     for entry in ${1//,/ }; do
@@ -623,7 +862,7 @@ choose_ssh_key() { # with --setup-ssh, the key is asked first, while the owner i
 ask_questions() {
     select_guide_mode
     unset DISCORD_WEBHOOK CROWDSEC
-    AIR='' AIR_GAME_HOST='' REMOTE_DATABASE='' HOTEL_LANGUAGE='' HOTEL_THEME='' FURNI_LANGUAGE=en
+    AIR='' AIR_GAME_HOST='' REMOTE_DATABASE='' HOTEL_LANGUAGE='' HOTEL_THEME='' FURNI_LANGUAGE=en CLIENT_THEMES_OFF=''
     say ""
     say "${bold}Welcome to the PlusEMU hotel installer!${reset}"
     say "This sets up your emulator, client and website on this server in about 10 minutes."
@@ -848,15 +1087,21 @@ download_releases() {
         ok "Volt client (already installed)"
     else
         CLIENT_VERSION=$(release_version "$CLIENT_REPO" "$CLIENT_URL") || die "Could not find the latest Volt release. Check the server's internet connection."
-        rm -rf "$client.new"
-        stage_client "$CLIENT_VERSION" "$client.new"
+        rm -rf "$client.new" "$client.themes"
+        stage_client "$CLIENT_VERSION" "$client.new" "$client.themes"
         for folder in plugins themes; do
             if [ -d "$client/$folder" ]; then mv "$client/$folder" "$client.new/$folder"; fi
         done
         rm -rf "$client"
         mv "$client.new" "$client"
+        if [ -d "$client.themes" ]; then
+            rm -rf "$HOTEL_ROOT/client-themes"
+            mv "$client.themes" "$HOTEL_ROOT/client-themes"
+        fi
         save_versions
         ok "Volt client $CLIENT_VERSION"
+        select_client_themes "$HOTEL_ROOT/client-themes"
+        if [ "${THEMES_SELECTED:-0}" = 1 ]; then remember_client_themes; fi
     fi
     owner_folders "$client" plugins themes
 
@@ -3534,6 +3779,7 @@ finish() {
     say ""
     say "  Retrieve saved passwords: sudo cat $STATE_FILE"
     say "  Update the emulator and the client later with: sudo plusemu-update"
+    if [ -n "$(client_theme_ids "$HOTEL_ROOT/client-themes")" ]; then say "  Choose other client themes later with: sudo plusemu-update --themes"; fi
     say "  Nightly backups of the database and your settings: $NIGHTLY_ROOT"
     say "  Check the hotel now: sudo plusemu-health (it runs every 5 minutes; log: $HEALTH_LOG)"
     if [ "${SSH_PASSWORDS:-}" = on ]; then
@@ -3656,7 +3902,9 @@ create_snapshot() { # create_snapshot [with the hotel files: 0|1]: sets SNAPSHOT
     mariadb-dump --protocol=socket -uroot --single-transaction --routines --triggers --events plus | gzip > "$partial/database.sql.gz"
     # The emulator's own database backups stay in place and are not copied again.
     # Exit code 1 only means a file changed while it was read, for example a log of the running emulator.
-    tar -C "$HOTEL_ROOT" --exclude=emulator/backups --warning=no-file-changed -czf "$partial/files.tar.gz" emulator client || [ "$?" = 1 ]
+    local parts=(emulator client)
+    if [ -d "$HOTEL_ROOT/client-themes" ]; then parts+=(client-themes); fi
+    tar -C "$HOTEL_ROOT" --exclude=emulator/backups --warning=no-file-changed -czf "$partial/files.tar.gz" "${parts[@]}" || [ "$?" = 1 ]
     if [ "${1:-0}" = 1 ]; then tar -C "$HOTEL_ROOT" -cf "$partial/hotel-files.tar" hotel-files; fi
     if [ -f "$VERSIONS_FILE" ]; then cp "$VERSIONS_FILE" "$partial/versions.env"; fi
     mv "$partial" "$SNAPSHOT"
@@ -3674,7 +3922,8 @@ restore_snapshot() { # restore_snapshot <backup dir> <restore the database: 0|1>
     if [ -d "$HOTEL_ROOT/emulator/backups" ] && [ ! -e "$staging/emulator/backups" ]; then
         mv "$HOTEL_ROOT/emulator/backups" "$staging/emulator/backups" || return 1
     fi
-    rm -rf "$HOTEL_ROOT/emulator" "$HOTEL_ROOT/client" || return 1
+    rm -rf "$HOTEL_ROOT/emulator" "$HOTEL_ROOT/client" "$HOTEL_ROOT/client-themes" || return 1
+    if [ -d "$staging/client-themes" ]; then mv "$staging/client-themes" "$HOTEL_ROOT/" || return 1; fi
     mv "$staging/emulator" "$staging/client" "$HOTEL_ROOT/" && rmdir "$staging" || return 1
     chown -R plusemu:plusemu "$HOTEL_ROOT/emulator" || return 1
     if [ "$2" = 1 ]; then
@@ -3811,9 +4060,23 @@ rollback_update() {
     wait_for_emulator || die "The restored emulator didn't start. See: journalctl -u plusemu -n 100"
     prune_snapshots
     ok "Restored $target"
+    restored_client_themes
     refresh_camera
     say ""
     say "  ${green}${bold}Done.${reset} To undo this, run the same command again: sudo plusemu-update --rollback"
+}
+
+restored_client_themes() { # after a restore: the saved choice of client themes is what the restored client has
+    local id
+    local -a ids
+    mapfile -t ids < <(client_theme_ids "$HOTEL_ROOT/client-themes")
+    [ "${#ids[@]}" -gt 0 ] || return 0
+    PICKED=()
+    for id in "${ids[@]}"; do
+        if [ -d "$HOTEL_ROOT/client/themes/$id" ]; then PICKED+=("$id"); fi
+    done
+    client_themes_off "${ids[@]}"
+    remember_client_themes
 }
 
 refresh_installed_hotel() { # an update brings the newest web server rule and backup command to an installed hotel
@@ -3852,6 +4115,10 @@ update_main() {
                 air_main
                 return
                 ;;
+            --themes)
+                client_themes_main
+                return
+                ;;
             --language=* | --language)
                 LANGUAGE_OPTION=${arg#--language}
                 LANGUAGE_OPTION=${LANGUAGE_OPTION#=}
@@ -3860,7 +4127,7 @@ update_main() {
                 language_main
                 return
                 ;;
-            *) die "Unknown option: $arg. Usage: plusemu-update [--check] [--yes] [--assets] [--rollback] [--install-camera] [--with-air] [--language <code>]" ;;
+            *) die "Unknown option: $arg. Usage: plusemu-update [--check] [--yes] [--assets] [--rollback] [--install-camera] [--with-air] [--language <code>] [--themes]" ;;
         esac
     done
     MODE=update
@@ -3875,7 +4142,7 @@ update_main() {
     : > "$LOG"
     chmod 600 "$LOG"
     exec >> "$LOG" 2>&1
-    HOTEL_LANGUAGE=en FURNI_LANGUAGE=en
+    HOTEL_LANGUAGE=en FURNI_LANGUAGE=en CLIENT_THEMES_OFF=''
     # shellcheck disable=SC1090
     . "$STATE_FILE"
     EMULATOR_VERSION=unknown CLIENT_VERSION=unknown ASSETS_VERSION=unknown
@@ -3932,6 +4199,11 @@ update_main() {
         if [ "$check" = 0 ]; then
             use_current_habbicons "$HOTEL_ROOT/client"
             refresh_installed_hotel
+            select_client_themes "$HOTEL_ROOT/client-themes"
+            if [ "${THEMES_SELECTED:-0}" = 1 ]; then
+                apply_client_themes "$HOTEL_ROOT/client-themes" "$HOTEL_ROOT/client"
+                remember_client_themes
+            fi
         fi
         say "  ${green}Everything is up to date.${reset}"
         return
@@ -3949,6 +4221,8 @@ update_main() {
     fi
     if [ "$update_emulator" = 1 ]; then say "  Players are disconnected for about a minute."; fi
     confirm_update "Update now?"
+    # The installed client keeps its release's themes; a new client brings its own, so the question waits for its download.
+    if [ "$update_client" = 0 ]; then select_client_themes "$HOTEL_ROOT/client-themes"; fi
 
     require_update_space "$update_assets"
     WORK=$(mktemp -d "$HOTEL_ROOT/.update.XXXXXX")
@@ -3970,7 +4244,7 @@ update_main() {
     if [ "$update_client" = 1 ]; then
         load_installer_files
         derive_settings
-        stage_client "$latest_client" "$WORK/client"
+        stage_client "$latest_client" "$WORK/client" "$WORK/client-themes"
         keep_client_files "$HOTEL_ROOT/client" "$WORK/client"
         ok "Volt $latest_client (your configuration and added files are kept)"
     fi
@@ -3978,6 +4252,7 @@ update_main() {
         fetch_checked "${ASSET_PACK_URL%/*}" "${ASSET_PACK_URL##*/}" "$WORK/hotel-files.tar.gz" || die "Could not download the hotel files. Nothing was changed. Try again later."
         ok "Hotel files $latest_assets"
     fi
+    if [ "$update_client" = 1 ]; then select_client_themes "$WORK/client-themes"; fi
 
     step "Backing up your hotel"
     if [ "$update_emulator" = 1 ]; then
@@ -4007,9 +4282,16 @@ update_main() {
             if [ -d "$HOTEL_ROOT/client/$folder" ]; then mv "$HOTEL_ROOT/client/$folder" "$WORK/client/$folder"; fi
         done
         owner_folders "$WORK/client" plugins themes
+        if [ -n "$(client_theme_ids "$WORK/client-themes")" ]; then
+            apply_client_themes "$WORK/client-themes" "$WORK/client" "$HOTEL_ROOT/client-themes"
+            if [ -d "$HOTEL_ROOT/client-themes" ]; then mv "$HOTEL_ROOT/client-themes" "$WORK/client-themes.old"; fi
+            mv "$WORK/client-themes" "$HOTEL_ROOT/client-themes"
+        fi
         mv "$HOTEL_ROOT/client" "$WORK/client.old"
         mv "$WORK/client" "$HOTEL_ROOT/client"
         ok "Volt $latest_client installed"
+    elif [ "${THEMES_SELECTED:-0}" = 1 ]; then
+        apply_client_themes "$HOTEL_ROOT/client-themes" "$HOTEL_ROOT/client"
     fi
     if [ "$update_assets" = 1 ]; then
         tar xzf "$WORK/hotel-files.tar.gz" --no-same-owner -C "$HOTEL_ROOT/hotel-files"
@@ -4032,6 +4314,7 @@ update_main() {
     fi
     if [ "$update_client" = 0 ]; then use_current_habbicons "$HOTEL_ROOT/client"; fi
     RESTORE_FROM=
+    if [ "${THEMES_SELECTED:-0}" = 1 ]; then remember_client_themes; fi
     # The update is done here, so a problem with the language pack never restores the previous version.
     if [ "$HOTEL_LANGUAGE" != en ] || [ "$FURNI_LANGUAGE" != en ]; then language_apply 1; fi
     # The update is done here, so a problem with the AIR client warns and never restores the previous version.
@@ -4147,6 +4430,7 @@ main() {
     if air_on; then prepare_air; fi
     start_emulator
     write_client_config
+    apply_client_themes "$HOTEL_ROOT/client-themes" "$HOTEL_ROOT/client"
     install_camera
     install_cms
     language_apply 1
