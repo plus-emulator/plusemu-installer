@@ -27,8 +27,9 @@
 # Turn it on for a hotel that is already installed: plusemu-update -WithAir
 # -Language <code> (or PLUSEMU_LANGUAGE) shows the client texts, furniture names and website in that language:
 # en, de, nl, fr, es, it, fi, tr or br. Updates keep it. On an installed hotel: plusemu-update -Language de
-# PLUSEMU_CLIENT_THEMES=all|none|liquid-glass,cyberpunk picks the client themes without the question. Updates keep the
-# choice and turn new themes on. Choose again on an installed hotel: plusemu-update -Themes
+# PLUSEMU_CLIENT_THEMES=all|standard,liquid-glass,cyberpunk picks the client looks without the question: "standard" is
+# the built-in look, the others are themes. At least one look stays on. Updates keep the choice and turn new themes on.
+# Choose again on an installed hotel: plusemu-update -Themes
 
 param([string]$GuideMode, [switch]$Local, [switch]$Update, [switch]$Check, [switch]$Yes, [switch]$Rollback, [switch]$Assets, [switch]$WithAssets, [switch]$InstallCamera, [switch]$WithAir, [string]$Language, [switch]$Themes)
 
@@ -390,19 +391,23 @@ function Expand-ClientRelease($Version, $Dir, $ThemesDir = $null) {
 
 # ---------------------------------------------------------------- client themes
 # A Volt release ships theme folders. The installed release keeps them in client-themes, outside the web root,
-# and the owner picks which of them go into client\themes. The state file keeps the ones turned off, so new themes arrive on.
+# and the owner picks which of them go into client\themes. The looks players may pick are the standard look of Volt
+# (id "standard", built in, so it has no folder) and the picked themes; at least one stays on.
+# The state file keeps the looks turned off, so new themes arrive on.
 
 # The theme folders in $Dir with an id that Volt accepts, sorted.
 function Get-ClientThemeIds($Dir) {
     if (-not $Dir -or -not (Test-Path -LiteralPath $Dir)) { return }
     $ids = [string[]]@(Get-ChildItem -LiteralPath $Dir -Directory | Where-Object {
-        $_.Name -cmatch '^[a-z][a-z0-9]*(-[a-z0-9]+)*$' -and $_.Name.Length -ge 3 -and $_.Name.Length -le 24 -and (Test-Path -LiteralPath (Join-Path $_.FullName 'theme.json'))
+        $_.Name -cmatch '^[a-z][a-z0-9]*(-[a-z0-9]+)*$' -and $_.Name.Length -ge 3 -and $_.Name.Length -le 24 -and $_.Name -cne 'standard' -and (Test-Path -LiteralPath (Join-Path $_.FullName 'theme.json'))
     } | ForEach-Object Name)
     [Array]::Sort($ids, [StringComparer]::Ordinal)
     return $ids
 }
 
+# The name in theme.json, or the id. The standard look is "Standard", as players see it.
 function Get-ClientThemeName($Folder) {
+    if ((Split-Path $Folder -Leaf) -ceq 'standard') { return 'Standard' }
     try { $name = (Get-Content -LiteralPath (Join-Path $Folder 'theme.json') -Raw -Encoding UTF8 | ConvertFrom-Json).name } catch { $name = $null }
     if ($name -is [string] -and $name.Trim()) { return $name -replace '\p{Cc}', '' }
     return Split-Path $Folder -Leaf
@@ -415,7 +420,7 @@ function Get-ClientThemesOff {
 
 function Test-ClientThemeOn($Id) { return @(Get-ClientThemesOff) -cnotcontains $Id }
 
-# The themes that all, none, or numbers and ids name. $null for any other answer.
+# The looks that all, none, or numbers and ids name. $null for any other answer.
 function Resolve-ClientThemes($Answer, [string[]]$Ids) {
     $text = "$Answer".ToLowerInvariant()
     $compact = $text -replace '\s', ''
@@ -446,13 +451,14 @@ function Test-ChecklistConsole {
     catch { return $false }
 }
 
-# Arrow keys move, Space turns a theme on or off, Enter continues. Returns the themes that are on.
+# Arrow keys move, Space turns a look on or off, Enter continues. Returns the looks that are on.
 function Read-ClientThemeChecklist($Dir, [string[]]$Ids) {
     $names = @($Ids | ForEach-Object { Get-ClientThemeName (Join-Path $Dir $_) })
     $on = @($Ids | ForEach-Object { Test-ClientThemeOn $_ })
     $width = [Console]::WindowWidth - 1
     $at = 0
     $top = -1
+    $note = ''
     Write-Host ''
     while ($true) {
         if ($top -ge 0) { [Console]::SetCursorPosition(0, $top) }
@@ -461,11 +467,16 @@ function Read-ClientThemeChecklist($Dir, [string[]]$Ids) {
             if ($i -eq $at) { Write-Host "  > [$mark] $($names[$i])".PadRight($width).Substring(0, $width) -ForegroundColor Cyan }
             else { Write-Host "    [$mark] $($names[$i])".PadRight($width).Substring(0, $width) }
         }
-        Write-Host '  Up and Down: move    Space: turn on or off    Enter: continue'.PadRight($width).Substring(0, $width) -NoNewline
+        if ($note) { Write-Host "  $note".PadRight($width).Substring(0, $width) -NoNewline -ForegroundColor Yellow }
+        else { Write-Host '  Up and Down: move    Space: turn on or off    Enter: continue'.PadRight($width).Substring(0, $width) -NoNewline }
         if ($top -lt 0) { $top = [Console]::CursorTop - $Ids.Count }
+        $note = ''
         $key = [Console]::ReadKey($true)
         if ($key.Key -eq 'Enter') { break }
-        if ($key.Key -eq 'Spacebar') { $on[$at] = -not $on[$at] }
+        if ($key.Key -eq 'Spacebar') {
+            if ($on[$at] -and @($on | Where-Object { $_ }).Count -eq 1) { $note = 'At least one look must stay on.' }
+            else { $on[$at] = -not $on[$at] }
+        }
         if (($key.Key -eq 'UpArrow' -or $key.KeyChar -eq 'k') -and $at -gt 0) { $at-- }
         if (($key.Key -eq 'DownArrow' -or $key.KeyChar -eq 'j') -and $at -lt $Ids.Count - 1) { $at++ }
     }
@@ -473,7 +484,7 @@ function Read-ClientThemeChecklist($Dir, [string[]]$Ids) {
     return , [string[]]@(for ($i = 0; $i -lt $Ids.Count; $i++) { if ($on[$i]) { $Ids[$i] } })
 }
 
-# The numbered question, for a console without the checklist. Returns the picked themes.
+# The numbered question, for a console without the checklist. Returns the picked looks.
 function Read-ClientThemeNumbers($Dir, [string[]]$Ids) {
     $numbers = @()
     for ($i = 0; $i -lt $Ids.Count; $i++) {
@@ -481,11 +492,11 @@ function Read-ClientThemeNumbers($Dir, [string[]]$Ids) {
         if (Test-ClientThemeOn $Ids[$i]) { $mark = 'x'; $numbers += $i + 1 }
         Say "    $($i + 1)) [$mark] $(Get-ClientThemeName (Join-Path $Dir $Ids[$i]))"
     }
-    $default = if ($numbers.Count) { $numbers -join ' ' } else { 'none' }
     while ($true) {
-        $picked = Resolve-ClientThemes (Ask 'Themes to install: their numbers, all or none' $default) $Ids
-        if ($null -ne $picked) { return , $picked }
-        Say '  Type the numbers of the themes you want, for example 1 2. Or type all, or none.' 'Yellow'
+        $picked = Resolve-ClientThemes (Ask 'Looks to offer: their numbers, or all' ($numbers -join ' ')) $Ids
+        if ($null -eq $picked) { Say '  Type the numbers of the looks you want, for example 1 2. Or type all.' 'Yellow' }
+        elseif (-not $picked.Count) { Say '  At least one look must stay on.' 'Yellow' }
+        else { return , $picked }
     }
 }
 
@@ -493,21 +504,27 @@ function Read-ClientThemeNumbers($Dir, [string[]]$Ids) {
 function Select-ClientThemes($Dir) {
     $ids = [string[]]@(Get-ClientThemeIds $Dir)
     if (-not $ids.Count) { return $false }
+    $ids = [string[]]@(@('standard') + $ids)
+    $picked = [string[]]@($ids | Where-Object { Test-ClientThemeOn $_ })
+    # A saved choice can leave no look of this client on, for example when a release stops shipping a theme.
+    if (-not $picked.Count) {
+        $picked = [string[]]@('standard')
+        Set-ClientThemesOff $ids $picked
+        Say '      No look of this client was on, so the standard look is on again.' 'Yellow'
+    }
     $answer = Get-Setting 'PLUSEMU_CLIENT_THEMES' ''
     if ($answer) {
         $picked = Resolve-ClientThemes $answer $ids
-        if ($null -eq $picked) { throw "PLUSEMU_CLIENT_THEMES=$answer names a theme this client does not have. Use all, none, or ids separated by commas from: $($ids -join ','). Nothing was changed." }
-    } elseif ($script:AssumeYes -or (Get-Setting 'PLUSEMU_YES' '0') -eq '1') {
-        $picked = [string[]]@($ids | Where-Object { Test-ClientThemeOn $_ })
-    } else {
+        if ($null -eq $picked) { throw "PLUSEMU_CLIENT_THEMES=$answer names a look this client does not have. Use all, or ids separated by commas from: $($ids -join ','). Nothing was changed." }
+        if (-not $picked.Count) { throw "PLUSEMU_CLIENT_THEMES=$answer turns every look off. At least one look must stay on. Nothing was changed." }
+    } elseif (-not ($script:AssumeYes -or (Get-Setting 'PLUSEMU_YES' '0') -eq '1')) {
         Say ''
         Say '  Client themes change how the game windows look. Players pick one in the client settings.' 'White'
-        Say '  The standard look is always there, also when every theme is off.'
+        Say '  Standard is the built-in look. At least one look must stay on.'
         if (Test-ChecklistConsole) { $picked = Read-ClientThemeChecklist $Dir $ids } else { $picked = Read-ClientThemeNumbers $Dir $ids }
     }
     Set-ClientThemesOff $ids $picked
-    $names = @($picked | ForEach-Object { Get-ClientThemeName (Join-Path $Dir $_) })
-    if ($names.Count) { Ok "Client themes: $($names -join ', ')" } else { Ok 'Client themes: none, so players see the standard look' }
+    Ok "Client looks: $(@($picked | ForEach-Object { Get-ClientThemeName (Join-Path $Dir $_) }) -join ', ')"
     return $true
 }
 
@@ -529,11 +546,18 @@ function Install-ClientThemes($Dir, $Client, $Previous = $null) {
     try { $ui = Get-Content -LiteralPath $config -Raw -Encoding UTF8 | ConvertFrom-Json }
     catch { Say '      Kept configuration/ui-config.json as it is: it is not plain JSON, so the list of client themes was not changed.' 'Yellow'; return }
     $before = $ui | ConvertTo-Json -Depth 20
+    $picked = [string[]]@($ids | Where-Object { Test-ClientThemeOn $_ })
+    $standard = Test-ClientThemeOn 'standard'
+    Set-JsonValue $ui 'theme.standard' $standard
     # theme.choices: the picked themes, then the owner's own themes that it already lists.
     $own = @(@($ui.'theme.choices') | Where-Object { $_ -is [string] -and $known -cnotcontains $_ })
-    Set-JsonValue $ui 'theme.choices' ([object[]]@(@($ids | Where-Object { Test-ClientThemeOn $_ }) + $own))
+    Set-JsonValue $ui 'theme.choices' ([object[]]@(@($picked) + $own))
     $active = $ui.'theme.active'
-    if ($active -is [string] -and $known -ccontains $active -and -not (Test-Path -LiteralPath (Join-Path $themes $active))) {
+    # Without the standard look, a player who did not pick gets theme.active, so it must name an installed theme.
+    if (-not $standard -and -not ($active -is [string] -and $active -and (Test-Path -LiteralPath (Join-Path $themes $active)))) {
+        Set-JsonValue $ui 'theme.active' $picked[0]
+        Say "      Players who did not pick a look now see $(Get-ClientThemeName (Join-Path $Dir $picked[0])), because the standard look is off." 'Yellow'
+    } elseif ($active -is [string] -and $known -ccontains $active -and -not (Test-Path -LiteralPath (Join-Path $themes $active))) {
         $ui.PSObject.Properties.Remove('theme.active')
         Say "      The default client theme of the hotel was $active. It is not installed now, so players who did not pick a theme see the standard look." 'Yellow'
     }
@@ -545,8 +569,12 @@ function Install-ClientThemes($Dir, $Client, $Previous = $null) {
 function Sync-RestoredClientThemes {
     $ids = [string[]]@(Get-ClientThemeIds (Join-Path $HotelRoot 'client-themes'))
     if (-not $ids.Count) { return }
-    $themes = Join-Path (Join-Path $HotelRoot 'client') 'themes'
-    Set-ClientThemesOff $ids ([string[]]@($ids | Where-Object { Test-Path -LiteralPath (Join-Path $themes $_) }))
+    $client = Join-Path $HotelRoot 'client'
+    $picked = [string[]]@($ids | Where-Object { Test-Path -LiteralPath (Join-Path (Join-Path $client 'themes') $_) })
+    try { $standard = (Get-Content -LiteralPath (Join-Path (Join-Path $client 'configuration') 'ui-config.json') -Raw -Encoding UTF8 | ConvertFrom-Json).'theme.standard' -ne $false }
+    catch { $standard = $true }
+    if ($standard) { $picked = [string[]]@(@('standard') + $picked) }
+    Set-ClientThemesOff ([string[]]@(@('standard') + $ids)) $picked
     Save-State
 }
 
@@ -1053,7 +1081,7 @@ function Write-ClientConfig($Dir = (Join-Path (Join-Path $HotelRoot 'client') 'c
         if (Test-Path $path) {
             try {
                 $installed = Get-Content $path -Raw -Encoding UTF8 | ConvertFrom-Json
-                foreach ($name in 'plugins.enabled', 'theme.active', 'theme.choices', 'base.locale') {
+                foreach ($name in 'plugins.enabled', 'theme.active', 'theme.choices', 'theme.standard', 'base.locale') {
                     if ($installed.PSObject.Properties[$name]) { $kept[$name] = $installed.$name }
                 }
             } catch { }

@@ -26,8 +26,9 @@
 # On an installed hotel, turn it on with: sudo plusemu-update --with-air
 # --language <code> (or PLUSEMU_LANGUAGE) shows the client texts, furniture names and website in that language:
 # en, de, nl, fr, es, it, fi, tr or br. Updates keep it. On an installed hotel: sudo plusemu-update --language de
-# PLUSEMU_CLIENT_THEMES=all|none|liquid-glass,cyberpunk picks the client themes without the question. Updates keep the
-# choice and turn new themes on. Choose again on an installed hotel: sudo plusemu-update --themes
+# PLUSEMU_CLIENT_THEMES=all|standard,liquid-glass,cyberpunk picks the client looks without the question: "standard" is
+# the built-in look, the others are themes. At least one look stays on. Updates keep the choice and turn new themes on.
+# Choose again on an installed hotel: sudo plusemu-update --themes
 set -Eeuo pipefail
 shopt -u patsub_replacement 2> /dev/null || true # bash 5.2 would expand "&" in template values
 
@@ -526,35 +527,38 @@ select_language() { # select_language [saved choice]: sets HOTEL_LANGUAGE from -
 
 # ---------------------------------------------------------------- client themes
 # A Volt release ships theme folders. The installed release keeps them in $HOTEL_ROOT/client-themes, outside the web root,
-# and the owner picks which of them go into client/themes. The state file keeps the ones turned off, so new themes arrive on.
+# and the owner picks which of them go into client/themes. The looks players may pick are the standard look of Volt
+# (id "standard", built in, so it has no folder) and the picked themes; at least one stays on.
+# The state file keeps the looks turned off, so new themes arrive on.
 
 client_theme_ids() { # client_theme_ids <dir>: the theme folders in <dir> with an id that Volt accepts, one per line, sorted
     local folder id
     for folder in "$1"/*/; do
         id=${folder%/}
         id=${id##*/}
-        if [[ $id =~ ^[a-z][a-z0-9]*(-[a-z0-9]+)*$ ]] && ((${#id} >= 3 && ${#id} <= 24)) && [ -f "$folder/theme.json" ]; then
+        if [[ $id =~ ^[a-z][a-z0-9]*(-[a-z0-9]+)*$ ]] && ((${#id} >= 3 && ${#id} <= 24)) && [ "$id" != standard ] && [ -f "$folder/theme.json" ]; then
             printf '%s\n' "$id"
         fi
     done | LC_ALL=C sort
 }
 
-client_theme_name() { # client_theme_name <theme folder>: the name in its theme.json, or its id
+client_theme_name() { # client_theme_name <theme folder>: the name in its theme.json, or its id; "Standard" for the standard look, as players see it
     local name
+    if [ "${1##*/}" = standard ]; then printf Standard && return; fi
     name=$(jq -r 'if (.name | type) == "string" then .name else empty end' "$1/theme.json" 2> /dev/null | tr -d '[:cntrl:]') || name=''
     printf '%s' "${name:-${1##*/}}"
 }
 
 client_theme_on() { [[ ,${CLIENT_THEMES_OFF:-}, != *",$1,"* ]]; }
 
-client_themes_answer() { # client_themes_answer <answer> <id>...: sets PICKED to the themes that all, none, or numbers and ids name; fails on anything else
+client_themes_answer() { # client_themes_answer <answer> <id>...: sets PICKED to the looks that all, or numbers and ids name; status 2 when no look is on, 1 on anything else
     local answer=${1,,} word id
     shift
     local -A named=()
     PICKED=()
     case ${answer//[[:space:]]/} in
         all) PICKED=("$@") && return ;;
-        none) return ;;
+        none) return 2 ;;
         '' | *[!a-z0-9,-]*) return 1 ;;
     esac
     for word in ${answer//,/ }; do
@@ -569,6 +573,7 @@ client_themes_answer() { # client_themes_answer <answer> <id>...: sets PICKED to
     for id in "$@"; do
         if [ -n "${named[$id]:-}" ]; then PICKED+=("$id"); fi
     done
+    ((${#PICKED[@]})) || return 2
 }
 
 client_themes_off() { # client_themes_off <id>...: sets CLIENT_THEMES_OFF to the release's themes that PICKED leaves out, and keeps the saved ones the release lacks
@@ -585,11 +590,11 @@ client_themes_off() { # client_themes_off <id>...: sets CLIENT_THEMES_OFF to the
 client_themes_intro() {
     say ""
     say "  ${bold}Client themes${reset} change how the game windows look. Players pick one in the client settings."
-    say "  The standard look is always there, also when every theme is off."
+    say "  Standard is the built-in look. At least one look must stay on."
 }
 
-client_themes_checklist() { # client_themes_checklist <dir> <id>...: arrow keys move, Space turns a theme on or off, Enter continues; sets PICKED
-    local dir=$1 key rest at=0 i in
+client_themes_checklist() { # client_themes_checklist <dir> <id>...: arrow keys move, Space turns a look on or off, Enter continues; sets PICKED
+    local dir=$1 key rest at=0 i in note=''
     shift
     local -a ids=("$@") names=() marks=()
     for i in "${!ids[@]}"; do
@@ -607,11 +612,20 @@ client_themes_checklist() { # client_themes_checklist <dir> <id>...: arrow keys 
                 printf '\r\e[K    [%s] %s\n' "${marks[i]}" "${names[i]}" >&3
             fi
         done
-        printf '\r\e[K  Up and Down: move    Space: turn on or off    Enter: continue' >&3
+        printf '\r\e[K  %s' "${note:-Up and Down: move    Space: turn on or off    Enter: continue}" >&3
+        note=''
         IFS= read -rsn1 -u "$in" key || break
         case $key in
             '') break ;;
-            ' ') if [ "${marks[at]}" = x ]; then marks[at]=' '; else marks[at]=x; fi ;;
+            ' ')
+                if [ "${marks[at]}" != x ]; then
+                    marks[at]=x
+                elif [[ ${marks[*]} == *x*x* ]]; then
+                    marks[at]=' '
+                else
+                    note="${yellow}At least one look must stay on.${reset}"
+                fi
+                ;;
             k) key=up ;;
             j) key=down ;;
             $'\e')
@@ -635,7 +649,7 @@ client_themes_checklist() { # client_themes_checklist <dir> <id>...: arrow keys 
 }
 
 client_themes_question() { # client_themes_question <dir> <id>...: the numbered question, for a terminal without the checklist; sets PICKED
-    local dir=$1 i id mark themes numbers=()
+    local dir=$1 i id mark looks status numbers=()
     shift
     for ((i = 1; i <= $#; i++)); do
         id=${!i} mark=' '
@@ -643,26 +657,42 @@ client_themes_question() { # client_themes_question <dir> <id>...: the numbered 
         say "    $i) [$mark] $(client_theme_name "$dir/$id")"
     done
     while true; do
-        ask themes "Themes to install: their numbers, all or none" "${numbers[*]:-none}"
-        if client_themes_answer "$themes" "$@"; then return; fi
-        say "  ${yellow}Type the numbers of the themes you want, for example 1 2. Or type all, or none.${reset}"
+        ask looks "Looks to offer: their numbers, or all" "${numbers[*]}"
+        status=0
+        client_themes_answer "$looks" "$@" || status=$?
+        case $status in
+            0) return ;;
+            2) say "  ${yellow}At least one look must stay on.${reset}" ;;
+            *) say "  ${yellow}Type the numbers of the looks you want, for example 1 2. Or type all.${reset}" ;;
+        esac
     done
 }
 
 select_client_themes() { # select_client_themes <dir>: sets CLIENT_THEMES_OFF from PLUSEMU_CLIENT_THEMES, the terminal or the saved choice
-    local dir=$1 id names=()
+    local dir=$1 id status names=()
     local -a ids
     mapfile -t ids < <(client_theme_ids "$dir")
     [ "${#ids[@]}" -gt 0 ] || return 0
+    ids=(standard "${ids[@]}")
+    PICKED=()
+    for id in "${ids[@]}"; do
+        if client_theme_on "$id"; then PICKED+=("$id"); fi
+    done
+    # A saved choice can leave no look of this client on, for example when a release stops shipping a theme.
+    if [ "${#PICKED[@]}" = 0 ]; then
+        PICKED=(standard)
+        client_themes_off "${ids[@]}"
+        say "      ${yellow}No look of this client was on, so the standard look is on again.${reset}"
+    fi
     if [ -n "${PLUSEMU_CLIENT_THEMES:-}" ]; then
-        client_themes_answer "$PLUSEMU_CLIENT_THEMES" "${ids[@]}" ||
-            die "PLUSEMU_CLIENT_THEMES=$PLUSEMU_CLIENT_THEMES names a theme this client does not have. Use all, none, or ids separated by commas from: $(paste -sd, - < <(printf '%s\n' "${ids[@]}")). Nothing was changed."
-    elif [ "${PLUSEMU_YES:-0}" = 1 ]; then
-        PICKED=()
-        for id in "${ids[@]}"; do
-            if client_theme_on "$id"; then PICKED+=("$id"); fi
-        done
-    else
+        status=0
+        client_themes_answer "$PLUSEMU_CLIENT_THEMES" "${ids[@]}" || status=$?
+        if [ "$status" = 2 ]; then
+            die "PLUSEMU_CLIENT_THEMES=$PLUSEMU_CLIENT_THEMES turns every look off. At least one look must stay on. Nothing was changed."
+        elif [ "$status" != 0 ]; then
+            die "PLUSEMU_CLIENT_THEMES=$PLUSEMU_CLIENT_THEMES names a look this client does not have. Use all, or ids separated by commas from: $(paste -sd, - < <(printf '%s\n' "${ids[@]}")). Nothing was changed."
+        fi
+    elif [ "${PLUSEMU_YES:-0}" != 1 ]; then
         client_themes_intro
         # The checklist needs a terminal that understands cursor keys; the numbered question also works without one.
         if [[ ${TERM:-dumb} != dumb ]] && { [ -t 0 ]; } 2> /dev/null < "$TTY"; then
@@ -674,11 +704,7 @@ select_client_themes() { # select_client_themes <dir>: sets CLIENT_THEMES_OFF fr
     client_themes_off "${ids[@]}"
     THEMES_SELECTED=1
     for id in "${PICKED[@]}"; do names+=("$(client_theme_name "$dir/$id")"); done
-    if [ "${#names[@]}" -gt 0 ]; then
-        ok "Client themes: $(printf '%s\n' "${names[@]}" | paste -sd, - | sed 's/,/, /g')"
-    else
-        ok "Client themes: none, so players see the standard look"
-    fi
+    ok "Client looks: $(printf '%s\n' "${names[@]}" | paste -sd, - | sed 's/,/, /g')"
 }
 
 remember_client_themes() { # keeps CLIENT_THEMES_OFF in the state file, so updates keep the choice
@@ -691,7 +717,7 @@ remember_client_themes() { # keeps CLIENT_THEMES_OFF in the state file, so updat
 }
 
 apply_client_themes() { # apply_client_themes <dir> <client dir> [previous dir]: the picked themes of <dir> into client/themes, and the theme settings
-    local dir=$1 client=$2 previous=${3:-} id config=$2/configuration/ui-config.json picked managed new active
+    local dir=$1 client=$2 previous=${3:-} id config=$2/configuration/ui-config.json picked managed new active first standard=false
     local -a ids known
     mapfile -t ids < <(client_theme_ids "$dir")
     [ "${#ids[@]}" -gt 0 ] || return 0
@@ -705,14 +731,20 @@ apply_client_themes() { # apply_client_themes <dir> <client dir> [previous dir]:
     [ -f "$config" ] || return 0
     picked=$(for id in "${ids[@]}"; do if client_theme_on "$id"; then printf '%s\n' "$id"; fi; done | jq -Rsc 'split("\n") | map(select(. != ""))')
     managed=$(printf '%s\n' "${known[@]}" | jq -Rsc 'split("\n") | map(select(. != ""))')
+    if client_theme_on standard; then standard=true; fi
     # theme.choices: the picked themes, then the owner's own themes that it already lists.
-    if ! new=$(jq --indent 4 --argjson picked "$picked" --argjson managed "$managed" \
-        '."theme.choices" = ($picked + [(."theme.choices" // []) | if type == "array" then .[] else empty end | select(IN($managed[]) | not)])' "$config" 2> /dev/null); then
+    if ! new=$(jq --indent 4 --argjson picked "$picked" --argjson managed "$managed" --argjson standard "$standard" \
+        '."theme.standard" = $standard | ."theme.choices" = ($picked + [(."theme.choices" // []) | if type == "array" then .[] else empty end | select(IN($managed[]) | not)])' "$config" 2> /dev/null); then
         say "      ${yellow}Kept configuration/ui-config.json as it is: it is not plain JSON, so the list of client themes was not changed.${reset}"
         return 0
     fi
     active=$(jq -r '."theme.active" | if type == "string" then . else "" end' <<< "$new")
-    if [ -n "$active" ] && printf '%s\n' "${known[@]}" | grep -qxF -- "$active" && [ ! -d "$client/themes/$active" ]; then
+    # Without the standard look, a player who did not pick gets theme.active, so it must name an installed theme.
+    if [ "$standard" = false ] && { [ -z "$active" ] || [ ! -d "$client/themes/$active" ]; }; then
+        first=$(jq -r '.[0]' <<< "$picked")
+        new=$(jq --indent 4 --arg first "$first" '."theme.active" = $first' <<< "$new")
+        say "      ${yellow}Players who did not pick a look now see $(client_theme_name "$dir/$first"), because the standard look is off.${reset}"
+    elif [ -n "$active" ] && printf '%s\n' "${known[@]}" | grep -qxF -- "$active" && [ ! -d "$client/themes/$active" ]; then
         new=$(jq --indent 4 'del(."theme.active")' <<< "$new")
         say "      ${yellow}The default client theme of the hotel was $active. It is not installed now, so players who did not pick a theme see the standard look.${reset}"
     fi
@@ -1130,7 +1162,7 @@ write_client_config() { # write_client_config [dir]
         # The owner chooses the client plugins, the themes and the form of the client language, so a rerun keeps them.
         kept=''
         if [ -f "$config/$file" ]; then
-            kept=$(jq -c 'with_entries(select(.key | IN("plugins.enabled", "theme.active", "theme.choices", "base.locale")))' "$config/$file" 2> /dev/null) || kept=''
+            kept=$(jq -c 'with_entries(select(.key | IN("plugins.enabled", "theme.active", "theme.choices", "theme.standard", "base.locale")))' "$config/$file" 2> /dev/null) || kept=''
         fi
         render "$TEMPLATES/$file" "$config/$file"
         if [ -n "$kept" ] && ! jq -e --argjson kept "$kept" '. + $kept == .' "$config/$file" > /dev/null; then
@@ -4068,16 +4100,17 @@ rollback_update() {
     say "  ${green}${bold}Done.${reset} To undo this, run the same command again: sudo plusemu-update --rollback"
 }
 
-restored_client_themes() { # after a restore: the saved choice of client themes is what the restored client has
+restored_client_themes() { # after a restore: the saved choice of client looks is what the restored client has
     local id
     local -a ids
     mapfile -t ids < <(client_theme_ids "$HOTEL_ROOT/client-themes")
     [ "${#ids[@]}" -gt 0 ] || return 0
     PICKED=()
+    if [ "$(jq -r '."theme.standard"' "$HOTEL_ROOT/client/configuration/ui-config.json" 2> /dev/null)" != false ]; then PICKED+=(standard); fi
     for id in "${ids[@]}"; do
         if [ -d "$HOTEL_ROOT/client/themes/$id" ]; then PICKED+=("$id"); fi
     done
-    client_themes_off "${ids[@]}"
+    client_themes_off standard "${ids[@]}"
     remember_client_themes
 }
 
