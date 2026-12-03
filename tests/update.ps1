@@ -313,10 +313,9 @@ try {
     Assert ((Get-Text (Join-Path $client 'index.html')) -eq 'client client-v2.0.0') 'The new client was not installed'
     Assert ((Test-Path (Join-Path (Join-Path $client 'assets') 'index-client-v2.0.0.js')) -and -not (Test-Path (Join-Path (Join-Path $client 'assets') 'index-old.js'))) 'Old client bundles were kept'
     Assert ((Test-Path (Join-Path $client 'ads.txt')) -and (Test-Path (Join-Path (Join-Path $client 'plugins') 'mine.js'))) 'Client files were lost'
-    Assert (-not (Test-Path (Join-Path (Join-Path $emulator 'plugins') 'stock.dll')) -and -not (Test-Path (Join-Path (Join-Path $client 'plugins') 'room-builder.js')) -and
-        -not (Test-Path (Join-Path (Join-Path $client 'themes') 'demo'))) 'A release brought files into the owner''s plugins or themes'
-    # A hotel installed before themes existed gets an empty themes folder.
-    Assert ((Test-Path (Join-Path $client 'themes') -PathType Container) -and -not (Get-ChildItem -Force (Join-Path $client 'themes'))) 'The empty themes folder is missing'
+    Assert (-not (Test-Path (Join-Path (Join-Path $emulator 'plugins') 'stock.dll')) -and -not (Test-Path (Join-Path (Join-Path $client 'plugins') 'room-builder.js'))) 'A release brought files into the owner''s plugins'
+    # A hotel installed before themes existed gets a themes folder with the release's themes, all on.
+    Assert ((@(Get-ChildItem -Force (Join-Path $client 'themes') | ForEach-Object Name) -join ' ') -eq 'demo' -and (Test-Path (Join-Path (Join-Path (Join-Path $client 'themes') 'demo') 'theme.json'))) 'The release''s themes were not installed'
     Assert ((Test-Path (Join-Path $clientConfig 'pets.json')) -and (Test-Path (Join-Path $clientConfig 'UITexts_en.jsonc'))) 'Client configuration files were lost'
     $renderer = Get-Json (Join-Path $clientConfig 'renderer-config.json')
     Assert ($renderer.'socket.url' -eq 'wss://custom.example.com/game' -and $renderer.'my.setting' -eq 1) 'Custom renderer settings were lost'
@@ -616,14 +615,16 @@ try {
     $script:LatestEmulator = 'v4.0.0'; $script:LatestClient = 'v5.0.0'
     Invoke-TestUpdate -Yes
     Assert ((Get-Text (Join-Path $emulator 'Plus Emulator.exe')) -eq 'emulator v4.0.0' -and (Get-Text (Join-Path $client 'index.html')) -eq 'client v5.0.0') 'The releases were not installed'
-    # The folders come through as they were, empty folders too, and the releases bring no files into them.
+    # The folders come through as they were, empty folders too. The releases bring no files into the plugin folders,
+    # and only their own theme folders into the themes folder.
     Assert ((Get-Tree $emulatorPlugins) -ceq (Get-Tree (Join-Path (Join-Path $owner 'emulator') 'plugins'))) "Emulator plugins changed:`n$(Get-Tree $emulatorPlugins)"
-    foreach ($folder in 'plugins', 'themes') {
-        Assert ((Get-Tree (Join-Path $client $folder)) -ceq (Get-Tree (Join-Path (Join-Path $owner 'client') $folder))) "Client $folder changed:`n$(Get-Tree (Join-Path $client $folder))"
-    }
+    Assert ((Get-Tree (Join-Path $client 'plugins')) -ceq (Get-Tree (Join-Path (Join-Path $owner 'client') 'plugins'))) "Client plugins changed:`n$(Get-Tree (Join-Path $client 'plugins'))"
+    Remove-Item (Join-Path (Join-Path (Join-Path $owner 'client') 'themes') 'demo') -Recurse -Force -ErrorAction SilentlyContinue
+    $ownThemes = (Get-Tree (Join-Path $client 'themes')) -split "`n" | Where-Object { $_ -notmatch '^[\\/]demo([\\/]|\s)' }
+    Assert (($ownThemes -join "`n") -ceq (Get-Tree (Join-Path (Join-Path $owner 'client') 'themes'))) "Client themes changed:`n$(Get-Tree (Join-Path $client 'themes'))"
     $ui = Get-Json $uiFile
     Assert ((@($ui.'plugins.enabled') -join ',') -eq 'battlepass' -and $ui.'theme.active' -eq 'neon') "The plugin list or the theme was lost: $(Get-Content $uiFile -Raw)"
-    Assert ((@($ui.'theme.choices') -join ',') -eq 'liquid-glass,neon') "The list of themes that players can pick was lost: $(Get-Content $uiFile -Raw)"
+    Assert ((@($ui.'theme.choices') -join ',') -eq 'demo,liquid-glass,neon') "The list of themes that players can pick was lost: $(Get-Content $uiFile -Raw)"
     Assert ((Get-Json $rendererFile).'base.locale' -eq 'en-GB') 'The update replaced a client language set by hand'
     # The update brings the newest backup command, which holds the plugins and themes. -Check leaves it alone.
     Assert ((Get-Content $BackupScript -Raw).Contains('client/themes')) 'The update did not bring the newest backup command'
