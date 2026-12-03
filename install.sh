@@ -26,6 +26,8 @@
 # On an installed hotel, turn it on with: sudo plusemu-update --with-air
 # --language <code> (or PLUSEMU_LANGUAGE) shows the client texts, furniture names and website in that language:
 # en, de, nl, fr, es, it, fi, tr or br. Updates keep it. On an installed hotel: sudo plusemu-update --language de
+# PLUSEMU_CLIENT_THEMES=all|none|liquid-glass,cyberpunk picks the client themes without the question. Updates keep the
+# choice and turn new themes on. Choose again on an installed hotel: sudo plusemu-update --themes
 set -Eeuo pipefail
 shopt -u patsub_replacement 2> /dev/null || true # bash 5.2 would expand "&" in template values
 
