@@ -237,9 +237,9 @@ grep -q 'runuser .*--migrate' "$TEST_DIR/calls"
 [[ $(< "$client/index.html") == 'client client-v2.0.0' ]]
 [[ -f "$client/assets/index-client-v2.0.0.js" && ! -e "$client/assets/index-old.js" ]]
 [[ -f "$client/ads.txt" && -f "$client/plugins/mine.js" ]]
-[[ ! -e "$emulator/plugins/stock.dll" && ! -e "$client/plugins/room-builder.js" && ! -e "$client/themes/demo" ]]
-# A hotel installed before themes existed gets an empty themes folder.
-[[ -d "$client/themes" && -z $(ls -A "$client/themes") ]]
+[[ ! -e "$emulator/plugins/stock.dll" && ! -e "$client/plugins/room-builder.js" ]]
+# A hotel installed before themes existed gets a themes folder with the release's themes, all on.
+[[ $(ls -A "$client/themes") == demo && -f "$client/themes/demo/theme.json" ]]
 [[ -f "$client/configuration/pets.json" && -f "$client/configuration/UITexts_en.jsonc" ]]
 renderer=$client/configuration/renderer-config.json
 [[ $(jq -r '."socket.url"' "$renderer") == wss://custom.example.com/game ]]
@@ -582,12 +582,13 @@ LATEST_EMULATOR=v4.0.0 LATEST_CLIENT=v5.0.0
 : > "$TEST_DIR/calls"
 run_update --yes
 [[ $(< "$emulator/Plus Emulator") == 'emulator v4.0.0' && $(< "$client/index.html") == 'client v5.0.0' ]]
-# The folders come through as they were, empty folders too, and the releases bring no files into them.
+# The folders come through as they were, empty folders too. The releases bring no files into the plugin folders,
+# and only their own theme folders into the themes folder.
 diff -r "$TEST_DIR/owner/emulator/plugins" "$emulator/plugins"
 diff -r "$TEST_DIR/owner/client/plugins" "$client/plugins"
-diff -r "$TEST_DIR/owner/client/themes" "$client/themes"
+diff -r -x demo "$TEST_DIR/owner/client/themes" "$client/themes"
 [[ $(jq -c '."plugins.enabled"' "$ui") == '["battlepass"]' && $(jq -r '."theme.active"' "$ui") == neon ]]
-[[ $(jq -c '."theme.choices"' "$ui") == '["liquid-glass","neon"]' ]]
+[[ $(jq -c '."theme.choices"' "$ui") == '["demo","liquid-glass","neon"]' ]]
 # The update keeps a client language set by hand.
 [[ $(jq -r '."base.locale"' "$renderer") == en-GB ]]
 # The update brings the newest rules: the web server checks plugin and theme files on each load, and the nightly backup holds them.
