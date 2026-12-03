@@ -383,34 +383,37 @@ Three folders belong to you. The installer creates them, an update never changes
 | `client/plugins` | Client plugins of Volt: one folder per plugin, with its `plugin.json`. |
 | `client/themes` | Themes of Volt: one folder per theme, with its `theme.json`. The installer also puts the client themes you picked here (see below). |
 
-In `client/configuration/ui-config.json`, three settings are yours:
+In `client/configuration/ui-config.json`, four settings are yours:
 
 - `plugins.enabled` lists the client plugins that Volt loads, for example `["battlepass"]`.
 - `theme.choices` lists the themes that a player can pick in the settings of the client, for example `["liquid-glass", "neon"]`. An empty list means players cannot pick.
 - `theme.active` names the theme of a player who did not pick one, for example `"neon"`. Empty means the standard look of Volt.
+- `theme.standard` is `false` when players cannot pick the standard look. The installer sets it from your choice of client looks (see below).
 
-A rerun of the installer and every update keep these three settings.
+A rerun of the installer and every update keep these four settings.
 
 ### Client themes
 
-The Volt client comes with themes, for example Liquid glass and Cyberpunk. A theme changes how the game windows look. Players pick one in the client settings. The standard look is always there, also when every theme is off.
+The Volt client comes with themes, for example Liquid glass and Cyberpunk. A theme changes how the game windows look. Players pick one look in the client settings: Standard, the built-in look of the client, or one of the themes.
 
-The installer asks which themes to install. Every theme is on, so you only turn off the ones you do not want:
+The installer asks which looks players can pick. Every look is on, so you only turn off the ones you do not want. At least one look must stay on:
 
 ```
   Client themes change how the game windows look. Players pick one in the client settings.
-  The standard look is always there, also when every theme is off.
+  Standard is the built-in look. At least one look must stay on.
 
-  > [x] Cyberpunk
+  > [x] Standard
+    [x] Cyberpunk
     [x] Liquid glass
   Up and Down: move    Space: turn on or off    Enter: continue
 ```
 
-Move with the Up and Down keys, press Space to turn a theme on or off, and press Enter to continue. A terminal that cannot show this list gets a short question instead: type the numbers of the themes you want, `all` or `none`.
+Move with the Up and Down keys, press Space to turn a look on or off, and press Enter to continue. When you try to turn off the last look that is on, the list says "At least one look must stay on." and keeps it on. A terminal that cannot show this list gets a short question instead: type the numbers of the looks you want, or `all`.
 
 - Only the themes you picked go into `client/themes`. A theme you turned off is removed, so its files are not on your server.
-- Players can pick the themes you picked. Your own themes in `theme.choices` stay in the list.
-- If the default theme of the hotel (`theme.active`) is no longer installed, the installer removes it and tells you. Players then see the standard look.
+- Players can pick the looks you picked. Your own themes in `theme.choices` stay in the list. With only one look, the client settings have no theme option.
+- When you turn Standard off, players no longer get it in the settings. A player who did not pick a look gets the default theme of the hotel (`theme.active`). If that is empty or not installed, the installer sets it to the first theme that is on and tells you. Standard stays inside the client: players still see it when a theme does not load, and in safe mode.
+- If Standard is on and the default theme of the hotel is no longer installed, the installer removes it and tells you. Players then see the standard look.
 - Your own theme folders are never changed or removed.
 - Every `plusemu-update` asks again, with your last choice already set. A new theme in a new client starts on.
 
@@ -424,9 +427,11 @@ sudo plusemu-update --themes
 plusemu-update -Themes
 ```
 
+The choice is saved as the looks you turned off (`CLIENT_THEMES_OFF='cyberpunk,standard'` in `/etc/plusemu/hotel.env`, `"ClientThemesOff": "cyberpunk,standard"` in `C:\ProgramData\PlusEMU\hotel.json`), so a new theme starts on. `standard` is the built-in look.
+
 The installer keeps the themes of the installed client in `client-themes`, next to the `client` folder, so it can install them again without a download. Do not change files there: the next update replaces them.
 
-For an unattended run, set `PLUSEMU_CLIENT_THEMES` (see [Unattended installs](#unattended-installs)). Without it, an update with no terminal keeps your last choice.
+For an unattended run, set `PLUSEMU_CLIENT_THEMES` (see [Unattended installs](#unattended-installs)). Without it, an update with no terminal keeps your last choice. A client from before themes asks nothing and changes nothing: players keep the standard look.
 
 The web server makes browsers check the files in `client/plugins` and `client/themes` on each load, so a changed file reaches players when they load the hotel page again. An installed hotel gets this rule with its next `plusemu-update` or installer run. On Linux, when you changed the `/client/` rules in `/etc/nginx/sites-available/hotel.conf` yourself, the update leaves them alone and shows the line to add.
 
@@ -642,7 +647,7 @@ plusemu-update
 - Installs the newest hotel files pack (furniture, clothing, effects, badges, texts, icons, sounds, about 550 MB) whenever it changed, so the hotel never misses stock content. Files you added to `hotel-files` stay. The emulator's clothing data (`Config/figuredata.xml`) is replaced by the release's one that matches the pack.
 - Keeps your `Config/` and `configuration/` files and anything you added. New settings are added, your own values stay.
 - Keeps your [plugins and themes](#plugins-and-themes) as they are: `emulator/plugins`, `client/plugins` and your own folders in `client/themes`. A release never brings files into the plugin folders.
-- Asks which [client themes](#client-themes) to install, with your last choice already set, and installs the new version of each picked theme. New themes start on.
+- Asks which [client looks](#client-themes) players can pick, with your last choice already set, and installs the new version of each picked theme. New themes start on.
 - Sets the web server rules and the nightly backup command to the newest version, also when nothing needs an update.
 - Sets up the camera when the new emulator release has it (see [Camera on an installed hotel](#camera-on-an-installed-hotel)).
 - With the [AIR client](#habbo-air-client) on: installs the newest AIR texts and client version, and keeps the handshake key.
@@ -655,8 +660,8 @@ plusemu-update
 - `install-camera`: set up the camera only, without updating anything (see [Camera on an installed hotel](#camera-on-an-installed-hotel)).
 - `with-air`: turn on the AIR client, without updating anything. Later updates keep it on (see [Habbo AIR client](#habbo-air-client)).
 - `language <code>`: switch the hotel's language, without updating anything. Later updates keep it (see [Hotel language](#hotel-language)).
-- `themes`: choose the [client themes](#client-themes) again, without updating or downloading anything. Later updates keep the choice.
-- `rollback`: restore the last backup. The database goes back too, so progress since then is lost. The client themes and their settings go back too.
+- `themes`: choose the [client looks](#client-themes) again, without updating or downloading anything. Later updates keep the choice.
+- `rollback`: restore the last backup. The database goes back too, so progress since then is lost. The client themes and their settings go back too, and so does the choice of client looks.
 - `assets`: hotel files only, without stopping the emulator. Adds every stock file the hotel lacks and leaves the files it already has as they are. Only the `gamedata` index (clothing, effects, products, texts) is replaced; the previous one is kept in the backups folder as `gamedata-<version>`. Run the full update afterwards when new clothing does not show: the emulator's clothing data comes with it.
 
 `--with-assets` is still accepted and does nothing: the hotel files are part of every update now.
@@ -780,7 +785,7 @@ To install without questions, set the answers in environment variables:
 | `PLUSEMU_ADMIN_EMAIL` | Admin email (default `admin@<domain>`, or `admin@localhost.test` for a local install) |
 | `PLUSEMU_THEME` | Website theme: `1` or `atom`, `2` or `dusk` (default), `3` or `official`. All three are built, so you can switch later in Housekeeping, under CMS settings, `theme`. |
 | `PLUSEMU_YES=1` | Skip the confirmation question |
-| `PLUSEMU_CLIENT_THEMES` | The [client themes](#client-themes) to install: `all`, `none`, or ids separated by commas, for example `liquid-glass,cyberpunk`. Works for installs, updates and `--themes`. Without it, a run with no terminal keeps the last choice (all themes the first time). |
+| `PLUSEMU_CLIENT_THEMES` | The [client looks](#client-themes) that players can pick: `all`, or ids separated by commas. `standard` is the built-in look, for example `standard,liquid-glass,cyberpunk`. A list without `standard` turns the standard look off, for example `cyberpunk`. At least one look must stay on: `none` or a list with no ids stops the run with a message and changes nothing. Works for installs, updates and `--themes`. Without it, a run with no terminal keeps the last choice (all looks the first time). |
 | `PLUSEMU_AIR=1` | Set up the [Habbo AIR client](#habbo-air-client) (the same as `--with-air` or `-WithAir`). Once on, it stays on. |
 | `PLUSEMU_LANGUAGE=<code>` | The [hotel language](#hotel-language) (the same as `--language` or `-Language`): `en`, `de`, `nl`, `fr`, `es`, `it`, `fi`, `tr` or `br`. |
 | `PLUSEMU_CLOUDFLARE_TOKEN` | Cloudflare API token for [Connect Cloudflare automatically](#connect-cloudflare-automatically). It is used once and never saved. Without it, `PLUSEMU_YES=1` skips that step. |
