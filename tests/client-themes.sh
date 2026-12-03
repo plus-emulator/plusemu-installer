@@ -82,7 +82,10 @@ answer() { # answer <line>...: each question at the terminal gets the next line
     rm -f "$TEST_DIR/tty"
     mkfifo "$TEST_DIR/tty"
     TTY=$TEST_DIR/tty
-    (for line in "$@"; do printf '%s\n' "$line" > "$TEST_DIR/tty"; done) &
+    # One writer puts every line in the pipe with a single write and keeps it open, so each read takes the next line.
+    local lines
+    printf -v lines '%s\n' "$@"
+    (printf '%s' "$lines" && exec sleep 300) > "$TEST_DIR/tty" &
 }
 no_terminal() { jobs -p | xargs -r kill 2> /dev/null || true; TTY=$NO_TERMINAL; }
 run_update() { (set -e; update_main "$@") < /dev/null; }
