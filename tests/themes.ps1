@@ -63,9 +63,16 @@ try {
     } finally { Remove-Item Env:\PLUSEMU_THEME }
 
     # A new website gets the chosen theme. A finished one keeps the theme its owner chose in housekeeping.
-    $script:Done = '0'
-    function Sql { return $script:Done }
+    # Before the first `atom:install`, the database has no Atom tables, and reading one fails like MariaDB does.
+    $script:Tables = '0'; $script:Done = '0'
+    function Sql([string]$Query) {
+        if ($Query -like '*information_schema*') { return $script:Tables }
+        if ($script:Tables -ne '1') { throw "Table 'plus.website_installation' doesn't exist" }
+        return $script:Done
+    }
     $script:state = [pscustomobject]@{ Theme = 'official' }
+    Assert ((Get-AtomThemeOption) -eq '--theme=official') 'a new database without Atom tables should get the chosen theme'
+    $script:Tables = '1'
     Assert ((Get-AtomThemeOption) -eq '--theme=official') 'a new website should get the chosen theme'
     $script:state = [pscustomobject]@{ }
     Assert ((Get-AtomThemeOption) -eq '--theme=dusk') 'a new website without a choice should start on dusk'
