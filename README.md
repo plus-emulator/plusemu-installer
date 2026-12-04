@@ -414,7 +414,8 @@ Move with the Up and Down keys, press Space to turn a look on or off, and press 
 - Players can pick the looks you picked. Your own themes in `theme.choices` stay in the list. With only one look, the client settings have no theme option.
 - When you turn Standard off, players no longer get it in the settings. A player who did not pick a look gets the default theme of the hotel (`theme.active`). If that is empty or not installed, the installer sets it to the first theme that is on and tells you. Standard stays inside the client: players still see it when a theme does not load, and in safe mode.
 - If Standard is on and the default theme of the hotel is no longer installed, the installer removes it and tells you. Players then see the standard look.
-- Your own theme folders are never changed or removed.
+- Every update deletes and copies again the folders of the themes that the client release ships, such as `client/themes/liquid-glass`. Changes you make in these folders are lost; the update backup still has them. To change a shipped theme, copy its folder to a new name, set a new `id` in its `theme.json`, and add it to `theme.choices`.
+- Your own theme folders, with a name that no client release uses, are never changed or removed.
 - Every `plusemu-update` asks again, with your last choice already set. A new theme in a new client starts on.
 
 Change the themes at any time, without an update or a download:

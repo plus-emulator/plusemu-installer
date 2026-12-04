@@ -521,6 +521,7 @@ function Select-ClientThemes($Dir) {
         Say ''
         Say '  Client themes change how the game windows look. Players pick one in the client settings.' 'White'
         Say '  Standard is the built-in look. At least one look must stay on.'
+        Say '  Every update replaces the folders of these themes. To change a theme, copy its folder to a new name.'
         if (Test-ChecklistConsole) { $picked = Read-ClientThemeChecklist $Dir $ids } else { $picked = Read-ClientThemeNumbers $Dir $ids }
     }
     Set-ClientThemesOff $ids $picked

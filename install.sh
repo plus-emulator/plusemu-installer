@@ -591,6 +591,7 @@ client_themes_intro() {
     say ""
     say "  ${bold}Client themes${reset} change how the game windows look. Players pick one in the client settings."
     say "  Standard is the built-in look. At least one look must stay on."
+    say "  Every update replaces the folders of these themes. To change a theme, copy its folder to a new name."
 }
 
 client_themes_checklist() { # client_themes_checklist <dir> <id>...: arrow keys move, Space turns a look on or off, Enter continues; sets PICKED
