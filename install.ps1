@@ -1363,7 +1363,9 @@ function Select-Theme {
 
 # The chosen theme for a new website. A finished website keeps the theme its owner chose in housekeeping.
 function Get-AtomThemeOption {
-    $done = "$(Sql 'SELECT COUNT(*) FROM website_installation WHERE completed = 1' 'plus')".Trim()
+    # A new database has no Atom tables until the first atom:install.
+    $table = "$(Sql "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'plus' AND table_name = 'website_installation'")".Trim()
+    $done = if ($table -eq '1') { "$(Sql 'SELECT COUNT(*) FROM website_installation WHERE completed = 1' 'plus')".Trim() } else { '0' }
     if ($done -eq '1') { return @() }
     $theme = if ("$($state.Theme)") { "$($state.Theme)" } else { 'dusk' }
     return "--theme=$theme"
