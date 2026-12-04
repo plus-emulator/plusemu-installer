@@ -217,6 +217,14 @@ try {
         Assert ((Read-Json $renderer).'base.locale' -ceq 'pt-br') 'A hand-set pt-br was changed'
     }
 
+    # Windows PowerShell 5.1 drops empty arguments to a program. Legacy mode does the same, so an English hotel must still get base.locale.
+    & {
+        $PSNativeCommandArgumentPassing = 'Legacy'
+        Write-Utf8 $renderer "{`"base.locale`": `"de`"}`n"
+        $null = Set-LanguageClientConfig $renderer 6>&1
+        Assert ((Read-Json $renderer).'base.locale' -ceq 'en') "base.locale with Windows PowerShell 5.1 arguments: $((Read-Json $renderer).'base.locale')"
+    }
+
     # A client configuration that is not plain JSON is left alone, with a warning.
     Write-Utf8 $renderer "{ // my notes`n}`n"
     $output = Set-LanguageClientConfig $renderer 6>&1 | Out-String

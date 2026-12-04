@@ -2372,9 +2372,10 @@ function Write-LanguageProductData {
 function Set-LanguageClientConfig($File) {
     if (-not (Test-Path $File)) { return }
     $dir = Get-LanguageDir
-    $on = if ((Get-ActiveLanguage) -ne 'en') { '1' } else { '' }
-    $ui = if (Test-Path (Join-Path $dir 'UITexts.jsonc')) { '1' } else { '' }
-    $products = if (Test-Path (Join-Path $dir 'ProductData.json')) { '1' } else { '' }
+    # Windows PowerShell 5.1 drops empty arguments to a program, so a flag that is off is '0', never ''.
+    $on = if ((Get-ActiveLanguage) -ne 'en') { '1' } else { '0' }
+    $ui = if (Test-Path (Join-Path $dir 'UITexts.jsonc')) { '1' } else { '0' }
+    $products = if (Test-Path (Join-Path $dir 'ProductData.json')) { '1' } else { '0' }
     # The hotel code br is Brazilian Portuguese; as a language tag br is Breton.
     $locale = if ((Get-ActiveLanguage) -eq 'br') { 'pt-BR' } else { Get-ActiveLanguage }
     $result = Invoke-LanguageNode @('renderer', $File, "$(Get-SiteUrl)/hotel-files/language", $on, $ui, $products, $locale)
