@@ -206,6 +206,17 @@ try {
     Assert ((Read-Json $StateFile).FurniLanguage -eq 'en') 'The furniture names stayed German'
     Assert ($script:Calls -contains 'restart PlusEMU') "Calls: $($script:Calls -join '; ')"
 
+    # Brazilian Portuguese (hotel code br) is the language tag pt-BR for client plugins, and a hand-set pt-BR stays.
+    & {
+        function Get-ActiveLanguage { return 'br' }
+        Write-Utf8 $renderer "{`"base.locale`": `"br`"}`n"
+        $null = Set-LanguageClientConfig $renderer 6>&1
+        Assert ((Read-Json $renderer).'base.locale' -ceq 'pt-BR') "base.locale: $((Read-Json $renderer).'base.locale')"
+        Write-Utf8 $renderer "{`"base.locale`": `"pt-br`"}`n"
+        $null = Set-LanguageClientConfig $renderer 6>&1
+        Assert ((Read-Json $renderer).'base.locale' -ceq 'pt-br') 'A hand-set pt-br was changed'
+    }
+
     # A client configuration that is not plain JSON is left alone, with a warning.
     Write-Utf8 $renderer "{ // my notes`n}`n"
     $output = Set-LanguageClientConfig $renderer 6>&1 | Out-String

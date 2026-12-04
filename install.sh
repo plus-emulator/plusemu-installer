@@ -2909,6 +2909,8 @@ language_client_config() { # language_client_config <renderer-config.json>: the 
     dir=$(language_dir)
     locale=$(language_active)
     if [ "$locale" != en ]; then on=1; fi
+    # The hotel code br is Brazilian Portuguese; as a language tag br is Breton.
+    if [ "$locale" = br ]; then locale=pt-BR; fi
     if [ -f "$dir/UITexts.jsonc" ]; then ui=true; fi
     if [ -f "$dir/ProductData.json" ]; then products=true; fi
     # Client plugins read base.locale. A regional form of the active language set by hand, such as de-AT, stays.
@@ -2921,7 +2923,7 @@ language_client_config() { # language_client_config <renderer-config.json>: the 
                 | after("/UITexts[.]jsonc"; if $ui then ["\($base)/UITexts.jsonc?t=%timestamp%"] else [] end) else . end)
         | .["productdata.url"] |= (if $on == "1" and $products then "\($base)/ProductData.json?t=%timestamp%"
             elif (. // "" | ours) then "${gamedata.url}/ProductData.json?t=%timestamp%" else . end)
-        | .["base.locale"] |= (if type == "string" and (ascii_downcase | split("-")[0] | split("_")[0]) == $locale then . else $locale end)' "$file" > "$file.new" 2> /dev/null; then
+        | .["base.locale"] |= (if type == "string" and (ascii_downcase | split("-")[0] | split("_")[0]) == ($locale | ascii_downcase | split("-")[0]) then . else $locale end)' "$file" > "$file.new" 2> /dev/null; then
         rm -f "$file.new"
         say "      ${yellow}Kept configuration/renderer-config.json as it is: it is not plain JSON, so the client language was not set in it.${reset}"
         return 0

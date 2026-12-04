@@ -219,6 +219,17 @@ grep -qx 'APP_LOCALE="en"' "$HOTEL_ROOT/cms/.env"
 grep -qx "FURNI_LANGUAGE='en'" "$STATE_FILE"
 grep -q 'systemctl restart plusemu' "$TEST_DIR/calls"
 
+# Brazilian Portuguese (hotel code br) is the language tag pt-BR for client plugins, and a hand-set pt-BR stays.
+(
+    language_active() { printf br; }
+    printf '{"base.locale": "br"}\n' > "$renderer"
+    language_client_config "$renderer"
+    [ "$(renderer_value '."base.locale"')" = pt-BR ]
+    printf '{"base.locale": "pt-br"}\n' > "$renderer"
+    language_client_config "$renderer"
+    [ "$(renderer_value '."base.locale"')" = pt-br ]
+)
+
 # A client configuration that is not plain JSON is left alone, with a warning.
 printf '{ // my notes\n}\n' > "$renderer"
 : > "$TEST_DIR/terminal"

@@ -2331,7 +2331,7 @@ if (command === 'products') {
     else if (ours(settings['productdata.url'])) settings['productdata.url'] = '${gamedata.url}/ProductData.json?t=%timestamp%';
     // Client plugins read base.locale. A regional form of the active language set by hand, such as de-AT, stays.
     const current = settings['base.locale'];
-    if (typeof current !== 'string' || current.toLowerCase().split(/[-_]/)[0] !== locale) settings['base.locale'] = locale;
+    if (typeof current !== 'string' || current.toLowerCase().split(/[-_]/)[0] !== locale.toLowerCase().split('-')[0]) settings['base.locale'] = locale;
     if (JSON.stringify(settings) !== before) write(file, settings, 4);
     console.log('ok');
 } else if (command === 'sql') {
@@ -2372,7 +2372,9 @@ function Set-LanguageClientConfig($File) {
     $on = if ((Get-ActiveLanguage) -ne 'en') { '1' } else { '' }
     $ui = if (Test-Path (Join-Path $dir 'UITexts.jsonc')) { '1' } else { '' }
     $products = if (Test-Path (Join-Path $dir 'ProductData.json')) { '1' } else { '' }
-    $result = Invoke-LanguageNode @('renderer', $File, "$(Get-SiteUrl)/hotel-files/language", $on, $ui, $products, (Get-ActiveLanguage))
+    # The hotel code br is Brazilian Portuguese; as a language tag br is Breton.
+    $locale = if ((Get-ActiveLanguage) -eq 'br') { 'pt-BR' } else { Get-ActiveLanguage }
+    $result = Invoke-LanguageNode @('renderer', $File, "$(Get-SiteUrl)/hotel-files/language", $on, $ui, $products, $locale)
     if ("$result" -eq 'invalid') {
         Say '      Kept configuration/renderer-config.json as it is: it is not plain JSON, so the client language was not set in it.' 'Yellow'
     }
