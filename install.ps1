@@ -896,6 +896,22 @@ function Install-WebServer {
     Ok 'IIS, URL Rewrite, Application Request Routing and WebSockets'
 }
 
+# IIS sites cannot list C:\Windows\Temp, so PHP could not give Laravel the path of an upload saved there.
+function Get-PhpTemp { return "$HotelRoot\cms\storage\framework\php-temp" }
+
+function Write-PhpIni {
+    $ini = Get-Content "$PhpDir\php.ini-production" -Raw
+    foreach ($extension in 'curl', 'fileinfo', 'gd', 'intl', 'mbstring', 'openssl', 'pdo_mysql', 'sockets', 'zip', 'sodium') {
+        $ini = $ini -replace ";extension=$extension\b", "extension=$extension"
+    }
+    $ini = $ini -replace ';extension_dir = "ext"', 'extension_dir = "ext"'
+    $temp = Get-PhpTemp
+    $ini += "`r`n[PlusEMU]`r`nmemory_limit = 512M`r`nupload_max_filesize = 20M`r`npost_max_size = 20M`r`nopcache.enable = 1`r`nexpose_php = Off`r`n" +
+            "upload_tmp_dir = `"$temp`"`r`nsys_temp_dir = `"$temp`"`r`n" +
+            "curl.cainfo = `"$PhpDir\extras\ssl\cacert.pem`"`r`nopenssl.cafile = `"$PhpDir\extras\ssl\cacert.pem`"`r`n"
+    Set-Content "$PhpDir\php.ini" $ini -Encoding ASCII
+}
+
 function Install-Toolchains {
     Step "Installing Git, Node.js $NodeMajor, PHP 8.5 and Composer (for the website)"
     Update-Path
@@ -923,16 +939,9 @@ function Install-Toolchains {
         if ((Get-FileHash "$Downloads\php.zip" -Algorithm SHA256).Hash -ne $build.sha256.ToUpper()) { throw 'The PHP download is damaged. Run the installer again.' }
         Expand-Archive "$Downloads\php.zip" $PhpDir -Force
     }
-    $ini = Get-Content "$PhpDir\php.ini-production" -Raw
-    foreach ($extension in 'curl', 'fileinfo', 'gd', 'intl', 'mbstring', 'openssl', 'pdo_mysql', 'sockets', 'zip', 'sodium') {
-        $ini = $ini -replace ";extension=$extension\b", "extension=$extension"
-    }
     New-Item -ItemType Directory -Force -Path "$PhpDir\extras\ssl" | Out-Null
     if (-not (Test-Path "$PhpDir\extras\ssl\cacert.pem")) { Download 'https://curl.se/ca/cacert.pem' "$PhpDir\extras\ssl\cacert.pem" }
-    $ini = $ini -replace ';extension_dir = "ext"', 'extension_dir = "ext"'
-    $ini += "`r`n[PlusEMU]`r`nmemory_limit = 512M`r`nupload_max_filesize = 20M`r`npost_max_size = 20M`r`nopcache.enable = 1`r`nexpose_php = Off`r`n" +
-            "curl.cainfo = `"$PhpDir\extras\ssl\cacert.pem`"`r`nopenssl.cafile = `"$PhpDir\extras\ssl\cacert.pem`"`r`n"
-    Set-Content "$PhpDir\php.ini" $ini -Encoding ASCII
+    Write-PhpIni
     Add-MachinePath $PhpDir
     Ok "PHP $(& "$PhpDir\php.exe" -r 'echo PHP_VERSION;')"
 
@@ -1610,6 +1619,7 @@ function Set-IisSite {
     # Well-known SIDs: IIS_IUSRS, IUSR, Administrators, SYSTEM (locale-independent).
     Run icacls.exe "$HotelRoot\cms" /grant '*S-1-5-32-568:(OI)(CI)RX' '*S-1-5-17:(OI)(CI)RX' /Q
     Set-HotelPermissions
+    New-Item -ItemType Directory -Force -Path (Get-PhpTemp) | Out-Null
     foreach ($dir in "$HotelRoot\cms\storage", "$HotelRoot\cms\bootstrap\cache") { Run icacls.exe $dir /grant "IIS AppPool\$($pool):(OI)(CI)M" /T /Q }
     Run icacls.exe "$HotelRoot\cms\.env" /inheritance:r /grant:r '*S-1-5-32-544:F' '*S-1-5-18:F' "IIS AppPool\$($pool):R"
     Set-IisLimits $site $isLocal

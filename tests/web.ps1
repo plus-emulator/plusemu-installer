@@ -89,6 +89,15 @@ try {
     Expect-Config "$websocket/serverVariables|.|name=HTTP_X_REAL_IP;value={HTTP_CF_CONNECTING_IP}"
     Expect-Config "$websocket/conditions|.|input={HTTP_ORIGIN};pattern=^https://example\.com$"
     Expect-Config "$websocket/action|url|http://127.0.0.1:2096/"
+    # PHP keeps uploads in a folder the site may list. IIS sites cannot list C:\Windows\Temp, so uploads had no path.
+    $uploads = "$HotelRoot\cms\storage\framework\php-temp"
+    Assert (Test-Path $uploads) 'The PHP temporary folder is missing'
+    New-Item -ItemType Directory -Force -Path $PhpDir | Out-Null
+    Set-Content "$PhpDir\php.ini-production" ";extension=curl`r`n;extension_dir = `"ext`"`r`n"
+    Write-PhpIni
+    $ini = Get-Content "$PhpDir\php.ini" -Raw
+    Assert ($ini -match [regex]::Escape("upload_tmp_dir = `"$uploads`"")) "php.ini has no upload folder:`n$ini"
+    Assert ($ini -match [regex]::Escape("sys_temp_dir = `"$uploads`"")) "php.ini has no temporary folder:`n$ini"
     # Browsers check every client file outside the hashed bundles on each load, plugins and themes included.
     $clientWeb = [xml]$script:Written["$HotelRoot\client\web.config"]
     Assert ($clientWeb.configuration.'system.webServer'.staticContent.clientCache.cacheControlMode -eq 'DisableCache') 'The client files are cached'
