@@ -1123,6 +1123,8 @@ download_releases() {
         CLIENT_VERSION=$(release_version "$CLIENT_REPO" "$CLIENT_URL") || die "Could not find the latest Volt release. Check the server's internet connection."
         rm -rf "$client.new" "$client.themes"
         stage_client "$CLIENT_VERSION" "$client.new" "$client.themes"
+        # The owner picks before anything moves, so a cancelled choice leaves no client behind and a re-run asks again.
+        select_client_themes "$client.themes"
         for folder in plugins themes; do
             if [ -d "$client/$folder" ]; then mv "$client/$folder" "$client.new/$folder"; fi
         done
@@ -1134,7 +1136,6 @@ download_releases() {
         fi
         save_versions
         ok "Volt client $CLIENT_VERSION"
-        select_client_themes "$HOTEL_ROOT/client-themes"
         if [ "${THEMES_SELECTED:-0}" = 1 ]; then remember_client_themes; fi
     fi
     owner_folders "$client" plugins themes

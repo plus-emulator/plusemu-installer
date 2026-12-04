@@ -296,6 +296,10 @@ grep -q 'standard look is on again' "$TEST_DIR/terminal"
     mkdir -p "$HOTEL_ROOT/emulator"
     printf 'emulator\n' > "$HOTEL_ROOT/emulator/Plus Emulator" && chmod 755 "$HOTEL_ROOT/emulator/Plus Emulator"
     clone() { mkdir -p "$3"; }
+    # A cancelled choice leaves no client, so the next run asks again.
+    if (PLUSEMU_CLIENT_THEMES=liquid_glass download_releases); then exit 1; fi
+    [[ ! -e $HOTEL_ROOT/client && ! -e $HOTEL_ROOT/client-themes ]]
+    if grep -qs c7 "$VERSIONS_FILE"; then exit 1; fi
     : > "$TEST_DIR/terminal"
     answer 2
     download_releases

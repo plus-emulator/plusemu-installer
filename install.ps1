@@ -1033,6 +1033,8 @@ function Get-Releases {
         $stagedThemes = "$client.themes"
         foreach ($path in $staged, $stagedThemes) { if (Test-Path $path) { Remove-Item $path -Recurse -Force } }
         Expand-ClientRelease $version $staged $stagedThemes
+        # The owner picks before anything moves, so a cancelled choice leaves no client behind and a re-run asks again.
+        $themesSelected = Select-ClientThemes $stagedThemes
         foreach ($folder in 'plugins', 'themes') {
             $path = Join-Path $client $folder
             if (Test-Path $path) { Move-Item $path (Join-Path $staged $folder) }
@@ -1047,7 +1049,7 @@ function Get-Releases {
         $script:Versions.ClientVersion = $version
         Save-Versions
         Ok "Volt client $version"
-        if (Select-ClientThemes $shipped) { Save-State }
+        if ($themesSelected) { Save-State }
     }
     Add-OwnerFolders $client 'plugins', 'themes'
 

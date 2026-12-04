@@ -318,6 +318,13 @@ try {
         $script:state.PSObject.Properties.Remove('ClientThemesOff')
         New-Item -ItemType Directory -Force (Join-Path $HotelRoot 'emulator') | Out-Null
         function Clone($Repo, $Ref, $Dir) { New-Item -ItemType Directory -Force $Dir | Out-Null }
+        # A cancelled choice leaves no client, so the next run asks again.
+        $env:PLUSEMU_CLIENT_THEMES = 'liquid_glass'
+        $cancelled = $false
+        try { Get-Releases 6>&1 | Out-Null } catch { $cancelled = $true }
+        Remove-Item Env:\PLUSEMU_CLIENT_THEMES
+        Assert $cancelled 'A wrong PLUSEMU_CLIENT_THEMES was accepted on a new install'
+        Assert (-not (Test-Path (Join-Path $HotelRoot 'client')) -and -not (Test-Path (Join-Path $HotelRoot 'client-themes'))) 'A cancelled choice left a client behind'
         $script:Asked.Clear()
         Set-Answers '2'
         Get-Releases 6>&1 | Out-Null
