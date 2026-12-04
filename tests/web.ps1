@@ -55,7 +55,8 @@ try {
     function New-SelfSignedCertificate { $script:Calls.Add('New-SelfSignedCertificate'); return [pscustomobject]@{ Thumbprint = 'ABC' } }
     function Get-WebVirtualDirectory { return $null }
     function New-WebVirtualDirectory { }
-    function Write-Utf8($Path, $Text) { }
+    $script:Written = @{}
+    function Write-Utf8($Path, $Text) { $script:Written[$Path] = $Text }
     function Run { $script:Calls.Add("$args") }
     function Set-HotelPermissions { }
     function cmd.exe { $script:Calls.Add("cmd.exe $args") }
@@ -88,6 +89,11 @@ try {
     Expect-Config "$websocket/serverVariables|.|name=HTTP_X_REAL_IP;value={HTTP_CF_CONNECTING_IP}"
     Expect-Config "$websocket/conditions|.|input={HTTP_ORIGIN};pattern=^https://example\.com$"
     Expect-Config "$websocket/action|url|http://127.0.0.1:2096/"
+    # Browsers check every client file outside the hashed bundles on each load, plugins and themes included.
+    $clientWeb = [xml]$script:Written["$HotelRoot\client\web.config"]
+    Assert ($clientWeb.configuration.'system.webServer'.staticContent.clientCache.cacheControlMode -eq 'DisableCache') 'The client files are cached'
+    $cached = @($clientWeb.configuration.location | ForEach-Object { $_.path })
+    Assert (($cached -join ',') -eq 'assets,src/assets') "Client folders with a long cache: $($cached -join ', ')"
 
     # A local install removes IIS's own welcome site, which answers on every address. A site the owner changed stays.
     $script:state = [pscustomobject]@{ Domain = 'localhost'; WsUrl = 'ws://localhost/ws'; Local = $true }

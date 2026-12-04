@@ -82,7 +82,8 @@ try {
         "${gamedata.url}/hotel-texts.json?t=%timestamp%"
     ],
     "productdata.url": "${gamedata.url}/ProductData.json?t=%timestamp%",
-    "furni.rotation.bounce.height": 0.0625
+    "furni.rotation.bounce.height": 0.0625,
+    "base.locale": "en"
 }
 '@
     Write-Utf8 $renderer $stockRenderer
@@ -128,10 +129,14 @@ try {
     Assert (-not (Get-LanguagePack)) 'A list for another language was accepted'
     Assert ($script:LanguageError -like "*$LanguageManifestUrl/de.json*") "Reason: $script:LanguageError"
 
-    # Switching to German.
+    # Switching to German. The owner's plugin list and theme stay.
+    $ui = Join-Path (Split-Path $renderer) 'ui-config.json'
+    Write-Utf8 $ui "{`"hotel.name`": `"Mine`", `"plugins.enabled`": [`"battlepass`"], `"theme.active`": `"neon`"}`n"
+    $stockUi = Get-Content $ui -Raw
     Publish 'de' 'Hallo'
     $script:Calls.Clear()
     $output = Set-HotelLanguage -Restart 6>&1 | Out-String
+    Assert ((Get-Content $ui -Raw) -ceq $stockUi) "The language change rewrote ui-config.json: $(Get-Content $ui -Raw)"
     Assert ($output -like '*German language pack downloaded and checked*') "Output: $output"
     $settings = Read-Json $renderer
     $base = 'https://example.com/hotel-files/language'
@@ -139,6 +144,8 @@ try {
     Assert ((@($settings.'external.texts.url') -join ',') -eq ($expected -join ',')) "Texts: $($settings.'external.texts.url' -join ',')"
     Assert ($settings.'productdata.url' -eq "$base/ProductData.json?t=%timestamp%") "Products: $($settings.'productdata.url')"
     Assert ((Get-Content $renderer -Raw) -match '"furni.rotation.bounce.height": 0.0625') 'A number setting changed'
+    # Client plugins load their texts in the client's language.
+    Assert ($settings.'base.locale' -eq 'de') "base.locale: $($settings.'base.locale')"
     $products = (Read-Json (Join-Path $languageDir 'ProductData.json')).productdata.product
     Assert ($products.Count -eq 3 -and $products[0].name -eq 'Beiges Regal' -and $products[0].extra -eq 1 -and $products[1].name -eq 'Chair' -and $products[2].name -eq 'Schulset' -and $products[2].code -eq 25) "Merged products: $($products | ConvertTo-Json -Compress)"
     $air = (Read-Json $config).AirClient
@@ -153,7 +160,9 @@ try {
     Assert ((Read-Json $StateFile).FurniLanguage -eq 'de') 'The furniture language was not saved'
     Assert ($script:Calls -contains 'restart PlusEMU') "Calls: $($script:Calls -join '; ')"
 
-    # A second run changes nothing: no names written again, no restart, no website rebuild.
+    # A second run changes nothing: no names written again, no restart, no website rebuild. A regional form of the language set by hand stays.
+    Write-Utf8 $renderer ((Get-Content $renderer -Raw) -replace '"base.locale": "de"', '"base.locale": "de-AT"')
+    Assert ((Read-Json $renderer).'base.locale' -eq 'de-AT') 'The test could not set base.locale by hand'
     $rendererAfter = Get-Content $renderer -Raw; $configAfter = Get-Content $config -Raw
     $script:Calls.Clear()
     $null = Set-HotelLanguage -Restart 6>&1
@@ -176,6 +185,7 @@ try {
     $output = Set-HotelLanguage -Restart 6>&1 | Out-String
     Assert ($output -like '*stays English for now. Try again later: plusemu-update -Language de*') "Output: $output"
     Assert ((Read-Json $renderer).'productdata.url' -eq '${gamedata.url}/ProductData.json?t=%timestamp%') 'The client still loads the German products'
+    Assert ((Read-Json $renderer).'base.locale' -eq 'en') "base.locale: $((Read-Json $renderer).'base.locale')"
     Assert ((Read-Json $config).AirClient.ProductDataFile -eq $stockProducts) 'The AIR client still loads the German products'
     Assert ($script:Statements.Contains("('shelves_norja', 'Beige Bookcase', 'For books.')") -and $script:Statements.Contains("('poster', 'Poster', '')")) "SQL: $script:Statements"
     Assert ((Read-Json $StateFile).FurniLanguage -eq 'en') 'The furniture language was not saved'
@@ -189,11 +199,23 @@ try {
     $script:Calls.Clear()
     $null = Set-HotelLanguage -Restart 6>&1
     Assert (-not (Test-Path $languageDir)) 'The language folder stayed'
+    Assert ((Get-Content $ui -Raw) -ceq $stockUi) "Going back to English rewrote ui-config.json: $(Get-Content $ui -Raw)"
     Assert (((Read-Json $renderer) | ConvertTo-Json -Depth 5) -eq (($stockRenderer | ConvertFrom-Json) | ConvertTo-Json -Depth 5)) "Renderer: $(Get-Content $renderer -Raw)"
     Assert (((Read-Json $config) | ConvertTo-Json -Depth 5) -eq (($stockConfig | ConvertFrom-Json) | ConvertTo-Json -Depth 5)) "Config: $(Get-Content $config -Raw)"
     Assert (@(Get-Content $envFile) -contains 'APP_LOCALE="en"') 'The website stayed German'
     Assert ((Read-Json $StateFile).FurniLanguage -eq 'en') 'The furniture names stayed German'
     Assert ($script:Calls -contains 'restart PlusEMU') "Calls: $($script:Calls -join '; ')"
+
+    # Brazilian Portuguese (hotel code br) is the language tag pt-BR for client plugins, and a hand-set pt-BR stays.
+    & {
+        function Get-ActiveLanguage { return 'br' }
+        Write-Utf8 $renderer "{`"base.locale`": `"br`"}`n"
+        $null = Set-LanguageClientConfig $renderer 6>&1
+        Assert ((Read-Json $renderer).'base.locale' -ceq 'pt-BR') "base.locale: $((Read-Json $renderer).'base.locale')"
+        Write-Utf8 $renderer "{`"base.locale`": `"pt-br`"}`n"
+        $null = Set-LanguageClientConfig $renderer 6>&1
+        Assert ((Read-Json $renderer).'base.locale' -ceq 'pt-br') 'A hand-set pt-br was changed'
+    }
 
     # A client configuration that is not plain JSON is left alone, with a warning.
     Write-Utf8 $renderer "{ // my notes`n}`n"

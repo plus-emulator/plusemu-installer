@@ -72,7 +72,8 @@ cat > "$renderer" <<'EOF'
         "${gamedata.url}/hotel-texts.json?t=%timestamp%"
     ],
     "productdata.url": "${gamedata.url}/ProductData.json?t=%timestamp%",
-    "furni.rotation.bounce.height": 0.0625
+    "furni.rotation.bounce.height": 0.0625,
+    "base.locale": "en"
 }
 EOF
 stock_renderer=$(< "$renderer")
@@ -129,14 +130,21 @@ fetch_language_pack && exit 1
 
 # ---------------------------------------------------------------- switching to German
 
+ui=$HOTEL_ROOT/client/configuration/ui-config.json
+printf '{"hotel.name": "Mine", "plugins.enabled": ["battlepass"], "theme.active": "neon"}\n' > "$ui"
+stock_ui=$(< "$ui")
 publish de Hallo
 : > "$TEST_DIR/calls"
 language_apply 1
+# The owner's plugin list and theme stay.
+[ "$(< "$ui")" = "$stock_ui" ]
 grep -q 'German language pack downloaded and checked' "$TEST_DIR/terminal"
 # The client loads the German texts right after the stock ones, so the hotel's own texts still win.
 [ "$(renderer_value '."external.texts.url" | join(",")')" = '${gamedata.url}/ExternalTexts.json?t=%timestamp%,https://example.com/hotel-files/language/ExternalTexts.json?t=%timestamp%,${gamedata.url}/UITexts.jsonc?t=%timestamp%,https://example.com/hotel-files/language/UITexts.jsonc?t=%timestamp%,${gamedata.url}/hotel-texts.json?t=%timestamp%' ]
 [ "$(renderer_value '."productdata.url"')" = 'https://example.com/hotel-files/language/ProductData.json?t=%timestamp%' ]
 grep -q '"furni.rotation.bounce.height": 0.0625' "$renderer"
+# Client plugins load their texts in the client's language.
+[ "$(renderer_value '."base.locale"')" = de ]
 # The products keep every stock entry and field, with the German names where the pack has them.
 [ "$(jq -c '.productdata.product' "$files/language/ProductData.json")" = '[{"code":"shelves_norja","name":"Beiges Regal","description":"Für Bücher.","extra":1},{"code":"chair","name":"Chair","description":"Sit."},{"code":25,"name":"Schulset","description":"Blau."}]' ]
 # The AIR client gets the German texts last and the German products; its other settings stay.
@@ -156,7 +164,8 @@ grep -q 'Furniture names are now German' "$TEST_DIR/terminal"
 # The running emulator restarts to read its new settings.
 grep -q 'systemctl restart plusemu' "$TEST_DIR/calls"
 
-# A second run changes nothing: no names written again, no restart, no website rebuild.
+# A second run changes nothing: no names written again, no restart, no website rebuild. A regional form of the language set by hand stays.
+jq --indent 4 '."base.locale" = "de-AT"' "$renderer" > "$TEST_DIR/renderer" && cat "$TEST_DIR/renderer" > "$renderer"
 renderer_after=$(< "$renderer") config_after=$(< "$config")
 : > "$TEST_DIR/calls"
 language_apply 1
@@ -185,6 +194,7 @@ rm -rf "$files/language"
 : > "$TEST_DIR/terminal"
 language_apply 1
 grep -q 'stays English for now. Try again later: sudo plusemu-update --language de' "$TEST_DIR/terminal"
+[ "$(renderer_value '."base.locale"')" = en ]
 [ "$(renderer_value '."productdata.url"')" = '${gamedata.url}/ProductData.json?t=%timestamp%' ]
 [ "$(config_value .AirClient.ProductDataFile)" = "$files/gamedata/ProductData.json" ]
 # The furniture names follow what the client shows, so they go back to English.
@@ -202,11 +212,23 @@ save_state
 : > "$TEST_DIR/calls"
 language_apply 1
 [ ! -e "$files/language" ]
+[ "$(< "$ui")" = "$stock_ui" ]
 [ "$(jq -S . "$renderer")" = "$(jq -S . <<< "$stock_renderer")" ]
 [ "$(jq -S . "$config")" = "$(jq -S . <<< "$stock_config")" ]
 grep -qx 'APP_LOCALE="en"' "$HOTEL_ROOT/cms/.env"
 grep -qx "FURNI_LANGUAGE='en'" "$STATE_FILE"
 grep -q 'systemctl restart plusemu' "$TEST_DIR/calls"
+
+# Brazilian Portuguese (hotel code br) is the language tag pt-BR for client plugins, and a hand-set pt-BR stays.
+(
+    language_active() { printf br; }
+    printf '{"base.locale": "br"}\n' > "$renderer"
+    language_client_config "$renderer"
+    [ "$(renderer_value '."base.locale"')" = pt-BR ]
+    printf '{"base.locale": "pt-br"}\n' > "$renderer"
+    language_client_config "$renderer"
+    [ "$(renderer_value '."base.locale"')" = pt-br ]
+)
 
 # A client configuration that is not plain JSON is left alone, with a warning.
 printf '{ // my notes\n}\n' > "$renderer"

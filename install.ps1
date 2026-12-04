@@ -27,8 +27,11 @@
 # Turn it on for a hotel that is already installed: plusemu-update -WithAir
 # -Language <code> (or PLUSEMU_LANGUAGE) shows the client texts, furniture names and website in that language:
 # en, de, nl, fr, es, it, fi, tr or br. Updates keep it. On an installed hotel: plusemu-update -Language de
+# PLUSEMU_CLIENT_THEMES=all|standard,liquid-glass,cyberpunk picks the client looks without the question: "standard" is
+# the built-in look, the others are themes. At least one look stays on. Updates keep the choice and turn new themes on.
+# Choose again on an installed hotel: plusemu-update -Themes
 
-param([string]$GuideMode, [switch]$Local, [switch]$Update, [switch]$Check, [switch]$Yes, [switch]$Rollback, [switch]$Assets, [switch]$WithAssets, [switch]$InstallCamera, [switch]$WithAir, [string]$Language)
+param([string]$GuideMode, [switch]$Local, [switch]$Update, [switch]$Check, [switch]$Yes, [switch]$Rollback, [switch]$Assets, [switch]$WithAssets, [switch]$InstallCamera, [switch]$WithAir, [string]$Language, [switch]$Themes)
 
 function Get-Setting($Name, $Default) {
     $value = [Environment]::GetEnvironmentVariable($Name)
@@ -347,6 +350,9 @@ function Expand-EmulatorRelease($Version, $Dir) {
     Expand-Archive $file $Dir -Force
     Remove-Item $file
     if (-not (Test-Path (Join-Path $Dir 'Plus Emulator.exe'))) { throw "The PlusEMU $Version download is incomplete. Nothing was changed. Try again later." }
+    # The plugins folder belongs to the hotel owner, so a release never brings files into it.
+    $plugins = Join-Path $Dir 'plugins'
+    if (Test-Path $plugins) { Remove-Item $plugins -Recurse -Force }
     # Older releases ignore unknown arguments and would start the hotel.
     if (Test-Path (Join-Path $Dir 'check-runtime.cmd')) {
         try { Run (Join-Path $Dir 'Plus Emulator.exe') --check-runtime }
@@ -354,7 +360,8 @@ function Expand-EmulatorRelease($Version, $Dir) {
     }
 }
 
-function Expand-ClientRelease($Version, $Dir) {
+# Unpacks the client release into $Dir, and its theme folders into $ThemesDir.
+function Expand-ClientRelease($Version, $Dir, $ThemesDir = $null) {
     New-Item -ItemType Directory -Force -Path $Dir | Out-Null
     $file = Join-Path $Downloads 'volt-client.zip'
     $base = "https://github.com/$ClientRepo/releases/download/$Version"
@@ -367,6 +374,243 @@ function Expand-ClientRelease($Version, $Dir) {
     Expand-Archive $file $Dir -Force
     Remove-Item $file
     if (-not (Test-Path (Join-Path $Dir 'index.html'))) { throw "The Volt $Version download is incomplete. Nothing was changed. Try again later." }
+    # The plugins and themes folders belong to the hotel owner, so a release never brings files into them.
+    # The release's own themes wait apart; the owner picks which of them go into the themes folder.
+    $releaseThemes = Join-Path $Dir 'themes'
+    if ($ThemesDir -and (Test-Path $releaseThemes)) {
+        if (Test-Path $ThemesDir) { Remove-Item $ThemesDir -Recurse -Force }
+        Move-Item $releaseThemes $ThemesDir
+        $ids = @(Get-ClientThemeIds $ThemesDir)
+        Get-ChildItem -LiteralPath $ThemesDir -Force | Where-Object { $ids -cnotcontains $_.Name } | Remove-Item -Recurse -Force
+    }
+    foreach ($folder in 'plugins', 'themes') {
+        $path = Join-Path $Dir $folder
+        if (Test-Path $path) { Remove-Item $path -Recurse -Force }
+    }
+}
+
+# ---------------------------------------------------------------- client themes
+# A Volt release ships theme folders. The installed release keeps them in client-themes, outside the web root,
+# and the owner picks which of them go into client\themes. The looks players may pick are the standard look of Volt
+# (id "standard", built in, so it has no folder) and the picked themes; at least one stays on.
+# The state file keeps the looks turned off, so new themes arrive on.
+
+# The theme folders in $Dir with an id that Volt accepts, sorted.
+function Get-ClientThemeIds($Dir) {
+    if (-not $Dir -or -not (Test-Path -LiteralPath $Dir)) { return }
+    $ids = [string[]]@(Get-ChildItem -LiteralPath $Dir -Directory | Where-Object {
+        $_.Name -cmatch '^[a-z][a-z0-9]*(-[a-z0-9]+)*$' -and $_.Name.Length -ge 3 -and $_.Name.Length -le 24 -and $_.Name -cne 'standard' -and (Test-Path -LiteralPath (Join-Path $_.FullName 'theme.json'))
+    } | ForEach-Object Name)
+    [Array]::Sort($ids, [StringComparer]::Ordinal)
+    return $ids
+}
+
+# The name in theme.json, or the id. The standard look is "Standard", as players see it.
+function Get-ClientThemeName($Folder) {
+    if ((Split-Path $Folder -Leaf) -ceq 'standard') { return 'Standard' }
+    try { $name = (Get-Content -LiteralPath (Join-Path $Folder 'theme.json') -Raw -Encoding UTF8 | ConvertFrom-Json).name } catch { $name = $null }
+    if ($name -is [string] -and $name.Trim()) { return $name -replace '\p{Cc}', '' }
+    return Split-Path $Folder -Leaf
+}
+
+function Get-ClientThemesOff {
+    if (-not $state.PSObject.Properties['ClientThemesOff']) { return }
+    return @("$($state.ClientThemesOff)" -split ',' | Where-Object { $_ })
+}
+
+function Test-ClientThemeOn($Id) { return @(Get-ClientThemesOff) -cnotcontains $Id }
+
+# The looks that all, none, or numbers and ids name. $null for any other answer.
+function Resolve-ClientThemes($Answer, [string[]]$Ids) {
+    $text = "$Answer".ToLowerInvariant()
+    $compact = $text -replace '\s', ''
+    if ($compact -eq 'all') { return , [string[]]$Ids }
+    if ($compact -eq 'none') { return , [string[]]@() }
+    if ($compact -cnotmatch '^[a-z0-9,-]+$') { return $null }
+    $named = @{}
+    foreach ($word in ($text -split '[\s,]+' | Where-Object { $_ })) {
+        if ($word -match '^\d+$') {
+            if ($word.Length -gt 4 -or [int]$word -lt 1 -or [int]$word -gt $Ids.Count) { return $null }
+            $word = $Ids[[int]$word - 1]
+        }
+        if ($Ids -cnotcontains $word) { return $null }
+        $named[$word] = $true
+    }
+    return , [string[]]@($Ids | Where-Object { $named[$_] })
+}
+
+# Saves the release's themes that $Picked leaves out as turned off, and keeps the saved ones that the release lacks.
+function Set-ClientThemesOff([string[]]$Ids, [string[]]$Picked) {
+    $off = [string[]]@(@(Get-ClientThemesOff | Where-Object { $Ids -cnotcontains $_ }) + @($Ids | Where-Object { $Picked -cnotcontains $_ }) | Select-Object -Unique)
+    [Array]::Sort($off, [StringComparer]::Ordinal)
+    $state | Add-Member -NotePropertyName ClientThemesOff -NotePropertyValue ($off -join ',') -Force
+}
+
+function Test-ChecklistConsole {
+    try { return $Host.Name -eq 'ConsoleHost' -and -not [Console]::IsInputRedirected -and -not [Console]::IsOutputRedirected -and [Console]::WindowWidth -gt 20 }
+    catch { return $false }
+}
+
+# Arrow keys move, Space turns a look on or off, Enter continues. Returns the looks that are on.
+function Read-ClientThemeChecklist($Dir, [string[]]$Ids) {
+    $names = @($Ids | ForEach-Object { Get-ClientThemeName (Join-Path $Dir $_) })
+    $on = @($Ids | ForEach-Object { Test-ClientThemeOn $_ })
+    $width = [Console]::WindowWidth - 1
+    $at = 0
+    $top = -1
+    $note = ''
+    Write-Host ''
+    while ($true) {
+        if ($top -ge 0) { [Console]::SetCursorPosition(0, $top) }
+        for ($i = 0; $i -lt $Ids.Count; $i++) {
+            $mark = if ($on[$i]) { 'x' } else { ' ' }
+            if ($i -eq $at) { Write-Host "  > [$mark] $($names[$i])".PadRight($width).Substring(0, $width) -ForegroundColor Cyan }
+            else { Write-Host "    [$mark] $($names[$i])".PadRight($width).Substring(0, $width) }
+        }
+        if ($note) { Write-Host "  $note".PadRight($width).Substring(0, $width) -NoNewline -ForegroundColor Yellow }
+        else { Write-Host '  Up and Down: move    Space: turn on or off    Enter: continue'.PadRight($width).Substring(0, $width) -NoNewline }
+        if ($top -lt 0) { $top = [Console]::CursorTop - $Ids.Count }
+        $note = ''
+        $key = [Console]::ReadKey($true)
+        if ($key.Key -eq 'Enter') { break }
+        if ($key.Key -eq 'Spacebar') {
+            if ($on[$at] -and @($on | Where-Object { $_ }).Count -eq 1) { $note = 'At least one look must stay on.' }
+            else { $on[$at] = -not $on[$at] }
+        }
+        if (($key.Key -eq 'UpArrow' -or $key.KeyChar -eq 'k') -and $at -gt 0) { $at-- }
+        if (($key.Key -eq 'DownArrow' -or $key.KeyChar -eq 'j') -and $at -lt $Ids.Count - 1) { $at++ }
+    }
+    Write-Host ''
+    return , [string[]]@(for ($i = 0; $i -lt $Ids.Count; $i++) { if ($on[$i]) { $Ids[$i] } })
+}
+
+# The numbered question, for a console without the checklist. Returns the picked looks.
+function Read-ClientThemeNumbers($Dir, [string[]]$Ids) {
+    $numbers = @()
+    for ($i = 0; $i -lt $Ids.Count; $i++) {
+        $mark = ' '
+        if (Test-ClientThemeOn $Ids[$i]) { $mark = 'x'; $numbers += $i + 1 }
+        Say "    $($i + 1)) [$mark] $(Get-ClientThemeName (Join-Path $Dir $Ids[$i]))"
+    }
+    while ($true) {
+        $picked = Resolve-ClientThemes (Ask 'Looks to offer: their numbers, or all' ($numbers -join ' ')) $Ids
+        if ($null -eq $picked) { Say '  Type the numbers of the looks you want, for example 1 2. Or type all.' 'Yellow' }
+        elseif (-not $picked.Count) { Say '  At least one look must stay on.' 'Yellow' }
+        else { return , $picked }
+    }
+}
+
+# Sets the saved choice from PLUSEMU_CLIENT_THEMES, the owner's answer or the saved choice. Returns $true when $Dir has themes.
+function Select-ClientThemes($Dir) {
+    $ids = [string[]]@(Get-ClientThemeIds $Dir)
+    if (-not $ids.Count) { return $false }
+    $ids = [string[]]@(@('standard') + $ids)
+    $picked = [string[]]@($ids | Where-Object { Test-ClientThemeOn $_ })
+    # A saved choice can leave no look of this client on, for example when a release stops shipping a theme.
+    if (-not $picked.Count) {
+        $picked = [string[]]@('standard')
+        Set-ClientThemesOff $ids $picked
+        Say '      No look of this client was on, so the standard look is on again.' 'Yellow'
+    }
+    $answer = Get-Setting 'PLUSEMU_CLIENT_THEMES' ''
+    if ($answer) {
+        $picked = Resolve-ClientThemes $answer $ids
+        if ($null -eq $picked) { throw "PLUSEMU_CLIENT_THEMES=$answer names a look this client does not have. Use all, or ids separated by commas from: $($ids -join ','). Nothing was changed." }
+        if (-not $picked.Count) { throw "PLUSEMU_CLIENT_THEMES=$answer turns every look off. At least one look must stay on. Nothing was changed." }
+    } elseif (-not ($script:AssumeYes -or (Get-Setting 'PLUSEMU_YES' '0') -eq '1')) {
+        Say ''
+        Say '  Client themes change how the game windows look. Players pick one in the client settings.' 'White'
+        Say '  Standard is the built-in look. At least one look must stay on.'
+        Say '  Every update replaces the folders of these themes. To change a theme, copy its folder to a new name.'
+        if (Test-ChecklistConsole) { $picked = Read-ClientThemeChecklist $Dir $ids } else { $picked = Read-ClientThemeNumbers $Dir $ids }
+    }
+    Set-ClientThemesOff $ids $picked
+    Ok "Client looks: $(@($picked | ForEach-Object { Get-ClientThemeName (Join-Path $Dir $_) }) -join ', ')"
+    return $true
+}
+
+# Copies the picked themes of $Dir into the client's themes folder and writes theme.choices and theme.active.
+# Theme folders that the previous release shipped are the installer's too, so a theme that a release drops goes away.
+function Install-ClientThemes($Dir, $Client, $Previous = $null) {
+    $ids = [string[]]@(Get-ClientThemeIds $Dir)
+    if (-not $ids.Count) { return }
+    $known = [string[]]@(@($ids) + @(Get-ClientThemeIds $Previous) | Select-Object -Unique)
+    $themes = Join-Path $Client 'themes'
+    New-Item -ItemType Directory -Force -Path $themes | Out-Null
+    foreach ($id in $known) {
+        $target = Join-Path $themes $id
+        if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force }
+        if ($ids -ccontains $id -and (Test-ClientThemeOn $id)) { Copy-Item -LiteralPath (Join-Path $Dir $id) -Destination $target -Recurse }
+    }
+    $config = Join-Path (Join-Path $Client 'configuration') 'ui-config.json'
+    if (-not (Test-Path -LiteralPath $config)) { return }
+    try { $ui = Get-Content -LiteralPath $config -Raw -Encoding UTF8 | ConvertFrom-Json }
+    catch { Say '      Kept configuration/ui-config.json as it is: it is not plain JSON, so the list of client themes was not changed.' 'Yellow'; return }
+    $before = $ui | ConvertTo-Json -Depth 20
+    $picked = [string[]]@($ids | Where-Object { Test-ClientThemeOn $_ })
+    $standard = Test-ClientThemeOn 'standard'
+    Set-JsonValue $ui 'theme.standard' $standard
+    # theme.choices: the picked themes, then the owner's own themes that it already lists.
+    $own = @(@($ui.'theme.choices') | Where-Object { $_ -is [string] -and $known -cnotcontains $_ })
+    Set-JsonValue $ui 'theme.choices' ([object[]]@(@($picked) + $own))
+    $active = $ui.'theme.active'
+    # Without the standard look, a player who did not pick gets theme.active, so it must name an installed theme.
+    if (-not $standard -and -not ($active -is [string] -and $active -and (Test-Path -LiteralPath (Join-Path $themes $active)))) {
+        Set-JsonValue $ui 'theme.active' $picked[0]
+        Say "      Players who did not pick a look now see $(Get-ClientThemeName (Join-Path $Dir $picked[0])), because the standard look is off." 'Yellow'
+    } elseif ($active -is [string] -and $known -ccontains $active -and -not (Test-Path -LiteralPath (Join-Path $themes $active))) {
+        $ui.PSObject.Properties.Remove('theme.active')
+        Say "      The default client theme of the hotel was $active. It is not installed now, so players who did not pick a theme see the standard look." 'Yellow'
+    }
+    $after = $ui | ConvertTo-Json -Depth 20
+    if ($after -cne $before) { Write-Utf8 $config $after }
+}
+
+# After a restore, the saved choice is what the restored client has.
+function Sync-RestoredClientThemes {
+    $ids = [string[]]@(Get-ClientThemeIds (Join-Path $HotelRoot 'client-themes'))
+    if (-not $ids.Count) { return }
+    $client = Join-Path $HotelRoot 'client'
+    $picked = [string[]]@($ids | Where-Object { Test-Path -LiteralPath (Join-Path (Join-Path $client 'themes') $_) })
+    try { $standard = (Get-Content -LiteralPath (Join-Path (Join-Path $client 'configuration') 'ui-config.json') -Raw -Encoding UTF8 | ConvertFrom-Json).'theme.standard' -ne $false }
+    catch { $standard = $true }
+    if ($standard) { $picked = [string[]]@(@('standard') + $picked) }
+    Set-ClientThemesOff ([string[]]@(@('standard') + $ids)) $picked
+    Save-State
+}
+
+# plusemu-update -Themes: choose the client themes again, from the theme folders of the installed release. Nothing is downloaded.
+function Invoke-SetClientThemes {
+    Assert-Administrator
+    if (-not (Test-Path $StateFile) -or -not (Test-Path (Join-Path (Join-Path $HotelRoot 'client') 'index.html'))) {
+        throw 'No hotel from the PlusEMU installer was found on this server. Install one first.'
+    }
+    New-Item -ItemType Directory -Force -Path $StateDir | Out-Null
+    try { $lock = [IO.File]::Open($LockFile, 'OpenOrCreate', 'ReadWrite', 'None') }
+    catch { throw 'An update or a backup is running. Try again in a few minutes.' }
+    try {
+        $script:Log = $UpdateLog
+        $script:state = Get-Content $StateFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        $shipped = Join-Path $HotelRoot 'client-themes'
+        if (-not @(Get-ClientThemeIds $shipped).Count) {
+            Say ''
+            Say '  Your Volt client has no themes to choose from yet. Get the newest client first: plusemu-update'
+            return
+        }
+        Select-ClientThemes $shipped | Out-Null
+        Install-ClientThemes $shipped (Join-Path $HotelRoot 'client')
+        Save-State
+        Say ''
+        Say '  The client themes are saved. Players see the change when they reload the hotel page.' 'Green'
+        Say '  Change them again at any time with: plusemu-update -Themes'
+    } finally {
+        $lock.Dispose()
+    }
+}
+
+# Creates the owner's folders that $Dir lacks, empty. They get the rights of the folder they are in.
+function Add-OwnerFolders($Dir, [string[]]$Folders) {
+    foreach ($folder in $Folders) { New-Item -ItemType Directory -Force -Path (Join-Path $Dir $folder) | Out-Null }
 }
 
 function Write-UpdateCommand {
@@ -375,6 +619,7 @@ function Write-UpdateCommand {
 # Installed by the PlusEMU installer. Updates PlusEMU, the Volt client and the hotel files with the newest installer:
 #   plusemu-update [-Check] [-Yes] [-Assets] [-Rollback]
 # Switch the hotel's language: plusemu-update -Language <code>
+# Choose the client themes: plusemu-update -Themes
 # When this file is missing, run the update once from the installer itself (Administrator PowerShell):
 #   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/plus-emulator/plusemu-installer/main/install.ps1))) -Update
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -759,7 +1004,7 @@ function Install-Database {
 function Get-EmulatorRelease {
     Read-Versions
     $out = Join-Path $HotelRoot 'emulator'
-    if (Test-Path (Join-Path $out 'Plus Emulator.exe')) { return }
+    if (Test-Path (Join-Path $out 'Plus Emulator.exe')) { Add-OwnerFolders $out 'plugins'; return }
     $version = Get-ReleaseVersion $EmulatorRepo $EmulatorUrl
     if (-not $version) { throw "Could not find the latest PlusEMU release. Check the server's internet connection." }
     $staged = Join-Path $HotelRoot ".emulator-$([guid]::NewGuid())"
@@ -772,6 +1017,7 @@ function Get-EmulatorRelease {
     }
     $script:Versions.EmulatorVersion = $version
     Save-Versions
+    Add-OwnerFolders $out 'plugins'
     Ok "PlusEMU $version"
 }
 
@@ -785,14 +1031,28 @@ function Get-Releases {
         $version = Get-ReleaseVersion $ClientRepo $ClientUrl
         if (-not $version) { throw "Could not find the latest Volt release. Check the server's internet connection." }
         $staged = "$client.new"
-        if (Test-Path $staged) { Remove-Item $staged -Recurse -Force }
-        Expand-ClientRelease $version $staged
+        $stagedThemes = "$client.themes"
+        foreach ($path in $staged, $stagedThemes) { if (Test-Path $path) { Remove-Item $path -Recurse -Force } }
+        Expand-ClientRelease $version $staged $stagedThemes
+        # The owner picks before anything moves, so a cancelled choice leaves no client behind and a re-run asks again.
+        $themesSelected = Select-ClientThemes $stagedThemes
+        foreach ($folder in 'plugins', 'themes') {
+            $path = Join-Path $client $folder
+            if (Test-Path $path) { Move-Item $path (Join-Path $staged $folder) }
+        }
         if (Test-Path $client) { Remove-Item $client -Recurse -Force }
         Move-Item $staged $client
+        $shipped = Join-Path $HotelRoot 'client-themes'
+        if (Test-Path $stagedThemes) {
+            if (Test-Path $shipped) { Remove-Item $shipped -Recurse -Force }
+            Move-Item $stagedThemes $shipped
+        }
         $script:Versions.ClientVersion = $version
         Save-Versions
         Ok "Volt client $version"
+        if ($themesSelected) { Save-State }
     }
+    Add-OwnerFolders $client 'plugins', 'themes'
 
     $atom = $AtomRef
     if ($atom -eq 'auto') {
@@ -818,7 +1078,24 @@ function Write-ClientConfig($Dir = (Join-Path (Join-Path $HotelRoot 'client') 'c
     $values = @{ DOMAIN = $state.Domain; SITE_URL = Get-SiteUrl; SOCKET_URL = $state.WsUrl; FURNIDATA_URL = $furnidata }
     New-Item -ItemType Directory -Force -Path $Dir | Out-Null
     foreach ($file in 'renderer-config.json', 'ui-config.json', 'client-mode.json') {
-        Render (Join-Path $Templates $file) (Join-Path $Dir $file) $values
+        $path = Join-Path $Dir $file
+        # The owner chooses the client plugins, the themes and the form of the client language, so a rerun keeps them.
+        $kept = @{}
+        if (Test-Path $path) {
+            try {
+                $installed = Get-Content $path -Raw -Encoding UTF8 | ConvertFrom-Json
+                foreach ($name in 'plugins.enabled', 'theme.active', 'theme.choices', 'theme.standard', 'base.locale') {
+                    if ($installed.PSObject.Properties[$name]) { $kept[$name] = $installed.$name }
+                }
+            } catch { }
+        }
+        Render (Join-Path $Templates $file) $path $values
+        if (-not $kept.Count) { continue }
+        $rendered = Get-Content $path -Raw -Encoding UTF8 | ConvertFrom-Json
+        $before = $rendered | ConvertTo-Json -Depth 20
+        foreach ($name in $kept.Keys) { Set-JsonValue $rendered $name $kept[$name] }
+        $after = $rendered | ConvertTo-Json -Depth 20
+        if ($after -cne $before) { Write-Utf8 $path $after }
     }
 }
 
@@ -1525,9 +1802,10 @@ function Invoke-NightlyBackup {
         $zip = New-Object IO.Compression.GZipStream($out, [IO.Compression.CompressionMode]::Compress)
         try { $in.CopyTo($zip) } finally { $zip.Dispose(); $out.Dispose(); $in.Dispose() }
         Remove-Item $sql
-        $files = @('emulator/Config', 'client/configuration', 'cms/.env', 'cms/storage/app', 'hotel-files/gamedata', 'camera') | Where-Object { Test-Path (Join-Path $HotelRoot $_) }
-        # Exit code 1 only means a file changed while it was read.
-        $code = Invoke-Tar (@('-C', $HotelRoot, '-czf', (Join-Path $partial 'hotel.tar.gz')) + $files)
+        $files = @('emulator/Config', 'emulator/plugins', 'client/configuration', 'client/plugins', 'client/themes', 'cms/.env', 'cms/storage/app', 'hotel-files/gamedata', 'camera') |
+            Where-Object { Test-Path (Join-Path $HotelRoot $_) }
+        # Exit code 1 only means a file changed while it was read. The staged plugin copies are the emulator's own cache.
+        $code = Invoke-Tar (@('-C', $HotelRoot, '--exclude=emulator/plugins/.staging', '-czf', (Join-Path $partial 'hotel.tar.gz')) + $files)
         if ($code -notin 0, 1) { throw "Backing up the hotel files failed (tar exit code $code)." }
         $settings = @('hotel.json', 'versions.json') | Where-Object { Test-Path (Join-Path $StateDir $_) }
         if ((Invoke-Tar (@('-C', $StateDir, '-czf', (Join-Path $partial 'settings.tar.gz')) + $settings)) -ne 0) { throw 'Backing up the settings failed.' }
@@ -1543,6 +1821,14 @@ function Invoke-NightlyBackup {
 
 # Writes plusemu-backup.ps1 from the installer's own functions and runs it every night at 04:00.
 function Write-BackupCommand {
+    Write-BackupScript
+    $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$BackupScript`""
+    $trigger = New-ScheduledTaskTrigger -Daily -At '04:00'
+    Register-ScheduledTask -TaskName 'PlusEMU nightly backup' -Action $action -Trigger $trigger -User 'SYSTEM' -RunLevel Highest -Force | Out-Null
+    Ok "Nightly backups at 04:00 in $NightlyRoot (the newest $KeepNightly are kept)"
+}
+
+function Write-BackupScript {
     $text = "# Installed by the PlusEMU installer. The `"PlusEMU nightly backup`" task runs this every night at 04:00.`r`n"
     $text += "`$ErrorActionPreference = 'Stop'`r`n"
     foreach ($name in 'HotelRoot', 'StateDir', 'StateFile', 'NightlyRoot', 'LockFile', 'KeepNightly', 'BackupLockWait') {
@@ -1554,10 +1840,6 @@ function Write-BackupCommand {
     }
     $text += "try { Invoke-NightlyBackup } catch { Write-Log `"`$(Get-Date -Format s) Backup failed: `$_`"; exit 1 }`r`n"
     Write-Utf8 $BackupScript $text
-    $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$BackupScript`""
-    $trigger = New-ScheduledTaskTrigger -Daily -At '04:00'
-    Register-ScheduledTask -TaskName 'PlusEMU nightly backup' -Action $action -Trigger $trigger -User 'SYSTEM' -RunLevel Highest -Force | Out-Null
-    Ok "Nightly backups at 04:00 in $NightlyRoot (the newest $KeepNightly are kept)"
 }
 
 function Protect-Server {
@@ -2023,7 +2305,7 @@ if (command === 'products') {
     data.productdata.product = data.productdata.product.map((product) => ({ ...product, ...(translated[product.code] || {}) }));
     write(out, data, 0);
 } else if (command === 'renderer') {
-    const [file, base, on, ui, products] = args;
+    const [file, base, on, ui, products, locale] = args;
     let settings;
     try {
         const text = new TextDecoder('utf-8', { fatal: true }).decode(fs.readFileSync(file));
@@ -2048,6 +2330,9 @@ if (command === 'products') {
     settings['external.texts.url'] = texts;
     if (on === '1' && products === '1') settings['productdata.url'] = `${base}/ProductData.json?t=%timestamp%`;
     else if (ours(settings['productdata.url'])) settings['productdata.url'] = '${gamedata.url}/ProductData.json?t=%timestamp%';
+    // Client plugins read base.locale. A regional form of the active language set by hand, such as de-AT, stays.
+    const current = settings['base.locale'];
+    if (typeof current !== 'string' || current.toLowerCase().split(/[-_]/)[0] !== locale.toLowerCase().split('-')[0]) settings['base.locale'] = locale;
     if (JSON.stringify(settings) !== before) write(file, settings, 4);
     console.log('ok');
 } else if (command === 'sql') {
@@ -2088,7 +2373,9 @@ function Set-LanguageClientConfig($File) {
     $on = if ((Get-ActiveLanguage) -ne 'en') { '1' } else { '' }
     $ui = if (Test-Path (Join-Path $dir 'UITexts.jsonc')) { '1' } else { '' }
     $products = if (Test-Path (Join-Path $dir 'ProductData.json')) { '1' } else { '' }
-    $result = Invoke-LanguageNode @('renderer', $File, "$(Get-SiteUrl)/hotel-files/language", $on, $ui, $products)
+    # The hotel code br is Brazilian Portuguese; as a language tag br is Breton.
+    $locale = if ((Get-ActiveLanguage) -eq 'br') { 'pt-BR' } else { Get-ActiveLanguage }
+    $result = Invoke-LanguageNode @('renderer', $File, "$(Get-SiteUrl)/hotel-files/language", $on, $ui, $products, $locale)
     if ("$result" -eq 'invalid') {
         Say '      Kept configuration/renderer-config.json as it is: it is not plain JSON, so the client language was not set in it.' 'Yellow'
     }
@@ -2898,6 +3185,7 @@ function Complete-Install {
     Write-Host ''
     Write-Host "  Retrieve saved passwords (Administrator PowerShell): Get-Content $StateFile"
     Write-Host '  Update the emulator, client and hotel files later (Administrator PowerShell): plusemu-update'
+    if (@(Get-ClientThemeIds (Join-Path $HotelRoot 'client-themes')).Count) { Write-Host '  Choose other client themes later: plusemu-update -Themes' }
     Write-Host "  Nightly backups of the database and your settings: $NightlyRoot"
     Write-Host "  Check the hotel now (Administrator PowerShell): & '$HealthScript' (it runs every 5 minutes; log: $HealthLog)"
     if ($state.Local) { Write-Host '  This hotel works on this PC only. For a public hotel, run the installer without -Local on a server.' }
@@ -2940,7 +3228,8 @@ function Copy-EmulatorSettings($Old, $New) {
     $newConfig = Join-Path $New 'Config'
     $defaults = Get-Content (Join-Path $newConfig 'config.json') -Raw -Encoding UTF8 | ConvertFrom-Json
     # The release's own libraries replace the old ones; the other files it lacks are the hotel's.
-    Copy-MissingFiles $Old $New '^([^/]+\.(dll|so|pdb|json)|backups/.*)$'
+    # The emulator's backups and the owner's plugins move over after the emulator stops.
+    Copy-MissingFiles $Old $New '^([^/]+\.(dll|so|pdb|json)|(backups|plugins)/.*)$'
     if (Test-Path $oldConfig) { Copy-Item -Path (Join-Path $oldConfig '*') -Destination $newConfig -Recurse -Force }
     try { $installed = Get-Content (Join-Path $oldConfig 'config.json') -Raw -Encoding UTF8 | ConvertFrom-Json }
     catch { throw "Could not read $(Join-Path $oldConfig 'config.json'). Fix the file, then run the update again. Nothing was changed." }
@@ -2952,7 +3241,8 @@ function Copy-EmulatorSettings($Old, $New) {
 
 function Copy-ClientSettings($Old, $New) {
     # Hashed bundles belong to one release; the other files the release lacks are the hotel's.
-    Copy-MissingFiles $Old $New '^(src/)?assets/'
+    # The owner's plugins and themes move over as whole folders when the client is installed.
+    Copy-MissingFiles $Old $New '^((src/)?assets|plugins|themes)/'
     $oldConfig = Join-Path $Old 'configuration'
     $newConfig = Join-Path $New 'configuration'
     New-Item -ItemType Directory -Force -Path $newConfig | Out-Null
@@ -3052,7 +3342,9 @@ function New-Snapshot($WithHotelFiles) {
     Invoke-DatabaseDump (Join-Path $partial 'database.sql')
     # The emulator's own database backups stay in place and are not copied again.
     # Exit code 1 only means a file changed while it was read, for example a log of the running emulator.
-    $code = Invoke-Tar @('-C', $HotelRoot, '--exclude=emulator/backups', '-czf', (Join-Path $partial 'files.tar.gz'), 'emulator', 'client')
+    $parts = @('emulator', 'client')
+    if (Test-Path (Join-Path $HotelRoot 'client-themes')) { $parts += 'client-themes' }
+    $code = Invoke-Tar (@('-C', $HotelRoot, '--exclude=emulator/backups', '-czf', (Join-Path $partial 'files.tar.gz')) + $parts)
     if ($code -notin 0, 1) { throw "Backing up the program files failed (tar exit code $code). See $script:Log" }
     if ($WithHotelFiles) {
         if ((Invoke-Tar @('-C', $HotelRoot, '-cf', (Join-Path $partial 'hotel-files.tar'), 'hotel-files')) -ne 0) { throw "Backing up the hotel files failed. See $script:Log" }
@@ -3069,6 +3361,7 @@ function Restore-Snapshot($Snapshot, $RestoreDatabase) {
     New-Item -ItemType Directory -Path $staging | Out-Null
     if ((Invoke-Tar @('-xzf', (Join-Path $Snapshot 'files.tar.gz'), '-C', $staging)) -ne 0) { throw "Could not unpack the program files of $Snapshot." }
     $names = @('emulator', 'client')
+    if (Test-Path (Join-Path $staging 'client-themes')) { $names += 'client-themes' }
     if (Test-Path (Join-Path $Snapshot 'hotel-files.tar')) {
         if ((Invoke-Tar @('-xf', (Join-Path $Snapshot 'hotel-files.tar'), '-C', $staging)) -ne 0) { throw "Could not unpack the hotel files of $Snapshot." }
         $names += 'hotel-files'
@@ -3078,7 +3371,8 @@ function Restore-Snapshot($Snapshot, $RestoreDatabase) {
     New-Item -ItemType Directory -Path $previous | Out-Null
     $moved = @()
     try {
-        foreach ($name in $names) {
+        # The release's themes of the current client go aside too, also when the backup has none.
+        foreach ($name in @($names + 'client-themes' | Select-Object -Unique)) {
             $dir = Join-Path $HotelRoot $name
             if (Test-Path $dir) { Move-Folder $dir (Join-Path $previous $name); $moved += $name }
         }
@@ -3195,6 +3489,7 @@ function Restore-LastBackup {
     if (-not (Wait-Emulator)) { throw "The restored emulator didn't start. See $(Join-Path (Join-Path (Join-Path $HotelRoot 'emulator') 'service') 'shawl_for_PlusEMU_rCURRENT.log')" }
     Remove-OldSnapshots
     Ok "Restored $($target.FullName)"
+    Sync-RestoredClientThemes
     Update-CameraService
     Say ''
     Say '  Done. To undo this, run the same command again: plusemu-update -Rollback' 'Green'
@@ -3256,6 +3551,8 @@ function Update-Hotel([switch]$Check) {
     $updateEmulator = $installed.EmulatorVersion -ne $latestEmulator
     $updateClient = $installed.ClientVersion -ne $latestClient
     $updateAssets = $installed.AssetsVersion -ne $latestAssets
+    $shipped = Join-Path $HotelRoot 'client-themes'
+    $themesSelected = $false
     Say ''
     Say 'PlusEMU hotel update' 'White'
     if ($updateEmulator) {
@@ -3273,7 +3570,14 @@ function Update-Hotel([switch]$Check) {
     else { Say "  Hotel files:        $($installed.AssetsVersion) (up to date)" }
     if (-not $updateEmulator -and -not $updateClient -and -not $updateAssets) {
         Say ''
-        if (-not $Check) { Use-CurrentHabbicons (Join-Path $HotelRoot 'client') }
+        if (-not $Check) {
+            Use-CurrentHabbicons (Join-Path $HotelRoot 'client')
+            if (Test-Path $BackupScript) { Write-BackupScript }
+            if (Select-ClientThemes $shipped) {
+                Install-ClientThemes $shipped (Join-Path $HotelRoot 'client')
+                Save-State
+            }
+        }
         Say '  Everything is up to date.' 'Green'
         return
     }
@@ -3287,6 +3591,8 @@ function Update-Hotel([switch]$Check) {
     if ($updateAssets) { Say '  Stock hotel files are replaced by the new ones. Files you added to hotel-files are kept.' }
     if ($updateEmulator) { Say '  Players are disconnected for about a minute.' }
     Confirm-Update 'Update now?'
+    # The installed client keeps its release's themes; a new client brings its own, so the question waits for its download.
+    if (-not $updateClient) { $themesSelected = Select-ClientThemes $shipped }
 
     Assert-UpdateSpace $updateAssets
     $script:Work = Join-Path $HotelRoot ".update-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
@@ -3298,6 +3604,7 @@ function Update-Hotel([switch]$Check) {
     $hotelFiles = Join-Path $HotelRoot 'hotel-files'
     $newEmulator = Join-Path $script:Work 'emulator'
     $newClient = Join-Path $script:Work 'client'
+    $newThemes = Join-Path $script:Work 'client-themes'
     $archive = Join-Path $script:Work 'hotel-files.tar.gz'
 
     Step 'Downloading the new versions'
@@ -3313,7 +3620,7 @@ function Update-Hotel([switch]$Check) {
     }
     if ($updateClient) {
         Get-InstallerFiles
-        Expand-ClientRelease $latestClient $newClient
+        Expand-ClientRelease $latestClient $newClient $newThemes
         Copy-ClientSettings $client $newClient
         Ok "Volt $latestClient (your configuration and added files are kept)"
     }
@@ -3322,6 +3629,7 @@ function Update-Hotel([switch]$Check) {
         if (-not (Get-CheckedDownload $pack.Base $pack.Name $archive)) { throw 'Could not download the hotel files. Nothing was changed. Try again later.' }
         Ok "Hotel files $latestAssets"
     }
+    if ($updateClient) { $themesSelected = Select-ClientThemes $newThemes }
 
     Step 'Backing up your hotel'
     if ($updateEmulator) {
@@ -3339,16 +3647,32 @@ function Update-Hotel([switch]$Check) {
         $oldEmulator = Join-Path $script:Work 'emulator.old'
         Move-Folder $emulator $oldEmulator
         Move-Item $newEmulator $emulator
-        $backups = Join-Path $oldEmulator 'backups'
-        if (Test-Path $backups) { Move-Item $backups (Join-Path $emulator 'backups') }
+        foreach ($folder in 'backups', 'plugins') {
+            $path = Join-Path $oldEmulator $folder
+            if (Test-Path $path) { Move-Item $path (Join-Path $emulator $folder) }
+        }
+        Add-OwnerFolders $emulator 'plugins'
         $script:RestoreDatabase = $true
         Invoke-Migration $emulator
         Ok "PlusEMU $latestEmulator installed and the database updated"
     }
     if ($updateClient) {
-        Move-Folder $client (Join-Path $script:Work 'client.old')
+        $oldClient = Join-Path $script:Work 'client.old'
+        Move-Folder $client $oldClient
         Move-Item $newClient $client
+        foreach ($folder in 'plugins', 'themes') {
+            $path = Join-Path $oldClient $folder
+            if (Test-Path $path) { Move-Item $path (Join-Path $client $folder) }
+        }
+        Add-OwnerFolders $client 'plugins', 'themes'
+        if ($themesSelected) {
+            Install-ClientThemes $newThemes $client $shipped
+            if (Test-Path $shipped) { Move-Item $shipped (Join-Path $script:Work 'client-themes.old') }
+            Move-Item $newThemes $shipped
+        }
         Ok "Volt $latestClient installed"
+    } elseif ($themesSelected) {
+        Install-ClientThemes $shipped $client
     }
     if ($updateAssets) {
         New-Item -ItemType Directory -Force -Path $hotelFiles | Out-Null
@@ -3371,6 +3695,7 @@ function Update-Hotel([switch]$Check) {
     }
     if (-not $updateClient) { Use-CurrentHabbicons $client }
     $script:RestoreFrom = $null
+    if ($themesSelected) { Save-State }
     # The update is done here, so a problem with the language pack never restores the previous version.
     if ((Get-HotelLanguage) -ne 'en' -or (Get-FurniLanguage) -ne 'en') { Set-HotelLanguage -Restart }
     # The update is done here, so a problem with the AIR client warns and never restores the previous version.
@@ -3390,6 +3715,7 @@ function Update-Hotel([switch]$Check) {
     Save-Versions
     Remove-OldSnapshots
     Write-UpdateCommand
+    if (Test-Path $BackupScript) { Write-BackupScript }
 
     Say ''
     Say 'Your hotel is up to date.' 'Green'
@@ -3505,6 +3831,7 @@ function Install-Hotel {
     if ($state.Air) { Initialize-AirClient }
     Start-Emulator
     Write-ClientConfig
+    Install-ClientThemes (Join-Path $HotelRoot 'client-themes') (Join-Path $HotelRoot 'client')
     Install-Camera
     Install-Cms
     Set-HotelLanguage -Restart
@@ -3522,6 +3849,8 @@ try {
         Invoke-InstallCamera
     } elseif ($Update -and $WithAir) {
         Invoke-InstallAir
+    } elseif ($Update -and $Themes) {
+        Invoke-SetClientThemes
     } elseif ($Update -and $Language) {
         Invoke-SetLanguage
     } elseif ($Update) {

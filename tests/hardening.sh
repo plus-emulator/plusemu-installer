@@ -150,6 +150,12 @@ echo 'avatar' > "$HOTEL_ROOT/cms/storage/app/public/avatar.png"
 echo 'log' > "$HOTEL_ROOT/cms/storage/logs/laravel.log"
 echo 'texts' > "$HOTEL_ROOT/hotel-files/gamedata/ExternalTexts.json"
 echo 'furni' > "$HOTEL_ROOT/hotel-files/assets/chair.hab"
+mkdir -p "$HOTEL_ROOT"/{emulator/plugins/.data/levels,emulator/plugins/.staging/levels,client/plugins/battlepass,client/themes/neon}
+echo 'plugin' > "$HOTEL_ROOT/emulator/plugins/levels.dll"
+echo '{"xp": 5}' > "$HOTEL_ROOT/emulator/plugins/.data/levels/state.json"
+echo 'staged copy' > "$HOTEL_ROOT/emulator/plugins/.staging/levels/levels.dll"
+echo '{"id": "battlepass"}' > "$HOTEL_ROOT/client/plugins/battlepass/plugin.json"
+echo '{"id": "neon"}' > "$HOTEL_ROOT/client/themes/neon/theme.json"
 echo "DB_PASSWORD='x'" > "$STATE_FILE"
 echo "EMULATOR_VERSION='v1'" > "$VERSIONS_FILE"
 echo 'certificate' > "$SSL_DIR/cert.pem"
@@ -178,11 +184,13 @@ latest=$(backups | tail -1)
 [[ ${latest##*/} =~ ^[0-9]{8}-[0-9]{6}-[0-9]+$ ]]
 [ "$(gunzip -c "$latest/database.sql.gz")" = 'CREATE TABLE users (id INT);' ]
 files=$(tar -tzf "$latest/hotel.tar.gz")
-for kept in emulator/Config/config.json client/configuration/ui-config.json cms/.env cms/storage/app/public/avatar.png hotel-files/gamedata/ExternalTexts.json; do
+for kept in emulator/Config/config.json client/configuration/ui-config.json cms/.env cms/storage/app/public/avatar.png hotel-files/gamedata/ExternalTexts.json \
+    emulator/plugins/levels.dll emulator/plugins/.data/levels/state.json client/plugins/battlepass/plugin.json client/themes/neon/theme.json; do
     grep -qx "$kept" <<< "$files" || { echo "missing from the backup: $kept"; exit 1; }
 done
-# Files that come back with a download or an update are left out.
-for left in 'emulator/Plus Emulator' emulator/backups/old.sql client/assets/index.js hotel-files/assets/chair.hab cms/storage/logs/laravel.log; do
+# Files that come back with a download or an update are left out, and so are the emulator's staged plugin copies.
+for left in 'emulator/Plus Emulator' emulator/backups/old.sql client/assets/index.js hotel-files/assets/chair.hab cms/storage/logs/laravel.log \
+    emulator/plugins/.staging/levels/levels.dll; do
     if grep -qx "$left" <<< "$files"; then echo "backed up a downloadable file: $left"; exit 1; fi
 done
 settings=$(tar -tzf "$latest/settings.tar.gz")
