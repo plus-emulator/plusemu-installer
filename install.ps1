@@ -1744,14 +1744,25 @@ function Set-RustIisRules {
         Set-WebConfigurationProperty -PSPath $apphost -Filter "$rule/action" -Name 'type' -Value 'Rewrite'
         Set-WebConfigurationProperty -PSPath $apphost -Filter "$rule/action" -Name 'url' -Value $targets[$i][1]
     }
+    # Atom Nuxt ships images under /assets/ too, so a file Atom CMS does not have comes from Nuxt. Only site rules can
+    # check for a file, and they run before Atom's web.config.
+    $rule = "system.webServer/rewrite/rules/rule[@name='PlusEMU Atom Nuxt assets']"
+    Add-WebConfigurationProperty -PSPath $apphost -Location 'Hotel' -Filter 'system.webServer/rewrite/rules' -Name '.' -Value @{ name = 'PlusEMU Atom Nuxt assets'; stopProcessing = 'True' }
+    Set-WebConfigurationProperty -PSPath $apphost -Location 'Hotel' -Filter "$rule/match" -Name 'url' -Value '^assets/.*$'
+    Add-WebConfigurationProperty -PSPath $apphost -Location 'Hotel' -Filter "$rule/conditions" -Name '.' -Value @{ input = '{REQUEST_FILENAME}'; matchType = 'IsFile'; negate = 'True' }
+    Set-WebConfigurationProperty -PSPath $apphost -Location 'Hotel' -Filter "$rule/action" -Name 'type' -Value 'Rewrite'
+    Set-WebConfigurationProperty -PSPath $apphost -Location 'Hotel' -Filter "$rule/action" -Name 'url' -Value 'http://127.0.0.1:3100/{R:0}'
 }
 
 function Remove-RustIisRules {
     Import-Module WebAdministration
+    $apphost = 'MACHINE/WEBROOT/APPHOST'
     foreach ($name in $RustIisRules) {
         $rule = "system.webServer/rewrite/globalRules/rule[@name='$name']"
-        if (Get-WebConfiguration -PSPath 'MACHINE/WEBROOT/APPHOST' -Filter $rule) { Clear-WebConfiguration -PSPath 'MACHINE/WEBROOT/APPHOST' -Filter $rule }
+        if (Get-WebConfiguration -PSPath $apphost -Filter $rule) { Clear-WebConfiguration -PSPath $apphost -Filter $rule }
     }
+    $rule = "system.webServer/rewrite/rules/rule[@name='PlusEMU Atom Nuxt assets']"
+    if (Get-WebConfiguration -PSPath $apphost -Location 'Hotel' -Filter $rule) { Clear-WebConfiguration -PSPath $apphost -Location 'Hotel' -Filter $rule }
 }
 
 function Set-IisSite {

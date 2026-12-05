@@ -83,31 +83,47 @@ try {
     function Set-HotelPermissions { if ($script:PermissionsFail) { $script:PermissionsFail = $false; throw 'The permissions failed' } }
     function Select-ClientThemes { return $false }
 
-    # IIS keeps the global rules in their order, and answers which one a request meets first.
+    # IIS keeps the global rules, then the site's rules, in their order, and answers which one a request meets first.
+    # A site rule is named "<site>/<rule>".
     $script:Rules = [ordered]@{}
     $script:Site = @{}
-    $globalRules = 'system.webServer/rewrite/globalRules'
-    function Get-WebConfiguration($PSPath, $Filter) { if ($Filter -match "^$globalRules/rule\[@name='(.+)'\]$") { return $script:Rules.Contains($Matches[1]) } }
-    function Clear-WebConfiguration($PSPath, $Filter) { if ($Filter -match "rule\[@name='(.+)'\]$") { $script:Rules.Remove($Matches[1]) } }
-    function Add-WebConfigurationProperty($PSPath, $Filter, $Name, $Value) {
-        if ($Filter -eq $globalRules) { $script:Rules[$Value.name] = @{ Conditions = @() } }
-        elseif ($Filter -match "rule\[@name='(.+)'\]/conditions$") { $script:Rules[$Matches[1]].Conditions += $Value }
-        elseif ($Filter -match "rule\[@name='(.+)'\]/serverVariables$") { $script:Rules[$Matches[1]]["$($Value.name)"] = $Value.value }
+    function Get-RuleKey($Filter, $Location) {
+        if ($Filter -match "^system\.webServer/rewrite/(globalRules|rules)/rule\[@name='([^']+)'\]") { if ($Location) { return "$Location/$($Matches[2])" } return $Matches[2] }
+    }
+    function Get-WebConfiguration($PSPath, $Filter, $Location) { if ($Filter -match "rule\[@name='[^']+'\]$") { return $script:Rules.Contains((Get-RuleKey $Filter $Location)) } }
+    function Clear-WebConfiguration($PSPath, $Filter, $Location) { if ($Filter -match "rule\[@name='[^']+'\]$") { $script:Rules.Remove((Get-RuleKey $Filter $Location)) } }
+    function Add-WebConfigurationProperty($PSPath, $Filter, $Name, $Value, $Location) {
+        if ($Filter -match '^system\.webServer/rewrite/(globalRules|rules)$') { $script:Rules[(Get-RuleKey "$Filter/rule[@name='$($Value.name)']" $Location)] = @{ Conditions = @() } }
+        elseif ($Filter -match '/conditions$') { $script:Rules[(Get-RuleKey $Filter $Location)].Conditions += $Value }
+        elseif ($Filter -match '/serverVariables$') { $script:Rules[(Get-RuleKey $Filter $Location)]["$($Value.name)"] = $Value.value }
     }
     function Set-WebConfigurationProperty($PSPath, $Filter, $Name, $Value, $Location) {
-        if ($Filter -match "rule\[@name='(.+)'\]/(match|action)$") { $script:Rules[$Matches[1]]["$($Matches[2]) $Name"] = $Value }
+        if ($Filter -match '/(match|action)$') { $script:Rules[(Get-RuleKey $Filter $Location)]["$($Matches[1]) $Name"] = $Value }
         else { $script:Site["$Location $Filter $Name"] = $Value }
     }
     function Get-WebVirtualDirectory { return $null }
+    function Test-Condition($Condition, $Path, $HostName) {
+        if ($Condition.matchType -eq 'IsFile') {
+            $isFile = Test-Path -LiteralPath (Join-Path (Join-Path $cms 'public') $Path) -PathType Leaf
+            return $isFile -ne ($Condition.negate -eq 'True')
+        }
+        $values = @{ '{HTTP_HOST}' = $HostName; '{HTTP_ORIGIN}' = 'https://example.com' }
+        return $values[$Condition.input] -match $Condition.pattern
+    }
     function Get-Route($Path, $HostName = 'example.com') {
-        foreach ($name in $script:Rules.Keys) {
+        $Path = $Path.TrimStart('/')
+        $global = @($script:Rules.Keys | Where-Object { -not $_.Contains('/') })
+        $site = @($script:Rules.Keys | Where-Object { $_.StartsWith('Hotel/') })
+        $siteOnly = $false
+        foreach ($name in $global + $site) {
+            if ($siteOnly -and $name -in $global) { continue }
             $rule = $script:Rules[$name]
-            $match = [regex]::Match($Path.TrimStart('/'), $rule['match url'], 'IgnoreCase')
+            $match = [regex]::Match($Path, $rule['match url'], 'IgnoreCase')
             if (-not $match.Success) { continue }
-            $values = @{ '{HTTP_HOST}' = $HostName; '{HTTP_ORIGIN}' = 'https://example.com' }
-            if (@($rule.Conditions | Where-Object { $values[$_.input] -notmatch $_.pattern }).Count) { continue }
-            if ($rule['action type'] -eq 'None') { return 'IIS site' }
-            return $rule['action url'].Replace('{R:1}', $match.Groups[1].Value)
+            if (@($rule.Conditions | Where-Object { -not (Test-Condition $_ $Path $HostName) }).Count) { continue }
+            # A global rule without an action stops the global rules and hands the request to the site's rules.
+            if ($rule['action type'] -eq 'None') { $siteOnly = $true; continue }
+            return $rule['action url'].Replace('{R:0}', $match.Value).Replace('{R:1}', $match.Groups[1].Value)
         }
         return 'IIS site'
     }
@@ -240,13 +256,17 @@ try {
     $script:Rules['PlusEMU endpoints']['match url'] = '^api/(gamedata/furnidata|badges/leaderboard)$'; $script:Rules['PlusEMU endpoints']['action url'] = 'http://127.0.0.1:8080/api/{R:1}'
     Set-RustIisRules
     Set-AirServer *> $null
+    New-Item -ItemType Directory -Force -Path (Join-Path $cms 'public\assets\images\generated-logos') | Out-Null
+    Set-Content (Join-Path $cms 'public\assets\images\generated-logos\hotel.png') 'logo'
     $routes = [ordered]@{
         '/' = 'http://127.0.0.1:3100/'; '/login' = 'http://127.0.0.1:3100/login'; '/community/staff' = 'http://127.0.0.1:3100/community/staff'
         '/api/user' = 'http://127.0.0.1:8100/api/user'; '/install/setup' = 'http://127.0.0.1:8100/install/setup'; '/api' = 'http://127.0.0.1:8100/api'
         '/api/gamedata/furnidata' = 'http://127.0.0.1:8080/api/gamedata/furnidata'; '/ws' = 'http://127.0.0.1:2096/'
         '/api/client/air.json' = 'http://127.0.0.1:8080/api/client/air.json'
         '/housekeeping' = 'IIS site'; '/housekeeping/users/1/edit' = 'IIS site'; '/livewire/update' = 'IIS site'; '/livewire-3f2a9c1b/upload-file' = 'IIS site'
-        '/assets/images/logo.png' = 'IIS site'; '/storage/photo.png' = 'IIS site'; '/build-housekeeping/app.css' = 'IIS site'; '/vendor/x.js' = 'IIS site'
+        # Atom CMS's own files first, then Atom Nuxt's images.
+        '/assets/images/generated-logos/hotel.png' = 'IIS site'; '/assets/images/logo.png' = 'http://127.0.0.1:3100/assets/images/logo.png'
+        '/assets/images/atom/icons/camera.png' = 'http://127.0.0.1:3100/assets/images/atom/icons/camera.png'; '/storage/photo.png' = 'IIS site'; '/build-housekeeping/app.css' = 'IIS site'; '/vendor/x.js' = 'IIS site'
         '/css/filament/app.css' = 'IIS site'; '/js/filament/app.js' = 'IIS site'; '/fonts/filament/inter.woff2' = 'IIS site'; '/_nuxt/entry.js' = 'IIS site'
         '/client/index.html' = 'IIS site'; '/hotel-files/gamedata/x.xml' = 'IIS site'; '/camera/1.png' = 'IIS site'
         '/housekeepingx' = 'http://127.0.0.1:3100/housekeepingx'; '/apis' = 'http://127.0.0.1:3100/apis'
