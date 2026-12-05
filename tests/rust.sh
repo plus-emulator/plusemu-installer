@@ -191,7 +191,7 @@ mkdir -p "$cms/public/build/dusk" "$cms/public/build-housekeeping" "$cms/node_mo
 printf '{"scripts": {"build:dusk": "vite", "build:housekeeping": "vite"}}\n' > "$cms/package.json"
 printf 'APP_URL=http://example.test\n' > "$cms/.env.example"
 secret=$(printf 'a%.0s' {1..64})
-printf 'APP_KEY="base64:Ab+/cd=="\nAVATAR_IMAGER_SECRET="%s"\nAIR_CLIENT_ENABLED="true"\n' "$secret" > "$cms/.env"
+printf 'APP_KEY="base64:Ab+/cde="\nAVATAR_IMAGER_SECRET="%s"\nAIR_CLIENT_ENABLED="true"\n' "$secret" > "$cms/.env"
 DOMAIN=example.com WS_URL=wss://example.com/ws HOTEL_NAME='Example Hotel' DB_PASSWORD='p@ss/w:rd%' LOCAL=no HOTEL_LANGUAGE=de
 rust_dir=$TEST_DIR/rust-settings
 mkdir -p "$rust_dir"
@@ -203,7 +203,7 @@ expect_env "$env" 'APP_ENV="production"'
 expect_env "$env" 'APP_DEBUG="false"'
 expect_env "$env" 'APP_URL="https://example.com"'
 # Two-factor secrets are encrypted with the website's key, so both apps use the same one.
-expect_env "$env" 'APP_KEY="base64:Ab+/cd=="'
+expect_env "$env" 'APP_KEY="base64:Ab+/cde="'
 expect_env "$env" 'APP_LOCALE="de"'
 expect_env "$env" 'DATABASE_URL="mariadb://hotel:p%40ss%2Fw%3Ard%25@127.0.0.1:3306/plus"'
 expect_env "$env" 'DB_CONNECTION="mariadb"'
@@ -500,7 +500,7 @@ mkdir -p "$HOTEL_ROOT/emulator" "$HOTEL_ROOT/client" "$UNIT_DIR" "$cms/public/as
 printf 'emulator\n' > "$HOTEL_ROOT/emulator/Plus Emulator"
 chmod 755 "$HOTEL_ROOT/emulator/Plus Emulator"
 printf 'client\n' > "$HOTEL_ROOT/client/index.html"
-printf 'APP_KEY="base64:Ab+/cd=="\nATOM_MODE="full"\n' > "$cms/.env"
+printf 'APP_KEY="base64:Ab+/cde="\nATOM_MODE="full"\n' > "$cms/.env"
 cat > "$STATE_FILE" <<'EOF'
 DOMAIN='example.com'
 WS_URL='wss://example.com/ws'
@@ -553,7 +553,7 @@ run_update --rust --yes
 grep -qx "ATOM_RUST='v1.0.0'" "$VERSIONS_FILE" && grep -qx "ATOM_NUXT='v1.0.0'" "$VERSIONS_FILE"
 grep -qx "EMULATOR_VERSION='v1'" "$VERSIONS_FILE"
 [ -x "$HOTEL_ROOT/atom-rust/atom-rust" ]
-expect_env "$HOTEL_ROOT/atom-rust/.env" 'APP_KEY="base64:Ab+/cd=="'
+expect_env "$HOTEL_ROOT/atom-rust/.env" 'APP_KEY="base64:Ab+/cde="'
 expect_env "$HOTEL_ROOT/atom-rust/.env" 'DATABASE_URL="mariadb://hotel:database-secret@127.0.0.1:3306/plus"'
 [ "$(cat "$HOTEL_ROOT/atom-nuxt/.output/server/index.mjs")" = 'nuxt v1.0.0 dusk' ]
 expect_env "$cms/.env" 'ATOM_MODE="headless"'

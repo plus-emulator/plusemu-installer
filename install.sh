@@ -1653,12 +1653,12 @@ stage_atom_nuxt() { # stage_atom_nuxt <version> <theme> <dir>
 }
 
 atom_rust_env() { # atom_rust_env <atom-rust dir>: its .env, from the release's example, with the hotel's settings and the website's key
-    local dir=$1 env=$1/.env cms=$HOTEL_ROOT/cms site https=true key value logos=$HOTEL_ROOT/cms/public/assets/images/generated-logos
+    local dir=$1 env=$1/.env cms=$HOTEL_ROOT/cms site https=true line logos=$HOTEL_ROOT/cms/public/assets/images/generated-logos
     site=$(site_url)
     if is_local; then https=false; fi
     [ -f "$env" ] || cp "$dir/.env.example" "$env"
     # Sessions live in files: atom-rust's database sessions do not fit the tables it shares with Atom CMS.
-    while IFS='=' read -r key value; do set_env "$env" "$key" "$value"; done <<EOF
+    while IFS= read -r line; do set_env "$env" "${line%%=*}" "${line#*=}"; done <<EOF
 APP_NAME=$HOTEL_NAME
 APP_ENV=production
 APP_DEBUG=false
