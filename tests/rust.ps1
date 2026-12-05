@@ -56,7 +56,10 @@ try {
     }
     function Get-Service([string[]]$Name) { foreach ($item in $Name) { if ($script:Services.Contains($item)) { $script:Services[$item] } } }
     function Stop-Service([string[]]$Name) { foreach ($item in $Name) { $script:Services[$item].Status = 'Stopped' } }
-    function Start-Service([string[]]$Name) { foreach ($item in $Name) { $script:Services[$item].Status = 'Running' } }
+    function Start-Service([string[]]$Name) {
+        $script:Calls.Add("Start-Service $($Name -join ', ')")
+        foreach ($item in $Name) { $script:Services[$item].Status = 'Running' }
+    }
     function Test-PortAnswers($Port) {
         $name = @{ 8100 = 'AtomRust'; 3100 = 'AtomNuxt' }[[int]$Port]
         return [bool]($script:Services.Contains($name) -and $script:Services[$name].Status -eq 'Running' -and -not $script:NoAnswer)
@@ -70,7 +73,7 @@ try {
     function Invoke-DatabaseDump($File) { Set-Content $File 'dump' }
     function Invoke-DatabaseRestore($File) { $script:Calls.Add('restore database') }
     function Move-Folder($From, $To) { Move-Item -LiteralPath $From $To }
-    foreach ($name in 'Assert-Administrator', 'Assert-UpdateSpace', 'Stop-EmulatorService', 'Start-EmulatorService', 'Set-LogCleanup', 'Set-HotelLanguage', 'Set-AirFirewall', 'Set-AirCms',
+    foreach ($name in 'Assert-Administrator', 'Assert-UpdateSpace', 'Stop-EmulatorService', 'Start-EmulatorService', 'Set-LogCleanup', 'Set-HotelLanguage', 'Set-AirFirewall',
                       'Write-HealthCommand', 'Write-UpdateCommand', 'Get-InstallerFiles', 'Get-Derived', 'Write-GuideFile', 'Invoke-InstallHealthCheck',
                       'Use-CurrentHabbicons', 'Sync-RestoredClientThemes', 'Update-CameraService', 'Import-Module', 'New-WebVirtualDirectory') {
         Set-Item "function:$name" { }
@@ -274,6 +277,20 @@ try {
     Invoke-Update -Yes -Rollback *> $null
     Assert ((Get-Content (Join-Path $HotelRoot 'atom-rust/atom-rust.exe')) -eq 'atom-rust v0.1.0') 'The rollback did not bring atom-rust back'
     Assert ($script:Services.AtomRust.Status -eq 'Running' -and $script:Services.AtomNuxt.Status -eq 'Running') 'The rollback did not start the services again'
+
+    # ---------------------------------------------------------------- website settings on a Rust hotel
+
+    # The AIR client and the language change atom-rust too, which reads its settings again.
+    foreach ($file in $cmsEnv, $rustEnv) { Set-EnvValue $file 'AIR_CLIENT_ENABLED' 'false' }
+    $script:Calls.Clear()
+    Set-AirCms
+    $state.Language = 'fr'
+    Set-LanguageWebsite
+    $state.Language = 'de'
+    foreach ($file in $cmsEnv, $rustEnv) {
+        foreach ($line in 'AIR_CLIENT_ENABLED="true"', 'APP_LOCALE="fr"') { Assert (@(Get-Content $file) -contains $line) "$file lacks $line" }
+    }
+    Assert (@($script:Calls -match '^Start-Service AtomRust').Count -eq 2) 'atom-rust did not restart with its new settings'
 
     # ---------------------------------------------------------------- a new install
 

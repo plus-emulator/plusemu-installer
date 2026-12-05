@@ -235,6 +235,19 @@ function Get-EnvValue($File, $Key) {
     return $line.Substring($Key.Length + 1).Trim('"')
 }
 
+# A setting of Atom CMS, and of atom-rust on a Rust hotel. The caller caches Atom CMS's settings.
+function Set-WebsiteSetting($Key, $Value) {
+    Set-EnvValue (Join-Path (Join-Path $HotelRoot 'cms') '.env') $Key $Value
+    $rustEnv = Join-Path (Join-Path $HotelRoot 'atom-rust') '.env'
+    if (-not (Test-Path $rustEnv)) { return }
+    Set-EnvValue $rustEnv $Key $Value
+    # Atom Nuxt depends on atom-rust, so both stop and start again.
+    if ((Get-Service AtomRust -ErrorAction SilentlyContinue).Status -eq 'Running') {
+        Stop-AtomServices
+        Start-Service AtomRust, AtomNuxt
+    }
+}
+
 function Clone($Repo, $Ref, $Dir) {
     # Shallow checkout of exactly that branch or commit.
     if (-not (Test-Path "$Dir\.git")) {
@@ -2309,7 +2322,7 @@ function Set-AirCms {
     $cms = Join-Path $HotelRoot 'cms'
     $envFile = Join-Path $cms '.env'
     if (@(Get-Content $envFile) -contains 'AIR_CLIENT_ENABLED="true"') { return }
-    Set-EnvValue $envFile 'AIR_CLIENT_ENABLED' 'true'
+    Set-WebsiteSetting 'AIR_CLIENT_ENABLED' 'true'
     Push-Location $cms
     try {
         Run "$PhpDir\php.exe" artisan optimize:clear
@@ -2703,7 +2716,7 @@ function Set-LanguageWebsite {
     if (-not (Test-Path $envFile)) { return }
     $code = Get-HotelLanguage
     if (@(Get-Content $envFile) -contains "APP_LOCALE=`"$code`"") { return }
-    Set-EnvValue $envFile 'APP_LOCALE' $code
+    Set-WebsiteSetting 'APP_LOCALE' $code
     Push-Location $cms
     try {
         Run "$PhpDir\php.exe" artisan optimize:clear
