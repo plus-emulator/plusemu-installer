@@ -1164,6 +1164,12 @@ function Set-CameraSettings($Json) {
     }
 }
 
+# The emulator would take the first mysqldump on PATH, and a MySQL one cannot back up MariaDB.
+function Set-DumpCommand($Json) {
+    if (-not $Json.Database.PSObject.Properties['Migrations']) { $Json.Database | Add-Member -MemberType NoteProperty -Name Migrations -Value ([pscustomobject]@{}) }
+    $Json.Database.Migrations | Add-Member -MemberType NoteProperty -Name DumpCommand -Value (Join-Path (Split-Path (Get-MariaDb)) 'mariadb-dump.exe') -Force
+}
+
 function Start-Emulator {
     Step 'Starting the emulator'
     $out = "$HotelRoot\emulator"
@@ -1174,6 +1180,7 @@ function Start-Emulator {
     $json.Flash.Hostname = '127.0.0.1'
     $json.Nitro.Hostname = '127.0.0.1'; $json.Nitro.Port = 2096; $json.Nitro.Name = 'Volt'
     $json.Rcon.Hostname = '127.0.0.1'; $json.Rcon.Port = 30001; $json.Rcon.AllowedAddresses = @('127.0.0.1', 'localhost')
+    Set-DumpCommand $json
     if ($state.Local) { Disable-EmulatorLimits $json }
     Set-CameraSettings $json
     if ($script:AirReady) { Set-AirSettings $json }
