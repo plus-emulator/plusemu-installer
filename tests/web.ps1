@@ -89,6 +89,18 @@ try {
     Expect-Config "$websocket/serverVariables|.|name=HTTP_X_REAL_IP;value={HTTP_CF_CONNECTING_IP}"
     Expect-Config "$websocket/conditions|.|input={HTTP_ORIGIN};pattern=^https://example\.com$"
     Expect-Config "$websocket/action|url|http://127.0.0.1:2096/"
+    # PHP keeps its temporary files there from the first Composer run on.
+    $state = [pscustomobject]@{ Local = $true; HotelName = 'Hotel'; DbPassword = 'secret' }
+    $temp = Get-PhpTemp
+    Remove-Item $temp -Recurse -Force -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Force -Path "$HotelRoot/cms" | Out-Null
+    Set-Content "$HotelRoot/cms/.env" ''
+    function Set-EnvValue { }
+    function Get-HotelLanguage { return 'en' }
+    $recordRun = ${function:Run}
+    function Run { param($Exe, [Parameter(ValueFromRemainingArguments = $true)][string[]]$Arguments) throw "RUN $(Test-Path $temp)" }
+    try { Install-Cms *> $null } catch { $first = $_.Exception.Message } finally { Pop-Location; Set-Item function:Run $recordRun }
+    Assert ($first -eq 'RUN True') "Composer ran before the PHP temporary folder existed: $first"
     # PHP keeps uploads in a folder the site may list. IIS sites cannot list C:\Windows\Temp, so uploads had no path.
     $uploads = "$HotelRoot\cms\storage\framework\php-temp"
     Assert (Test-Path $uploads) 'The PHP temporary folder is missing'

@@ -1405,6 +1405,7 @@ function Install-Cms {
     $envFile = Join-Path $cms '.env'
     $site = Get-SiteUrl
     Push-Location $cms
+    New-Item -ItemType Directory -Force -Path (Get-PhpTemp) | Out-Null
     if (-not (Test-Path $envFile)) { Copy-Item .env.example $envFile }
     # Laravel trusts the visitor address Cloudflare forwards, but only from Cloudflare itself.
     $proxies = if ($state.Local) { @('127.0.0.1') } else {
@@ -1626,7 +1627,6 @@ function Set-IisSite {
     # Well-known SIDs: IIS_IUSRS, IUSR, Administrators, SYSTEM (locale-independent).
     Run icacls.exe "$HotelRoot\cms" /grant '*S-1-5-32-568:(OI)(CI)RX' '*S-1-5-17:(OI)(CI)RX' /Q
     Set-HotelPermissions
-    New-Item -ItemType Directory -Force -Path (Get-PhpTemp) | Out-Null
     foreach ($dir in "$HotelRoot\cms\storage", "$HotelRoot\cms\bootstrap\cache") { Run icacls.exe $dir /grant "IIS AppPool\$($pool):(OI)(CI)M" /T /Q }
     Run icacls.exe "$HotelRoot\cms\.env" /inheritance:r /grant:r '*S-1-5-32-544:F' '*S-1-5-18:F' "IIS AppPool\$($pool):R"
     Set-IisLimits $site $isLocal
