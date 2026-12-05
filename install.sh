@@ -526,8 +526,9 @@ select_theme() { # sets HOTEL_THEME from PLUSEMU_THEME or the answer, and dusk o
         [ -n "$HOTEL_THEME" ] || die "Unknown theme: $PLUSEMU_THEME. Choose 1 (atom), 2 (dusk) or 3 (official)."
         return
     fi
-    say "  Website themes: 1) Atom  2) Dusk  3) Official (looks like Habbo). You can switch later in Housekeeping."
-    local choice
+    local choice later=' You can switch later in Housekeeping.'
+    if rust_on; then later=''; fi
+    say "  Website themes: 1) Atom  2) Dusk  3) Official (looks like Habbo).$later"
     while true; do
         ask choice "Website theme (1, 2 or 3)" "2"
         HOTEL_THEME=$(theme_name "$choice")
@@ -974,8 +975,8 @@ ask_questions() {
     select_remote_database
     select_air
     select_language
-    select_theme
     select_backend
+    select_theme
     choose_ssh_key
     if is_local; then
         # The game connects through the same nginx as the website, so the browser sees one origin.

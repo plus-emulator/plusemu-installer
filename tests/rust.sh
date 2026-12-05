@@ -126,6 +126,7 @@ make_nuxt_release v1.0.0
 LATEST_RUST=v1.0.0 LATEST_NUXT=v1.0.0
 
 expect_terminal() { grep -qF -- "$1" "$TEST_DIR/terminal" || { echo "expected on the terminal: $1"; exit 1; }; }
+expect_no_terminal() { if grep -qF -- "$1" "$TEST_DIR/terminal"; then echo "unexpected on the terminal: $1"; exit 1; fi; }
 expect_call() { grep -qF -- "$1" "$CALLS" || { echo "expected call: $1"; cat "$CALLS"; exit 1; }; }
 expect_no_call() { if grep -qE -- "$1" "$CALLS"; then echo "unexpected call: $(grep -E -- "$1" "$CALLS")"; exit 1; fi; }
 expect_env() { grep -qxF -- "$2" "$1" || { echo "expected in $1: $2"; cat "$1"; exit 1; }; }
@@ -154,6 +155,9 @@ rm "$STATE_FILE"
 (server_answers; PLUSEMU_BACKEND=rust ask_questions)
 [ "$(state BACKEND)" = rust ]
 expect_terminal 'Atom Nuxt'
+# Housekeeping cannot switch the Nuxt theme.
+expect_terminal 'Website themes'
+expect_no_terminal 'switch later in Housekeeping'
 # A rerun keeps the Rust website without being told again, and never goes back to PHP.
 (server_answers; ask_questions)
 [ "$(state BACKEND)" = rust ]
@@ -174,9 +178,11 @@ before=$(sha256sum "$STATE_FILE")
 (server_answers; PLUSEMU_BACKEND=rust fails ask_questions)
 expect_terminal 'plusemu-update --rust'
 [ "$(sha256sum "$STATE_FILE")" = "$before" ]
-# The releases are built for x86_64 only.
+# The releases are built for x86_64 only, which is known before the theme question.
 rm "$STATE_FILE"
+: > "$TEST_DIR/terminal"
 (server_answers; ARCH=arm64 PLUSEMU_BACKEND=rust fails ask_questions)
+expect_no_terminal 'Website themes'
 
 # ---------------------------------------------------------------- the atom-rust settings
 
