@@ -194,8 +194,9 @@ try {
     Assert ($saved.Backend -eq 'rust') 'The switch did not save the Rust website'
     $versions = Get-Content $VersionsFile -Raw | ConvertFrom-Json
     Assert ($versions.AtomRust -eq 'v0.1.0' -and $versions.AtomNuxt -eq 'v0.1.0' -and $versions.EmulatorVersion -eq 'v1') "The versions after the switch: $($versions | ConvertTo-Json -Compress)"
-    # Housekeeping only: Atom CMS keeps its own sessions and cache.
-    foreach ($line in 'ATOM_MODE="headless"', 'ATOM_FRONTEND_URL="https://example.com"', 'ATOM_CORS_ORIGINS="https://example.com"', 'SESSION_DRIVER="database"', 'CACHE_STORE="database"') {
+    # Housekeeping only: Atom CMS keeps its own sessions and cache, and its own session cookie, so signing in there keeps the website session.
+    foreach ($line in 'ATOM_MODE="headless"', 'ATOM_FRONTEND_URL="https://example.com"', 'ATOM_CORS_ORIGINS="https://example.com"', 'SESSION_DRIVER="database"', 'CACHE_STORE="database"',
+                      'SESSION_COOKIE="atom_housekeeping_session"') {
         Assert (@(Get-Content $cmsEnv) -contains $line) "Atom CMS lacks $line"
     }
     Assert ($script:Calls -match 'npm.cmd run build:housekeeping') 'Housekeeping was not built'

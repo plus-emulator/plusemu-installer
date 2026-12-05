@@ -1513,6 +1513,8 @@ function Set-PhpHeadless {
     Set-EnvValue $envFile 'ATOM_MODE' 'headless'
     Set-EnvValue $envFile 'ATOM_FRONTEND_URL' (Get-SiteUrl)
     Set-EnvValue $envFile 'ATOM_CORS_ORIGINS' (Get-SiteUrl)
+    # atom-rust names its session cookie from APP_NAME too, so the same name would sign the owner out of one of them.
+    Set-EnvValue $envFile 'SESSION_COOKIE' 'atom_housekeeping_session'
     $npm = Join-Path (Split-Path (Get-NodeExe)) 'npm.cmd'
     Push-Location $cms
     try {
