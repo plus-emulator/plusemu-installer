@@ -150,6 +150,12 @@ try {
     Assert-Throws { Resolve-Backend 'php' } 'plusemu-update -Rust'
     $Rust = $false
 
+    # Housekeeping cannot switch the theme of the Rust website.
+    function Ask { return '2' }
+    Assert ("$(Select-Theme 'php' 6>&1)".Contains('switch later in Housekeeping')) 'A PHP hotel is not told it can switch the theme'
+    $text = "$(Select-Theme 'rust' 6>&1)"
+    Assert ($text.Contains('Website themes') -and -not $text.Contains('Housekeeping')) "A Rust hotel is told: $text"
+
     # ---------------------------------------------------------------- Atom CMS on a PHP hotel, the settings of a server
 
     New-Item -ItemType Directory -Force -Path (Join-Path $cms 'public\build\dusk'), (Join-Path $cms 'node_modules'), (Join-Path $HotelRoot 'emulator\service'), (Join-Path $HotelRoot 'client') | Out-Null

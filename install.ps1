@@ -841,7 +841,7 @@ function Read-Answers {
     $webhook = if ($isLocal) { '' } else { Select-DiscordWebhook '' $false }
     $script:DiscordWebhookNew = [bool]$webhook
     $air = Resolve-Air $false
-    $theme = Select-Theme
+    $theme = Select-Theme $backend
 
     Write-Host ''
     Write-Host "  Website:    $(if ($isLocal) { 'http://localhost' } else { "https://$domain" })"
@@ -1403,14 +1403,15 @@ function Get-ThemeName($Answer) {
     return ''
 }
 
-function Select-Theme {
+function Select-Theme($Backend) {
     $preset = Get-Setting 'PLUSEMU_THEME' ''
     if ($preset) {
         $theme = Get-ThemeName $preset
         if (-not $theme) { throw "Unknown theme: $preset. Choose 1 (atom), 2 (dusk) or 3 (official)." }
         return $theme
     }
-    Write-Host '  Website themes: 1) Atom  2) Dusk  3) Official (looks like Habbo). You can switch later in Housekeeping.'
+    $later = if ($Backend -eq 'rust') { '' } else { ' You can switch later in Housekeeping.' }
+    Write-Host "  Website themes: 1) Atom  2) Dusk  3) Official (looks like Habbo).$later"
     while ($true) {
         $theme = Get-ThemeName (Ask 'Website theme (1, 2 or 3)' '2')
         if ($theme) { return $theme }
