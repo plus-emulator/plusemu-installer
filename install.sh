@@ -1533,6 +1533,8 @@ headless_cms() { # the headless settings and the housekeeping build; the caller 
     set_env "$cms/.env" ATOM_MODE headless
     set_env "$cms/.env" ATOM_FRONTEND_URL "$site"
     set_env "$cms/.env" ATOM_CORS_ORIGINS "$site"
+    # atom-rust names its session cookie from APP_NAME too, so the same name would sign the owner out of one of them.
+    set_env "$cms/.env" SESSION_COOKIE atom_housekeeping_session
     if [ ! -d "$cms/node_modules" ]; then (cd "$cms" && npm ci --no-audit --no-fund); fi
     (cd "$cms" && npm run build:housekeeping)
 }

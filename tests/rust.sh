@@ -240,6 +240,8 @@ install_cms
 expect_env "$cms/.env" 'ATOM_MODE="headless"'
 expect_env "$cms/.env" 'ATOM_FRONTEND_URL="https://example.com"'
 expect_env "$cms/.env" 'ATOM_CORS_ORIGINS="https://example.com"'
+# Housekeeping has its own session cookie, so signing in there keeps the website session.
+expect_env "$cms/.env" 'SESSION_COOKIE="atom_housekeeping_session"'
 expect_call 'npm run build:housekeeping'
 expect_no_call 'npm run build:(dusk|atom|official)'
 expect_call 'php artisan optimize'
