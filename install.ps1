@@ -938,7 +938,8 @@ function Install-WebServer {
     }
     # The game's WebSocket is handed to the emulator through IIS's reverse proxy.
     # The emulator reads the last X-Forwarded-For entry as an address, so it carries no port.
-    foreach ($setting in @(@('enabled', 'True'), @('xForwardedForHeaderName', 'X-Forwarded-For'), @('includePortInXForwardedFor', 'False'))) {
+    # Atom Nuxt and atom-rust answer only for the hotel's own host name, so the proxy keeps it.
+    foreach ($setting in @(@('enabled', 'True'), @('xForwardedForHeaderName', 'X-Forwarded-For'), @('includePortInXForwardedFor', 'False'), @('preserveHostHeader', 'True'))) {
         Set-WebConfigurationProperty -PSPath 'MACHINE/WEBROOT/APPHOST' -Filter 'system.webServer/proxy' -Name $setting[0] -Value $setting[1]
     }
     Ok 'IIS, URL Rewrite, Application Request Routing and WebSockets'
