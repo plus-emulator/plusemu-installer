@@ -29,6 +29,8 @@
 # PLUSEMU_CLIENT_THEMES=all|standard,liquid-glass,cyberpunk picks the client looks without the question: "standard" is
 # the built-in look, the others are themes. At least one look stays on. Updates keep the choice and turn new themes on.
 # Choose again on an installed hotel: sudo plusemu-update --themes
+# --rust (or PLUSEMU_BACKEND=rust) makes the website with Atom Nuxt and atom-rust instead of Atom CMS. Atom CMS stays
+# for housekeeping only. Switch an installed hotel with: sudo plusemu-update --rust. There is no way back to PHP.
 set -Eeuo pipefail
 shopt -u patsub_replacement 2> /dev/null || true # bash 5.2 would expand "&" in template values
 
@@ -44,6 +46,9 @@ CLIENT_URL=${CLIENT_URL:-}
 ATOM_REPO=${ATOM_REPO:-https://github.com/atom-projects/atom-cms.git}
 # "auto" picks the Atom CMS that matches the downloaded emulator's database (see download_releases).
 ATOM_REF=${ATOM_REF:-auto}
+# The Rust website: ready-built releases, x86_64 only.
+ATOM_RUST_REPO='atom-projects/atom-rust'
+ATOM_NUXT_REPO='atom-projects/atom-nuxt'
 
 HOTEL_ROOT=/var/www/hotel
 STATE_FILE=/etc/plusemu/hotel.env
@@ -61,6 +66,7 @@ BACKUP_LOG=/var/log/plusemu-backup.log
 CMS_CRON=/etc/cron.d/atom-cms
 SSL_DIR=/etc/ssl/plusemu
 LOCK_FILE=/run/plusemu-update.lock
+UNIT_DIR=/etc/systemd/system
 SSHD_DROPIN=/etc/ssh/sshd_config.d/10-plusemu.conf
 NGINX_DIR=/etc/nginx
 REAL_IP_CONF=$NGINX_DIR/conf.d/cloudflare-real-ip.conf
@@ -185,11 +191,13 @@ render() { # render <template> <output> [certificate fragment]: replace {{KEY}} 
     # The fragments come first, so the placeholders inside them are filled too.
     for key in CLOUDFLARE_STATUS MANUAL_START MANUAL_END GUIDE_INTRO GAME_ADDRESS_ITEM DOMAIN SITE_URL SOCKET_URL FURNIDATA_URL SERVER_IP WS_HOST HOTEL_NAME ADMIN_USER ADMIN_EMAIL \
         CREDENTIALS_FILE RESTART_COMMAND LOG_COMMAND WS_DNS_ROW GUIDE_MODE_TITLE GUIDE_MODE_DETAILS CERTIFICATE_EXPIRES CLOUDFLARE_ERROR_HTML \
-        CREDENTIALS_COMMAND START_COMMAND STOP_COMMAND STOP_ALL_COMMAND HEALTH_RUN UPDATE_RUN BACKUP_RUN BACKUP_DIR SERVER_INSTALL LOCAL_FLAG; do
+        CREDENTIALS_COMMAND START_COMMAND STOP_COMMAND START_ALL_COMMAND STOP_ALL_COMMAND HEALTH_RUN UPDATE_RUN BACKUP_RUN BACKUP_DIR SERVER_INSTALL LOCAL_FLAG; do
         content=${content//"{{$key}}"/${!key-}}
     done
     printf '%s\n' "$content" > "$2"
 }
+
+env_value() { sed -n "s/^$2=\"\{0,1\}\([^\"]*\)\"\{0,1\}\$/\1/p" "$1" | tail -n 1; } # env_value <file> <KEY>: the value of KEY in a .env file
 
 set_env() { # set_env <file> <KEY> <value>: replace or append KEY=value in a .env file
     local file=$1 key=$2 value=$3
@@ -243,6 +251,7 @@ HOTEL_LANGUAGE='${HOTEL_LANGUAGE:-en}'
 HOTEL_THEME='${HOTEL_THEME:-dusk}'
 FURNI_LANGUAGE='${FURNI_LANGUAGE:-en}'
 CLIENT_THEMES_OFF='${CLIENT_THEMES_OFF:-}'
+BACKEND='${BACKEND:-php}'
 EOF
     chmod 600 "$STATE_FILE"
     umask 022
@@ -250,7 +259,8 @@ EOF
 
 save_versions() {
     install -d -m 700 "$(dirname "$VERSIONS_FILE")"
-    printf "EMULATOR_VERSION='%s'\nCLIENT_VERSION='%s'\nASSETS_VERSION='%s'\n" "$EMULATOR_VERSION" "$CLIENT_VERSION" "$ASSETS_VERSION" > "$VERSIONS_FILE"
+    printf "EMULATOR_VERSION='%s'\nCLIENT_VERSION='%s'\nASSETS_VERSION='%s'\nATOM_RUST='%s'\nATOM_NUXT='%s'\n" \
+        "$EMULATOR_VERSION" "$CLIENT_VERSION" "$ASSETS_VERSION" "${ATOM_RUST:-}" "${ATOM_NUXT:-}" > "$VERSIONS_FILE"
 }
 
 require_free_space() { # require_free_space <GB> [path]
@@ -397,14 +407,17 @@ hotel_listener() { # hotel_listener <port> <program> <pid>: the program is the o
         # Installing MariaDB would remove a MySQL server, so only MariaDB's mysqld counts.
         3306:mysqld) [[ $(dpkg-query -W -f='${Status}' mariadb-server 2> /dev/null) == *'ok installed'* ]] ;;
         2096:* | 8080:* | 30001:*) [ "$(readlink "/proc/$3/exe")" = "$HOTEL_ROOT/emulator/Plus Emulator" ] ;;
+        8100:*) [ "$(readlink "/proc/$3/exe")" = "$HOTEL_ROOT/atom-rust/atom-rust" ] ;;
+        3100:node) [ "$(readlink "/proc/$3/cwd")" = "$HOTEL_ROOT/atom-nuxt" ] ;;
         *) return 1 ;;
     esac
 }
 
 # A PC often runs other web servers or databases. The hotel needs their ports, so the install stops before it changes anything.
 check_local_ports() {
-    local port listener busy=''
-    for port in 80 3306 2096 8080 30001; do
+    local port listener busy='' ports='80 3306 2096 8080 30001'
+    if rust_on; then ports+=' 8100 3100'; fi
+    for port in $ports; do
         listener=$(port_listener "$port")
         if [ -n "$listener" ] && ! hotel_listener "$port" "${listener% *}" "${listener##* }"; then
             busy+="${busy:+; }port $port is used by ${listener% *} (process ${listener##* })"
@@ -516,6 +529,23 @@ select_theme() { # sets HOTEL_THEME from PLUSEMU_THEME or the answer, and dusk o
         say "  ${yellow}Type 1, 2 or 3.${reset}"
     done
 }
+
+# A saved hotel keeps its website. A PHP hotel switches with plusemu-update --rust, and a Rust hotel never goes back.
+select_backend() { # select_backend [saved choice]: sets BACKEND to php or rust from --rust, PLUSEMU_BACKEND or the saved choice
+    local saved=${1:-}
+    BACKEND=${BACKEND_OPTION:-${PLUSEMU_BACKEND:-${saved:-php}}}
+    case $BACKEND in
+        php | rust) ;;
+        *) die "PLUSEMU_BACKEND must be php (the Atom CMS website) or rust (the Atom Nuxt and atom-rust website)." ;;
+    esac
+    if [ -n "$saved" ] && [ "$BACKEND" != "$saved" ]; then
+        if [ "$saved" = rust ]; then die "This hotel has the Rust website, and the installer cannot switch it back to PHP. Nothing was changed."; fi
+        die "This hotel has the PHP website. Switch it to the Rust website with: sudo plusemu-update --rust. Nothing was changed."
+    fi
+    if [ "$BACKEND" = rust ] && [ "${ARCH:-x64}" != x64 ]; then die "The Rust website needs an x86_64 server. Nothing was changed."; fi
+}
+
+rust_on() { [ "${BACKEND:-php}" = rust ]; }
 
 select_language() { # select_language [saved choice]: sets HOTEL_LANGUAGE from --language, PLUSEMU_LANGUAGE or the saved choice, and en otherwise
     HOTEL_LANGUAGE=${LANGUAGE_OPTION:-${PLUSEMU_LANGUAGE:-${1:-en}}}
@@ -897,14 +927,14 @@ choose_ssh_key() { # with --setup-ssh, the key is asked first, while the owner i
 ask_questions() {
     select_guide_mode
     unset DISCORD_WEBHOOK CROWDSEC
-    AIR='' AIR_GAME_HOST='' REMOTE_DATABASE='' HOTEL_LANGUAGE='' HOTEL_THEME='' FURNI_LANGUAGE=en CLIENT_THEMES_OFF=''
+    AIR='' AIR_GAME_HOST='' REMOTE_DATABASE='' HOTEL_LANGUAGE='' HOTEL_THEME='' FURNI_LANGUAGE=en CLIENT_THEMES_OFF='' BACKEND=''
     say ""
     say "${bold}Welcome to the PlusEMU hotel installer!${reset}"
     say "This sets up your emulator, client and website on this server in about 10 minutes."
     say ""
 
     if [ -f "$STATE_FILE" ]; then
-        GUIDE_MODE=simple LOCAL=no AIR='' AIR_GAME_HOST='' REMOTE_DATABASE='' HOTEL_LANGUAGE='' HOTEL_THEME='' FURNI_LANGUAGE=en
+        GUIDE_MODE=simple LOCAL=no AIR='' AIR_GAME_HOST='' REMOTE_DATABASE='' HOTEL_LANGUAGE='' HOTEL_THEME='' FURNI_LANGUAGE=en BACKEND=php
         # An older state file has no answer for these, so the questions are asked once.
         local trace=${-//[^x]/}
         { set +x; } 2> /dev/null
@@ -915,6 +945,7 @@ ask_questions() {
         select_remote_database "$REMOTE_DATABASE"
         select_air "$AIR"
         select_language "$HOTEL_LANGUAGE"
+        select_backend "$BACKEND"
         choose_ssh_key
         select_guide_mode "$GUIDE_MODE"
         if [ -z "${GUIDE_TOKEN:-}" ]; then GUIDE_TOKEN=$(random_secret 12); fi
@@ -938,6 +969,7 @@ ask_questions() {
     select_air
     select_language
     select_theme
+    select_backend
     choose_ssh_key
     if is_local; then
         # The game connects through the same nginx as the website, so the browser sees one origin.
@@ -976,6 +1008,7 @@ ask_questions() {
     say "  Hotel name: ${bold}$HOTEL_NAME${reset}"
     say "  Admin:      ${bold}$ADMIN_USER${reset} ($ADMIN_EMAIL)"
     say "  Theme:      ${bold}$HOTEL_THEME${reset}"
+    if rust_on; then say "  Backend:    Rust: Atom Nuxt and atom-rust (Atom CMS stays for housekeeping)"; fi
     if air_on; then say "  AIR client: on (players can also use HabboCustomLauncher)"; fi
     if is_local; then
         say "  Local install: only this PC can open the hotel. There is no HTTPS and no Cloudflare."
@@ -1104,7 +1137,7 @@ download_releases() {
     step "Downloading PlusEMU, the Volt client and Atom CMS"
     # A re-run repairs and keeps the installed releases; `install.sh update` updates them.
     local out=$HOTEL_ROOT/emulator client=$HOTEL_ROOT/client folder
-    EMULATOR_VERSION=unknown CLIENT_VERSION=unknown ASSETS_VERSION=unknown
+    EMULATOR_VERSION=unknown CLIENT_VERSION=unknown ASSETS_VERSION=unknown ATOM_RUST='' ATOM_NUXT=''
     # shellcheck disable=SC1090
     if [ -f "$VERSIONS_FILE" ]; then . "$VERSIONS_FILE"; fi
     if [ -x "$out/Plus Emulator" ]; then
@@ -1324,7 +1357,7 @@ website_avatars() { # the website uses the hotel's own avatar images only while 
     else
         rm -f "$AVATAR_CRON"
     fi
-    current=$(sed -n 's/^AVATAR_IMAGER_SECRET="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' "$cms/.env" | tail -n 1)
+    current=$(env_value "$cms/.env" AVATAR_IMAGER_SECRET)
     if [ "$current" != "$secret" ]; then
         set_env "$cms/.env" AVATAR_IMAGER_SECRET "$secret"
         # The website reads its settings from a cache.
@@ -1493,6 +1526,21 @@ build_website_themes() { # build_website_themes <active theme>: run in the websi
     npm run "build:$1" || die "The $1 website theme did not build. Details: $LOG. Run the installer again to retry."
 }
 
+# In a Rust hotel, Atom CMS serves housekeeping only. Its scheduler stays: atom-rust's scheduled tasks are the same ones.
+headless_cms() { # the headless settings and the housekeeping build; the caller caches the settings
+    local cms=$HOTEL_ROOT/cms site
+    site=$(site_url)
+    set_env "$cms/.env" ATOM_MODE headless
+    set_env "$cms/.env" ATOM_FRONTEND_URL "$site"
+    set_env "$cms/.env" ATOM_CORS_ORIGINS "$site"
+    if [ ! -d "$cms/node_modules" ]; then (cd "$cms" && npm ci --no-audit --no-fund); fi
+    (cd "$cms" && npm run build:housekeeping)
+}
+
+remove_website_builds() { rm -rf "$HOTEL_ROOT/cms/public/build" "$HOTEL_ROOT/cms/node_modules"; } # the PHP website themes, which a Rust hotel never shows
+
+optimize_cms() { (cd "$HOTEL_ROOT/cms" && php artisan optimize && chown -R www-data:www-data bootstrap/cache); }
+
 install_cms() {
     step "Installing the Atom CMS website"
     local cms=$HOTEL_ROOT/cms env=$HOTEL_ROOT/cms/.env
@@ -1530,7 +1578,7 @@ install_cms() {
     local theme_option
     theme_option=$(atom_theme_option)
     php artisan atom:install --emulator=plus ${theme_option:+"$theme_option"} --skip-build --no-interaction
-    build_website_themes "$(sql -N plus -e "SELECT value FROM website_settings WHERE \`key\` = 'theme'")"
+    if ! rust_on; then build_website_themes "$(sql -N plus -e "SELECT value FROM website_settings WHERE \`key\` = 'theme'")"; fi
 
     if [ "$(sql -N plus -e 'SELECT COUNT(*) FROM website_installation WHERE completed = 1' 2>/dev/null || echo 0)" = 0 ]; then
         repair_admin_password
@@ -1562,13 +1610,177 @@ UPDATE website_settings SET value = CASE \`key\`
 WHERE \`key\` IN ('nitro_path', 'rcon_ip', 'rcon_port', 'badges_path', 'furniture_icons_path');
 EOF
     website_avatars
+    if rust_on; then headless_cms; fi
     php artisan optimize:clear
     php artisan optimize
     chown -R www-data:www-data storage bootstrap/cache
     chgrp www-data "$env"
     echo "* * * * * www-data cd $cms && php artisan schedule:run > /dev/null 2>&1" > "$CMS_CRON"
+    if rust_on; then remove_website_builds; fi
     cd /
     ok "Website installed (admin: $ADMIN_USER)"
+}
+
+# ---------------------------------------------------------------- the Rust website
+# Atom Nuxt shows the pages and atom-rust answers the API. Atom CMS stays for housekeeping only, on the same database.
+
+unpack_release() { # unpack_release <owner/repo> <version> <tar.gz asset> <dir> <name>: download and unpack a release into a new dir
+    local file
+    mkdir -p "$4"
+    file=$(mktemp -p "$(dirname "$4")")
+    fetch_release "$1" "$2" "$3" "$file" || die "Could not download $5 $2. Nothing was changed. Try again later."
+    tar xzf "$file" --no-same-owner -C "$4"
+    rm -f "$file"
+}
+
+stage_atom_rust() { # stage_atom_rust <version> <dir>
+    unpack_release "$ATOM_RUST_REPO" "$1" atom-rust-linux-x86_64.tar.gz "$2" atom-rust
+    { [ -x "$2/atom-rust" ] && [ -f "$2/.env.example" ]; } || die "The atom-rust $1 download is incomplete. Nothing was changed. Try again later."
+}
+
+stage_atom_nuxt() { # stage_atom_nuxt <version> <theme> <dir>
+    unpack_release "$ATOM_NUXT_REPO" "$1" "atom-nuxt-$2.tar.gz" "$3" "Atom Nuxt"
+    [ -f "$3/.output/server/index.mjs" ] || die "The Atom Nuxt $1 download is incomplete. Nothing was changed. Try again later."
+}
+
+atom_rust_env() { # atom_rust_env <atom-rust dir>: its .env, from the release's example, with the hotel's settings and the website's key
+    local dir=$1 env=$1/.env cms=$HOTEL_ROOT/cms site https=true key value logos=$HOTEL_ROOT/cms/public/assets/images/generated-logos
+    site=$(site_url)
+    if is_local; then https=false; fi
+    [ -f "$env" ] || cp "$dir/.env.example" "$env"
+    # Sessions live in files: atom-rust's database sessions do not fit the tables it shares with Atom CMS.
+    while IFS='=' read -r key value; do set_env "$env" "$key" "$value"; done <<EOF
+APP_NAME=$HOTEL_NAME
+APP_ENV=production
+APP_DEBUG=false
+APP_URL=$site
+APP_KEY=$(env_value "$cms/.env" APP_KEY)
+APP_LOCALE=${HOTEL_LANGUAGE:-en}
+DATABASE_URL=mariadb://hotel:$(jq -rn --arg password "$DB_PASSWORD" '$password | @uri')@127.0.0.1:3306/plus
+DB_CONNECTION=mariadb
+SERVER_HOST=127.0.0.1
+SERVER_PORT=8100
+SESSION_DRIVER=file
+CACHE_STORE=memory
+SESSION_SECURE_COOKIE=$https
+TRUSTED_PROXIES=127.0.0.1
+ATOM_FRONTEND_URL=$site
+ATOM_CORS_ORIGINS=$site
+NITRO_CLIENT_PATH=$site/client
+RCON_HOST=127.0.0.1
+RCON_PORT=30001
+AIR_CLIENT_ENABLED=$(env_value "$cms/.env" AIR_CLIENT_ENABLED)
+AVATAR_IMAGER_SECRET=$(env_value "$cms/.env" AVATAR_IMAGER_SECRET)
+AVATAR_IMAGER_URL=$(env_value "$cms/.env" AVATAR_IMAGER_URL)
+GENERATED_LOGO_PATH=$logos
+LOG_LEVEL=warning
+EOF
+    if [ -z "$(env_value "$env" AIR_CLIENT_ENABLED)" ]; then set_env "$env" AIR_CLIENT_ENABLED false; fi
+    if [ -z "$(env_value "$env" AVATAR_IMAGER_URL)" ]; then set_env "$env" AVATAR_IMAGER_URL /avatars; fi
+    chmod 640 "$env"
+    chown root:www-data "$env"
+    mkdir -p "$dir/storage/framework/sessions" "$logos"
+    chown -R www-data:www-data "$dir/storage"
+    chown www-data:www-data "$logos"
+}
+
+install_atom_rust() { # install_atom_rust [unpacked release]: the release in place of the installed one with its .env and sessions, then the settings and the database
+    local dir=$HOTEL_ROOT/atom-rust new=${1:-}
+    if [ -n "$new" ]; then
+        if [ -f "$dir/.env" ]; then cp -a "$dir/.env" "$new/.env"; fi
+        if [ -d "$dir/storage" ]; then mv "$dir/storage" "$new/storage"; fi
+        rm -rf "$dir"
+        mv "$new" "$dir"
+    fi
+    atom_rust_env "$dir"
+    runuser -u www-data -- env -C "$dir" ./atom-rust migrate --force < /dev/null
+}
+
+install_atom_nuxt() { # install_atom_nuxt <unpacked release>
+    rm -rf "$HOTEL_ROOT/atom-nuxt"
+    mv "$1" "$HOTEL_ROOT/atom-nuxt"
+}
+
+wait_for_port() { # wait_for_port <port> <service>: fails, and shows the service's log, when nothing answers within 60 seconds
+    for _ in $(seq 1 60); do
+        if port_answers "$1"; then return 0; fi
+        sleep 1
+    done
+    journalctl -u "$2" -n 40 --no-pager
+    return 1
+}
+
+start_atom_services() { # the atom-rust and atom-nuxt services, started and answering on their ports
+    local node
+    node=$(command -v node) || die "Node.js is missing. Run the installer again to repair the hotel."
+    cat > "$UNIT_DIR/atom-rust.service" <<EOF
+[Unit]
+Description=atom-rust (the website API)
+After=network-online.target mariadb.service
+Wants=network-online.target
+
+[Service]
+User=www-data
+WorkingDirectory=$HOTEL_ROOT/atom-rust
+ExecStart=$HOTEL_ROOT/atom-rust/atom-rust
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    cat > "$UNIT_DIR/atom-nuxt.service" <<EOF
+[Unit]
+Description=Atom Nuxt (the website pages)
+After=network-online.target atom-rust.service
+Wants=network-online.target
+
+[Service]
+User=www-data
+WorkingDirectory=$HOTEL_ROOT/atom-nuxt
+Environment=HOST=127.0.0.1 PORT=3100 NUXT_BACKEND_URL=http://127.0.0.1:8100 NODE_ENV=production
+ExecStart=$node .output/server/index.mjs
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+    systemctl enable atom-rust atom-nuxt
+    systemctl restart atom-rust atom-nuxt
+    wait_for_port 8100 atom-rust || die "atom-rust didn't start. See: journalctl -u atom-rust -n 100"
+    wait_for_port 3100 atom-nuxt || die "Atom Nuxt didn't start. See: journalctl -u atom-nuxt -n 100"
+}
+
+install_rust_website() { # a new install, or a rerun that keeps the installed releases
+    step "Installing the Rust website (Atom Nuxt and atom-rust)"
+    local new=''
+    if [ ! -x "$HOTEL_ROOT/atom-rust/atom-rust" ]; then
+        ATOM_RUST=$(release_version "$ATOM_RUST_REPO" '') || die "Could not find the latest atom-rust release. Check the server's internet connection."
+        new=$HOTEL_ROOT/atom-rust.new
+        rm -rf "$new"
+        stage_atom_rust "$ATOM_RUST" "$new"
+    fi
+    install_atom_rust ${new:+"$new"}
+    save_versions
+    if [ ! -f "$HOTEL_ROOT/atom-nuxt/.output/server/index.mjs" ]; then
+        ATOM_NUXT=$(release_version "$ATOM_NUXT_REPO" '') || die "Could not find the latest Atom Nuxt release. Check the server's internet connection."
+        rm -rf "$HOTEL_ROOT/atom-nuxt.new"
+        stage_atom_nuxt "$ATOM_NUXT" "${HOTEL_THEME:-dusk}" "$HOTEL_ROOT/atom-nuxt.new"
+        install_atom_nuxt "$HOTEL_ROOT/atom-nuxt.new"
+        save_versions
+    fi
+    start_atom_services
+    ok "The website runs on Atom Nuxt $ATOM_NUXT and atom-rust $ATOM_RUST (services atom-nuxt and atom-rust)"
 }
 
 cloudflare_ranges() { # Cloudflare's published address ranges, one per line; fails unless both lists download and parse
@@ -1906,6 +2118,118 @@ ws_location() { # the nginx block that hands the game connection to the emulator
 EOF
 }
 
+site_limits() { # sets the caller's login_limits, housekeeping_limits and conn_limit; a PC has none, because every local visitor is 127.0.0.1
+    login_limits="limit_req zone=plusemu_login burst=5 nodelay;
+        limit_conn plusemu_conn 50;" housekeeping_limits="limit_req zone=plusemu_housekeeping burst=20 nodelay;
+        limit_conn plusemu_conn 50;" conn_limit='limit_conn plusemu_conn 50;'
+    if is_local; then login_limits='' housekeeping_limits='' conn_limit=''; fi
+}
+
+atom_upstreams() {
+    cat > "$NGINX_DIR/conf.d/plusemu-atom.conf" <<'EOF'
+# The Rust website's programs, written by the PlusEMU installer.
+upstream atom_rust {
+    server 127.0.0.1:8100;
+    keepalive 16;
+}
+upstream atom_nuxt {
+    server 127.0.0.1:3100;
+    keepalive 16;
+}
+EOF
+}
+
+RUST_WEBSITE_MARK='    # The website: Atom Nuxt pages, the atom-rust API, and Atom CMS for housekeeping only.'
+
+rust_website_locations() { # the website part of the hotel's site for the Rust website; the hotel's own routes come before it
+    local login_limits housekeeping_limits conn_limit proto=https https=on nuxt=$HOTEL_ROOT/atom-nuxt/.output/public path proxy
+    site_limits
+    if is_local; then proto=http https=off; fi
+    proxy="proxy_http_version 1.1;
+        proxy_set_header Connection \"\";
+        proxy_set_header Host \$host;
+        proxy_set_header X-Forwarded-Proto $proto;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;"
+    printf '%s\n' "$RUST_WEBSITE_MARK"
+    for path in assets storage build-housekeeping css/filament js/filament fonts/filament vendor; do
+        printf "    location /%s/ { %stry_files \$uri =404; }\n" "$path" "${conn_limit:+$conn_limit }"
+    done
+    cat <<EOF
+
+    location /housekeeping {
+        $housekeeping_limits
+        try_files \$uri \$uri/ /index.php?\$query_string;
+    }
+    location ~ ^/livewire(-[a-z0-9]+)?/ {
+        $conn_limit
+        try_files \$uri /index.php?\$query_string;
+    }
+    location = /index.php {
+        internal;
+        fastcgi_pass unix:/run/php/php$PHP-fpm.sock;
+        fastcgi_param SCRIPT_FILENAME \$realpath_root\$fastcgi_script_name;
+        fastcgi_param HTTPS $https;
+        include fastcgi_params;
+        fastcgi_hide_header X-Powered-By;
+    }
+
+    location /api/ {
+        $conn_limit
+        proxy_pass http://atom_rust;
+        $proxy
+    }
+    location ~ ^/install(/|\$) {
+        $conn_limit
+        proxy_pass http://atom_rust;
+        $proxy
+    }
+
+    location /_nuxt/ {
+        alias $nuxt/_nuxt/;
+        add_header X-Content-Type-Options nosniff always;
+        add_header Cache-Control "public, max-age=31536000, immutable";
+    }
+    location ~ ^/(login|register|forgot-password|reset-password/[^/]+|two-factor-challenge)\$ {
+        $login_limits
+        root $nuxt;
+        try_files \$uri @nuxt;
+    }
+    location / {
+        $conn_limit
+        root $nuxt;
+        try_files \$uri @nuxt;
+    }
+    location @nuxt {
+        proxy_pass http://atom_nuxt;
+        $proxy
+    }
+EOF
+}
+
+use_rust_website() { # puts the Rust website part in place of the PHP one in the hotel's site; status 3 when the site was changed by hand
+    local site=$NGINX_DIR/sites-available/hotel.conf block previous updated
+    [ -f "$site" ] || return 1
+    if grep -qxF -- "$RUST_WEBSITE_MARK" "$site"; then return 0; fi
+    if ! is_local; then request_limits; fi
+    atom_upstreams
+    block=$(rust_website_locations)
+    previous=$(cat "$site")
+    # The PHP part runs from its first website block to the hidden-files rule; sites from the first installers start at "location / {".
+    updated=$(BLOCK=$block awk '
+        !done && !skip && ($0 == "    # Atom CMS sign-in, registration and password reset forms." || $0 == "    location /housekeeping {" || $0 == "    location / {") { print ENVIRON["BLOCK"]; print ""; skip = 1; next }
+        skip && $0 == "    location ~ /\\.(?!well-known) { deny all; }" { skip = 0; done = 1 }
+        skip { next }
+        { print }
+        END { exit !done }' <<< "$previous") || return 3
+    printf '%s\n' "$updated" > "$site"
+    if ! nginx -t; then
+        printf '%s\n' "$previous" > "$site"
+        return 1
+    fi
+    systemctl reload nginx
+}
+
 # nginx's own welcome page answers on every address. A default site the owner changed is theirs, so it stays.
 remove_nginx_welcome() {
     local enabled=$NGINX_DIR/sites-enabled/default stock
@@ -1951,18 +2275,14 @@ configure_web() {
     # The hotel's own names answer only Cloudflare and this server (see cloudflare-real-ip.conf).
     local cloudflare_only='if ($plusemu_from_cloudflare = 0) { return 444; }'
     local hsts='add_header Strict-Transport-Security "max-age=31536000" always;'
-    local login_limits="limit_req zone=plusemu_login burst=5 nodelay;
-        limit_conn plusemu_conn 50;" housekeeping_limits="limit_req zone=plusemu_housekeeping burst=20 nodelay;
-        limit_conn plusemu_conn 50;" conn_limit='limit_conn plusemu_conn 50;'
-    local https=on guide='' public_servers
+    local login_limits housekeeping_limits conn_limit https=on guide='' public_servers
+    site_limits
     if is_local; then
         # Only this PC: browsers try ::1 for localhost before 127.0.0.1.
         listen="listen 127.0.0.1:80 default_server;
     listen [::1]:80 default_server;"
         # HSTS on localhost would send the browser to https:// for every other project on this PC.
         certificate='' cloudflare_only='' hsts='' https=off
-        # Every local visitor is 127.0.0.1, so per-visitor limits would only lock out the owner and their test clients.
-        login_limits='' housekeeping_limits='' conn_limit=''
         guide="location ^~ /$GUIDE_TOKEN/ { alias $HOTEL_ROOT/setup-guide/; index index.html; }"
         public_servers=''
     else
@@ -2000,6 +2320,40 @@ EOF
 
     local air=''
     if [ "${AIR_READY:-0}" = 1 ]; then air=$(air_locations); fi
+
+    local website
+    if rust_on; then
+        atom_upstreams
+        website=$(rust_website_locations)
+    else
+        website=$(cat <<EOF
+    # Atom CMS sign-in, registration and password reset forms.
+    location ~ ^/(login|register|forgot-password|reset-password/[^/]+|two-factor-challenge)\$ {
+        $login_limits
+        try_files \$uri /index.php?\$query_string;
+    }
+
+    location /housekeeping {
+        $housekeeping_limits
+        try_files \$uri \$uri/ /index.php?\$query_string;
+    }
+
+    location / {
+        $conn_limit
+        try_files \$uri \$uri/ /index.php?\$query_string;
+    }
+
+    location ~ \.php\$ {
+        $conn_limit
+        fastcgi_pass unix:$php_sock;
+        fastcgi_param SCRIPT_FILENAME \$realpath_root\$fastcgi_script_name;
+        fastcgi_param HTTPS $https;
+        include fastcgi_params;
+        fastcgi_hide_header X-Powered-By;
+    }
+EOF
+)
+    fi
 
     local ws_main="" ws_server=""
     if [ "$WS_HOST" = "$DOMAIN" ]; then
@@ -2074,30 +2428,7 @@ $(avatar_locations)
         expires 7d;
     }
 
-    # Atom CMS sign-in, registration and password reset forms.
-    location ~ ^/(login|register|forgot-password|reset-password/[^/]+|two-factor-challenge)\$ {
-        $login_limits
-        try_files \$uri /index.php?\$query_string;
-    }
-
-    location /housekeeping {
-        $housekeeping_limits
-        try_files \$uri \$uri/ /index.php?\$query_string;
-    }
-
-    location / {
-        $conn_limit
-        try_files \$uri \$uri/ /index.php?\$query_string;
-    }
-
-    location ~ \.php\$ {
-        $conn_limit
-        fastcgi_pass unix:$php_sock;
-        fastcgi_param SCRIPT_FILENAME \$realpath_root\$fastcgi_script_name;
-        fastcgi_param HTTPS $https;
-        include fastcgi_params;
-        fastcgi_hide_header X-Powered-By;
-    }
+$website
 
     location ~ /\.(?!well-known) { deny all; }
 }
@@ -2578,7 +2909,7 @@ nightly_backup() {
     partial=$target.partial
     install -d -m 700 "$partial"
     mariadb-dump --protocol=socket -uroot --single-transaction --routines --triggers --events plus | gzip > "$partial/database.sql.gz"
-    for path in emulator/Config emulator/plugins client/configuration client/plugins client/themes cms/.env cms/storage/app hotel-files/gamedata camera; do
+    for path in emulator/Config emulator/plugins client/configuration client/plugins client/themes cms/.env cms/storage/app atom-rust/.env hotel-files/gamedata camera; do
         if [ -e "$HOTEL_ROOT/$path" ]; then saved+=("$path"); fi
     done
     # Exit code 1 only means a file changed while it was read. The staged plugin copies are the emulator's own cache.
@@ -3107,7 +3438,8 @@ air_main() { # --with-air on an installed hotel: turn on the AIR client and keep
 # ---------------------------------------------------------------- health check
 
 # Each check: its name (the function health_<name>), what it checks, the command that shows more,
-# and "server" when only a server install has the thing it checks, or "air" when only a hotel with the AIR client has it.
+# and "server" when only a server install has the thing it checks, "air" when only a hotel with the AIR client has it,
+# or "rust" when only a hotel with the Rust website has it.
 HEALTH_CHECKS=(
     "emulator|The emulator service|sudo journalctl -u plusemu -n 100"
     "game_port|The game connection (port 2096)|sudo journalctl -u plusemu -n 100"
@@ -3122,6 +3454,8 @@ HEALTH_CHECKS=(
     "air_launcher|The AIR client settings (air.json)|sudo journalctl -u plusemu -n 100|air"
     "air_gamedata|The AIR client game data|sudo journalctl -u plusemu -n 100|air"
     "air_port|The AIR client game port ($AIR_PORT)|sudo journalctl -u plusemu -n 100|air"
+    "atom_rust|The website API (atom-rust, port 8100)|sudo journalctl -u atom-rust -n 100|rust"
+    "atom_nuxt|The website pages (atom-nuxt, port 3100)|sudo journalctl -u atom-nuxt -n 100|rust"
 )
 
 port_answers() { # port_answers <port>: a program on this server accepts connections on that port
@@ -3207,6 +3541,8 @@ health_air_gamedata() {
 }
 
 health_air_port() { port_answers 30000 || { echo "Nothing answers on port 30000."; return 1; }; }
+health_atom_rust() { { systemctl is-active --quiet atom-rust && port_answers 8100; } || { echo "The atom-rust service does not answer on port 8100."; return 1; }; }
+health_atom_nuxt() { { systemctl is-active --quiet atom-nuxt && port_answers 3100; } || { echo "The atom-nuxt service does not answer on port 3100."; return 1; }; }
 
 json_string() { # json_string <text>: the text as a JSON string
     local text
@@ -3235,7 +3571,7 @@ discord_send() { # discord_send <webhook> <text>: prints the reason when Discord
 health_check() {
     local entry name label look scope reason now changes='' short='' count=0 sent=1 failed=()
     local -A was=()
-    DOMAIN='' HOTEL_NAME=PlusEMU DISCORD_WEBHOOK='' LOCAL=no AIR=''
+    DOMAIN='' HOTEL_NAME=PlusEMU DISCORD_WEBHOOK='' LOCAL=no AIR='' BACKEND=php
     # shellcheck disable=SC1090
     . "$STATE_FILE"
     now=$(date '+%F %T')
@@ -3251,6 +3587,7 @@ health_check() {
         IFS='|' read -r name label look scope <<< "$entry"
         if [ "$scope" = server ] && is_local; then continue; fi
         if [ "$scope" = air ] && [ "$AIR" != yes ]; then continue; fi
+        if [ "$scope" = rust ] && [ "$BACKEND" != rust ]; then continue; fi
         count=$((count + 1))
         if reason=$("health_$name" 2>&1); then
             if [ -n "${was[$name]:-}" ]; then changes+="✅ $label works again."$'\n' short+="✅ $label works again."$'\n'; fi
@@ -3718,6 +4055,13 @@ connect_cloudflare() {
 
 html_escape() { local text=${1//&/&amp;}; text=${text//</&lt;}; text=${text//>/&gt;}; printf '%s' "${text//\"/&quot;}"; }
 
+start_all_command() { # the command that starts every service of the hotel by hand
+    local services="mariadb nginx php$PHP-fpm plusemu"
+    if [ -f "$UNIT_DIR/plusemu-camera.service" ]; then services+=" plusemu-camera"; fi
+    if rust_on; then services+=" atom-rust atom-nuxt"; fi
+    printf 'sudo systemctl start %s' "$services"
+}
+
 write_guide() {
     step "Writing your setup guide"
     render_guide
@@ -3730,10 +4074,11 @@ render_guide() { # the guide in its manual form, or in its connected form after 
     CREDENTIALS_FILE=$STATE_FILE
     RESTART_COMMAND="sudo systemctl restart plusemu"
     LOG_COMMAND="sudo journalctl -u plusemu -f"
+    START_ALL_COMMAND=$(start_all_command)
     if is_local; then
         CREDENTIALS_COMMAND="sudo cat $STATE_FILE"
         START_COMMAND="sudo systemctl start plusemu" STOP_COMMAND="sudo systemctl stop plusemu"
-        STOP_ALL_COMMAND="sudo systemctl stop plusemu nginx php$PHP-fpm mariadb"
+        STOP_ALL_COMMAND="sudo systemctl stop $(if rust_on; then printf 'atom-nuxt atom-rust '; fi)plusemu nginx php$PHP-fpm mariadb"
         HEALTH_RUN="sudo plusemu-health" UPDATE_RUN="sudo plusemu-update" BACKUP_RUN="sudo plusemu-backup" BACKUP_DIR=$NIGHTLY_ROOT
         SERVER_INSTALL="curl -fsSL https://raw.githubusercontent.com/$INSTALLER_REPO/main/install.sh | sudo bash" LOCAL_FLAG=--local
         render "$TEMPLATES/guide-local.html" "$HOTEL_ROOT/setup-guide/index.html"
@@ -3820,6 +4165,7 @@ finish() {
     if [ -n "$(client_theme_ids "$HOTEL_ROOT/client-themes")" ]; then say "  Choose other client themes later with: sudo plusemu-update --themes"; fi
     say "  Nightly backups of the database and your settings: $NIGHTLY_ROOT"
     say "  Check the hotel now: sudo plusemu-health (it runs every 5 minutes; log: $HEALTH_LOG)"
+    say "  Everything starts by itself when the $(if is_local; then printf PC; else printf server; fi) starts. Start it all again with: $(start_all_command)"
     if [ "${SSH_PASSWORDS:-}" = on ]; then
         say "  ${yellow}SSH password login is still on.${reset} To turn it off, add your SSH key, log in with it and run the installer again."
     fi
@@ -3940,8 +4286,10 @@ create_snapshot() { # create_snapshot [with the hotel files: 0|1]: sets SNAPSHOT
     mariadb-dump --protocol=socket -uroot --single-transaction --routines --triggers --events plus | gzip > "$partial/database.sql.gz"
     # The emulator's own database backups stay in place and are not copied again.
     # Exit code 1 only means a file changed while it was read, for example a log of the running emulator.
-    local parts=(emulator client)
-    if [ -d "$HOTEL_ROOT/client-themes" ]; then parts+=(client-themes); fi
+    local parts=(emulator client) part
+    for part in client-themes atom-rust atom-nuxt cms/.env; do
+        if [ -e "$HOTEL_ROOT/$part" ]; then parts+=("$part"); fi
+    done
     tar -C "$HOTEL_ROOT" --exclude=emulator/backups --warning=no-file-changed -czf "$partial/files.tar.gz" "${parts[@]}" || [ "$?" = 1 ]
     if [ "${1:-0}" = 1 ]; then tar -C "$HOTEL_ROOT" -cf "$partial/hotel-files.tar" hotel-files; fi
     if [ -f "$VERSIONS_FILE" ]; then cp "$VERSIONS_FILE" "$partial/versions.env"; fi
@@ -3960,9 +4308,16 @@ restore_snapshot() { # restore_snapshot <backup dir> <restore the database: 0|1>
     if [ -d "$HOTEL_ROOT/emulator/backups" ] && [ ! -e "$staging/emulator/backups" ]; then
         mv "$HOTEL_ROOT/emulator/backups" "$staging/emulator/backups" || return 1
     fi
-    rm -rf "$HOTEL_ROOT/emulator" "$HOTEL_ROOT/client" "$HOTEL_ROOT/client-themes" || return 1
-    if [ -d "$staging/client-themes" ]; then mv "$staging/client-themes" "$HOTEL_ROOT/" || return 1; fi
-    mv "$staging/emulator" "$staging/client" "$HOTEL_ROOT/" && rmdir "$staging" || return 1
+    local part
+    for part in emulator client client-themes atom-rust atom-nuxt; do
+        rm -rf "${HOTEL_ROOT:?}/$part" || return 1
+        if [ -d "$staging/$part" ]; then mv "$staging/$part" "$HOTEL_ROOT/" || return 1; fi
+    done
+    # The website's settings are cached, so changed ones are cached again.
+    if [ -f "$staging/cms/.env" ] && ! cmp -s "$staging/cms/.env" "$HOTEL_ROOT/cms/.env"; then
+        cat "$staging/cms/.env" > "$HOTEL_ROOT/cms/.env" && optimize_cms || return 1
+    fi
+    rm -rf "$staging/cms" && rmdir "$staging" || return 1
     chown -R plusemu:plusemu "$HOTEL_ROOT/emulator" || return 1
     if [ "$2" = 1 ]; then
         sql -e "DROP DATABASE IF EXISTS plus; CREATE DATABASE plus CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;" || return 1
@@ -3972,6 +4327,11 @@ restore_snapshot() { # restore_snapshot <backup dir> <restore the database: 0|1>
         cp "$snapshot/versions.env" "$VERSIONS_FILE" || return 1
     else
         rm -f "$VERSIONS_FILE"
+    fi
+    if [ -d "$HOTEL_ROOT/atom-rust" ]; then
+        systemctl restart atom-rust atom-nuxt || return 1
+    elif [ -f "$UNIT_DIR/atom-rust.service" ]; then
+        systemctl disable --now atom-rust atom-nuxt || true
     fi
     systemctl start plusemu
 }
@@ -4068,6 +4428,9 @@ rollback_update() {
     local target name versions="unknown versions" with_hotel_files=0
     target=$(find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*' ! -name '*.partial' 2> /dev/null | sort | tail -1)
     [ -n "$target" ] || die "No backup found in $BACKUP_ROOT. Nothing was changed."
+    if rust_on && ! grep -q "^ATOM_RUST='." "$target/versions.env" 2> /dev/null; then
+        die "The newest backup is from before the switch to the Rust website, and a rollback cannot take the website back to PHP. Nothing was changed."
+    fi
     name=${target##*/}
     if [ -f "$target/versions.env" ]; then
         versions=$(EMULATOR_VERSION=unknown CLIENT_VERSION=unknown
@@ -4134,9 +4497,77 @@ refresh_installed_hotel() { # an update brings the newest web server rule and ba
     if [ -f "$BACKUP_COMMAND" ]; then write_backup_command; fi
 }
 
+switch_to_rust() { # --rust on an installed PHP hotel: the website moves to Atom Nuxt and atom-rust; housekeeping stays on Atom CMS
+    local latest_rust latest_nuxt
+    say ""
+    if rust_on; then
+        say "  ${green}This hotel already has the Rust website.${reset} Update it with: sudo plusemu-update"
+        return
+    fi
+    BACKEND=rust
+    [ "$ARCH" = x64 ] || die "The Rust website needs an x86_64 server. Nothing was changed."
+    latest_rust=$(release_version "$ATOM_RUST_REPO" '') || die "Could not find the latest atom-rust release. Check the server's internet connection."
+    latest_nuxt=$(release_version "$ATOM_NUXT_REPO" '') || die "Could not find the latest Atom Nuxt release. Check the server's internet connection."
+    say "${bold}Switch the website to Rust${reset}"
+    say "  The website changes to Atom Nuxt $latest_nuxt (the pages) and atom-rust $latest_rust (the API)."
+    say "  Housekeeping stays at $(site_url)/housekeeping. Accounts, rooms and all other data stay."
+    say "  A backup is made first. If a step fails, the hotel goes back to the PHP website."
+    confirm_update "Switch the website now?"
+    if is_local; then check_local_ports; fi
+    require_update_space
+    WORK=$(mktemp -d "$HOTEL_ROOT/.update.XXXXXX")
+    TOTAL_STEPS=5
+
+    step "Downloading the Rust website"
+    stage_atom_rust "$latest_rust" "$WORK/atom-rust"
+    stage_atom_nuxt "$latest_nuxt" "${HOTEL_THEME:-dusk}" "$WORK/atom-nuxt"
+    ok "atom-rust $latest_rust and Atom Nuxt $latest_nuxt (${HOTEL_THEME:-dusk} theme)"
+
+    step "Backing up your hotel"
+    create_snapshot
+    ok "Your hotel is saved in $SNAPSHOT"
+    RESTORE_FROM=$SNAPSHOT RESTORE_DATABASE=1
+
+    step "Installing the Rust website"
+    install_atom_rust "$WORK/atom-rust"
+    headless_cms
+    optimize_cms
+    install_atom_nuxt "$WORK/atom-nuxt"
+    start_atom_services
+    ok "atom-rust and Atom Nuxt run (services atom-rust and atom-nuxt); Atom CMS serves housekeeping only"
+
+    step "Pointing the web server to the Rust website"
+    use_rust_website || die "Could not change the website part of $NGINX_DIR/sites-available/hotel.conf: it was changed by hand, or nginx refused the change. See $LOG"
+    RESTORE_FROM=
+    ok "nginx serves the Rust website at $(site_url)"
+
+    step "Checking the hotel"
+    ATOM_RUST=$latest_rust ATOM_NUXT=$latest_nuxt
+    save_state
+    save_versions
+    remove_website_builds
+    prune_snapshots
+    refresh_installed_hotel
+    HEALTH_ALERTS=off DISCORD_WEBHOOK_NEW=0
+    if [ -n "${DISCORD_WEBHOOK:-}" ]; then HEALTH_ALERTS=on; fi
+    install_health_check
+    load_installer_files
+    derive_settings
+    render_guide
+    run_health_check
+    say ""
+    say "${green}${bold}✓ Your website now runs on Atom Nuxt and atom-rust.${reset}"
+    say "  Website: $(site_url)    Housekeeping (Atom CMS): $(site_url)/housekeeping"
+    say "  The services atom-rust (port 8100) and atom-nuxt (port 3100) start by themselves when the $(if is_local; then printf PC; else printf server; fi) starts."
+    say "  Start everything again with: $(start_all_command)"
+    say "  The PHP website themes are removed. Backup from before the switch: $SNAPSHOT"
+    say "  Updates bring new atom-rust and Atom Nuxt releases too: sudo plusemu-update"
+    say ""
+}
+
 update_main() {
-    local check=0 rollback=0 assets_only=0 arg folder latest_emulator latest_client latest_assets
-    local update_emulator=0 update_client=0 update_assets=0
+    local check=0 rollback=0 assets_only=0 switch=0 arg folder latest_emulator latest_client latest_assets latest_rust='' latest_nuxt=''
+    local update_emulator=0 update_client=0 update_assets=0 update_rust=0 update_nuxt=0
     while [ "$#" -gt 0 ]; do
         arg=$1
         shift
@@ -4146,6 +4577,7 @@ update_main() {
             --assets) assets_only=1 ;;
             --with-assets) ;; # the hotel files are always updated now; older guides still name this option
             --rollback) rollback=1 ;;
+            --rust) switch=1 ;;
             --install-camera)
                 camera_main
                 return
@@ -4166,7 +4598,7 @@ update_main() {
                 language_main
                 return
                 ;;
-            *) die "Unknown option: $arg. Usage: plusemu-update [--check] [--yes] [--assets] [--rollback] [--install-camera] [--with-air] [--language <code>] [--themes]" ;;
+            *) die "Unknown option: $arg. Usage: plusemu-update [--check] [--yes] [--assets] [--rollback] [--install-camera] [--with-air] [--language <code>] [--themes] [--rust]" ;;
         esac
     done
     MODE=update
@@ -4181,18 +4613,23 @@ update_main() {
     : > "$LOG"
     chmod 600 "$LOG"
     exec >> "$LOG" 2>&1
-    HOTEL_LANGUAGE=en FURNI_LANGUAGE=en CLIENT_THEMES_OFF=''
+    HOTEL_LANGUAGE=en FURNI_LANGUAGE=en CLIENT_THEMES_OFF='' BACKEND=php HOTEL_THEME=''
     # shellcheck disable=SC1090
     . "$STATE_FILE"
-    EMULATOR_VERSION=unknown CLIENT_VERSION=unknown ASSETS_VERSION=unknown
+    EMULATOR_VERSION=unknown CLIENT_VERSION=unknown ASSETS_VERSION=unknown ATOM_RUST='' ATOM_NUXT=''
     # shellcheck disable=SC1090
     if [ -f "$VERSIONS_FILE" ]; then . "$VERSIONS_FILE"; fi
+    if is_local; then export PATH=/opt/plusemu-node/bin:$PATH; fi
     # A closed SSH session does not stop the update; other stop signals restore the previous version.
     trap '' HUP
     trap 'exit 130' INT
     trap 'exit 143' TERM
     trap finish_update EXIT
 
+    if [ "$switch" = 1 ]; then
+        switch_to_rust
+        return
+    fi
     if [ "$rollback" = 1 ]; then
         rollback_update
         return
@@ -4212,6 +4649,12 @@ update_main() {
     if [ "$CLIENT_VERSION" != "$latest_client" ]; then update_client=1; fi
     latest_assets=$(pack_version) || die "Could not find the latest hotel files. Check the server's internet connection."
     if [ "$ASSETS_VERSION" != "$latest_assets" ]; then update_assets=1; fi
+    if rust_on; then
+        latest_rust=$(release_version "$ATOM_RUST_REPO" '') || die "Could not find the latest atom-rust release. Check the server's internet connection."
+        latest_nuxt=$(release_version "$ATOM_NUXT_REPO" '') || die "Could not find the latest Atom Nuxt release. Check the server's internet connection."
+        if [ "$ATOM_RUST" != "$latest_rust" ]; then update_rust=1; fi
+        if [ "$ATOM_NUXT" != "$latest_nuxt" ]; then update_nuxt=1; fi
+    fi
     say ""
     say "${bold}PlusEMU hotel update${reset}"
     if [ "$update_emulator" = 1 ]; then
@@ -4233,7 +4676,17 @@ update_main() {
     else
         say "  Hotel files:        $ASSETS_VERSION (up to date)"
     fi
-    if [ "$update_emulator" = 0 ] && [ "$update_client" = 0 ] && [ "$update_assets" = 0 ]; then
+    if [ "$update_rust" = 1 ]; then
+        say "  atom-rust:          $ATOM_RUST -> ${bold}$latest_rust${reset}"
+    elif rust_on; then
+        say "  atom-rust:          $ATOM_RUST (up to date)"
+    fi
+    if [ "$update_nuxt" = 1 ]; then
+        say "  Atom Nuxt:          $ATOM_NUXT -> ${bold}$latest_nuxt${reset}"
+    elif rust_on; then
+        say "  Atom Nuxt:          $ATOM_NUXT (up to date)"
+    fi
+    if [ "$update_emulator" = 0 ] && [ "$update_client" = 0 ] && [ "$update_assets" = 0 ] && [ "$update_rust" = 0 ] && [ "$update_nuxt" = 0 ]; then
         say ""
         if [ "$check" = 0 ]; then
             use_current_habbicons "$HOTEL_ROOT/client"
@@ -4291,6 +4744,14 @@ update_main() {
         fetch_checked "${ASSET_PACK_URL%/*}" "${ASSET_PACK_URL##*/}" "$WORK/hotel-files.tar.gz" || die "Could not download the hotel files. Nothing was changed. Try again later."
         ok "Hotel files $latest_assets"
     fi
+    if [ "$update_rust" = 1 ]; then
+        stage_atom_rust "$latest_rust" "$WORK/atom-rust"
+        ok "atom-rust $latest_rust"
+    fi
+    if [ "$update_nuxt" = 1 ]; then
+        stage_atom_nuxt "$latest_nuxt" "${HOTEL_THEME:-dusk}" "$WORK/atom-nuxt"
+        ok "Atom Nuxt $latest_nuxt"
+    fi
     if [ "$update_client" = 1 ]; then select_client_themes "$WORK/client-themes"; fi
 
     step "Backing up your hotel"
@@ -4337,6 +4798,15 @@ update_main() {
         rm -f "$HOTEL_ROOT/hotel-files/.complete" # the marker of installers that never refreshed the pack
         ok "Hotel files $latest_assets installed"
     fi
+    if [ "$update_rust" = 1 ]; then
+        RESTORE_DATABASE=1
+        install_atom_rust "$WORK/atom-rust"
+    fi
+    if [ "$update_nuxt" = 1 ]; then install_atom_nuxt "$WORK/atom-nuxt"; fi
+    if [ "$update_rust" = 1 ] || [ "$update_nuxt" = 1 ]; then
+        start_atom_services
+        ok "atom-rust $latest_rust and Atom Nuxt $latest_nuxt run (your .env and sessions are kept)"
+    fi
 
     step "Starting the emulator"
     if [ "$update_emulator" = 1 ]; then
@@ -4362,6 +4832,7 @@ update_main() {
         if air_check; then ok "The AIR client works"; else say "      ${yellow}The AIR client does not work yet: $AIR_ERROR See: journalctl -u plusemu -n 100${reset}"; fi
     fi
     EMULATOR_VERSION=$latest_emulator CLIENT_VERSION=$latest_client
+    if rust_on; then ATOM_RUST=$latest_rust ATOM_NUXT=$latest_nuxt; fi
     if [ "$update_assets" = 1 ]; then ASSETS_VERSION=$latest_assets; fi
     save_versions
     prune_snapshots
@@ -4371,6 +4842,7 @@ update_main() {
     say ""
     say "${green}${bold}✓ Your hotel is up to date.${reset}"
     say "  Emulator: $EMULATOR_VERSION    Client: $CLIENT_VERSION    Hotel files: $ASSETS_VERSION"
+    if rust_on; then say "  atom-rust: $ATOM_RUST    Atom Nuxt: $ATOM_NUXT"; fi
     say "  Players get the new client when they reload the hotel page."
     say "  Backup of the previous version: $SNAPSHOT"
     say "  Undo this update: sudo plusemu-update --rollback"
@@ -4388,7 +4860,7 @@ main() {
         case "$1" in
             --guide-mode)
                 if [ "$#" -lt 2 ] || [ -z "${2:-}" ]; then
-                    die "Usage: install.sh [--local] [--guide-mode simple|advanced] [--remote-database <addresses>|off] [--setup-ssh] [--install-camera] [--with-air] [--language <code>]"
+                    die "Usage: install.sh [--local] [--guide-mode simple|advanced] [--remote-database <addresses>|off] [--setup-ssh] [--install-camera] [--with-air] [--language <code>] [--rust]"
                 fi
                 GUIDE_MODE_OPTION=$2
                 shift 2
@@ -4403,6 +4875,10 @@ main() {
                 ;;
             --with-air)
                 AIR_OPTION=1
+                shift
+                ;;
+            --rust)
+                BACKEND_OPTION=rust
                 shift
                 ;;
             --language=*)
@@ -4425,7 +4901,7 @@ main() {
                 REMOTE_DATABASE_OPTION=$2
                 shift 2
                 ;;
-            *) die "Unknown option: $1. Usage: install.sh [--local] [--guide-mode simple|advanced] [--remote-database <addresses>|off] [--setup-ssh] [--install-camera] [--with-air] [--language <code>]" ;;
+            *) die "Unknown option: $1. Usage: install.sh [--local] [--guide-mode simple|advanced] [--remote-database <addresses>|off] [--setup-ssh] [--install-camera] [--with-air] [--language <code>] [--rust]" ;;
         esac
     done
     if [ -n "${REMOTE_DATABASE_OPTION:-}" ] && [ -f "$STATE_FILE" ]; then
@@ -4461,6 +4937,7 @@ main() {
         setup_ssh_key
     fi
     if air_on; then TOTAL_STEPS=$((TOTAL_STEPS + 2)); fi
+    if rust_on; then TOTAL_STEPS=$((TOTAL_STEPS + 1)); fi
     install_packages
     install_toolchains
     download_releases
@@ -4472,6 +4949,7 @@ main() {
     apply_client_themes "$HOTEL_ROOT/client-themes" "$HOTEL_ROOT/client"
     install_camera
     install_cms
+    if rust_on; then install_rust_website; fi
     language_apply 1
     configure_web
     secure_server
