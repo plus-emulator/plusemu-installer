@@ -248,6 +248,10 @@ expect_call 'php artisan optimize'
 [ ! -e "$cms/public/build" ] && [ ! -e "$cms/node_modules" ] && [ -d "$cms/public/build-housekeeping" ]
 # Atom CMS keeps its scheduler: atom-rust's scheduled tasks are the same ones.
 grep -qF 'artisan schedule:run' "$CMS_CRON"
+# The cached views belong to the website's user.
+: > "$CALLS"
+optimize_cms
+expect_call 'chown -R www-data:www-data storage bootstrap/cache'
 # A PHP hotel builds its website theme and stays in full mode.
 sed -i '/^ATOM_/d' "$cms/.env"
 mkdir -p "$cms/public/build/dusk"
@@ -346,17 +350,20 @@ expect_site '    location /hotel-files/ {'
 expect_site '    location @nuxt {'
 expect_no_site '^    location ~ \\\.php'
 [ "$(grep -c '^    location / {' "$SITE")" = 1 ]
-# A site changed by hand, or one nginx refuses, stays as it was.
+# A site changed by hand, or one nginx refuses, stays as it was, without the upstreams.
 printf '%s\n' 'server {' '    location / { proxy_pass http://127.0.0.1:9000; }' '}' > "$SITE"
 cp "$SITE" "$TEST_DIR/site-before"
+rm "$upstreams"
 status=0
 use_rust_website || status=$?
 [ "$status" = 3 ]
 cmp "$SITE" "$TEST_DIR/site-before"
+[ ! -e "$upstreams" ]
 cp "$TEST_DIR/php-site" "$SITE"
 NGINX_TEST=failed
 fails use_rust_website
 same_site "$TEST_DIR/php-site"
+[ ! -e "$upstreams" ]
 NGINX_TEST=ok
 
 # ---------------------------------------------------------------- the services
@@ -493,8 +500,6 @@ ADMIN_USER='admin'
 ADMIN_EMAIL='admin@example.com'
 ADMIN_PASSWORD='OriginalAlpha123!'
 DB_PASSWORD='database-secret'
-GUIDE_TOKEN='token'
-GUIDE_MODE='simple'
 EOF
 pack=$RELEASES/plus-emulator/plusemu-installer/releases/download/hotel-files
 mkdir -p "$pack"
@@ -504,6 +509,8 @@ printf "EMULATOR_VERSION='v1'\nCLIENT_VERSION='c1'\nASSETS_VERSION='111111111111
 cp "$SITE" "$TEST_DIR/php-site"
 cp -a "$HOTEL_ROOT" "$TEST_DIR/php-hotel"
 cp "$VERSIONS_FILE" "$TEST_DIR/php-versions"
+# The state file is from an installer before the setup guide modes.
+unset GUIDE_TOKEN GUIDE_MODE
 mkdir -p "$(dirname "$BACKUP_COMMAND")"
 printf 'old backup command\n' > "$BACKUP_COMMAND"
 
@@ -523,6 +530,7 @@ NGINX_TEST=failed
 fails_update --rust --yes
 diff -r -x generated-logos "$TEST_DIR/php-hotel" "$HOTEL_ROOT"
 same_site "$TEST_DIR/php-site"
+grep -qx 'systemctl stop atom-rust atom-nuxt' "$CALLS"
 expect_call 'systemctl disable --now atom-rust atom-nuxt'
 # The restored settings are cached again only when the switch had changed them.
 expect_call 'php artisan optimize'
@@ -586,6 +594,7 @@ MIGRATE=failed
 fails_update --yes
 diff -r "$TEST_DIR/rust-v1" "$HOTEL_ROOT"
 grep -qx "ATOM_RUST='v1.0.0'" "$VERSIONS_FILE"
+grep -qx 'systemctl stop atom-rust atom-nuxt' "$CALLS"
 expect_call 'systemctl restart atom-rust atom-nuxt'
 MIGRATE=ok
 : > "$CALLS"
@@ -595,6 +604,8 @@ grep -qx 'echo atom-rust v2.0.0' "$HOTEL_ROOT/atom-rust/atom-rust"
 expect_env "$HOTEL_ROOT/atom-rust/.env" 'MAIL_MAILER="smtp"'
 [ -f "$HOTEL_ROOT/atom-rust/storage/framework/sessions/abc" ]
 grep -qx "ATOM_RUST='v2.0.0'" "$VERSIONS_FILE" && grep -qx "ATOM_NUXT='v2.0.0'" "$VERSIONS_FILE"
+# The programs stop before their folders are swapped.
+grep -qx 'systemctl stop atom-rust' "$CALLS" && grep -qx 'systemctl stop atom-nuxt' "$CALLS"
 expect_call 'systemctl restart atom-rust atom-nuxt'
 expect_no_call 'systemctl stop plusemu'
 # Now the newest backup has the Rust website, so a rollback works.

@@ -1547,7 +1547,7 @@ headless_cms() { # the headless settings and the housekeeping build; the caller 
 
 remove_website_builds() { rm -rf "$HOTEL_ROOT/cms/public/build" "$HOTEL_ROOT/cms/node_modules"; } # the PHP website themes, which a Rust hotel never shows
 
-optimize_cms() { (cd "$HOTEL_ROOT/cms" && php artisan optimize && chown -R www-data:www-data bootstrap/cache); }
+optimize_cms() { (cd "$HOTEL_ROOT/cms" && php artisan optimize && chown -R www-data:www-data storage bootstrap/cache); }
 
 install_cms() {
     step "Installing the Atom CMS website"
@@ -1695,6 +1695,7 @@ EOF
 install_atom_rust() { # install_atom_rust [unpacked release]: the release in place of the installed one with its .env and sessions, then the settings and the database
     local dir=$HOTEL_ROOT/atom-rust new=${1:-}
     if [ -n "$new" ]; then
+        if [ -f "$UNIT_DIR/atom-rust.service" ]; then systemctl stop atom-rust; fi
         if [ -f "$dir/.env" ]; then cp -a "$dir/.env" "$new/.env"; fi
         if [ -d "$dir/storage" ]; then mv "$dir/storage" "$new/storage"; fi
         rm -rf "$dir"
@@ -1705,6 +1706,7 @@ install_atom_rust() { # install_atom_rust [unpacked release]: the release in pla
 }
 
 install_atom_nuxt() { # install_atom_nuxt <unpacked release>
+    if [ -f "$UNIT_DIR/atom-nuxt.service" ]; then systemctl stop atom-nuxt; fi
     rm -rf "$HOTEL_ROOT/atom-nuxt"
     mv "$1" "$HOTEL_ROOT/atom-nuxt"
 }
@@ -2216,11 +2218,10 @@ EOF
 }
 
 use_rust_website() { # puts the Rust website part in place of the PHP one in the hotel's site; status 3 when the site was changed by hand
-    local site=$NGINX_DIR/sites-available/hotel.conf block previous updated
+    local site=$NGINX_DIR/sites-available/hotel.conf upstreams=$NGINX_DIR/conf.d/plusemu-atom.conf block previous updated had_upstreams=0
     [ -f "$site" ] || return 1
     if grep -qxF -- "$RUST_WEBSITE_MARK" "$site"; then return 0; fi
     if ! is_local; then request_limits; fi
-    atom_upstreams
     block=$(rust_website_locations)
     previous=$(cat "$site")
     # The PHP part runs from its first website block to the hidden-files rule; sites from the first installers start at "location / {".
@@ -2230,9 +2231,12 @@ use_rust_website() { # puts the Rust website part in place of the PHP one in the
         skip { next }
         { print }
         END { exit !done }' <<< "$previous") || return 3
+    if [ -f "$upstreams" ]; then had_upstreams=1; fi
+    atom_upstreams
     printf '%s\n' "$updated" > "$site"
     if ! nginx -t; then
         printf '%s\n' "$previous" > "$site"
+        if [ "$had_upstreams" = 0 ]; then rm -f "$upstreams"; fi
         return 1
     fi
     systemctl reload nginx
@@ -4307,6 +4311,7 @@ create_snapshot() { # create_snapshot [with the hotel files: 0|1]: sets SNAPSHOT
 restore_snapshot() { # restore_snapshot <backup dir> <restore the database: 0|1>
     local snapshot=$1 staging=$HOTEL_ROOT/.restore
     systemctl stop plusemu || return 1
+    if [ -f "$UNIT_DIR/atom-rust.service" ]; then systemctl stop atom-rust atom-nuxt || return 1; fi
     rm -rf "$staging" && mkdir -p "$staging" || return 1
     tar xzf "$snapshot/files.tar.gz" -C "$staging" || return 1
     if [ -f "$snapshot/hotel-files.tar" ]; then
@@ -4621,7 +4626,8 @@ update_main() {
     : > "$LOG"
     chmod 600 "$LOG"
     exec >> "$LOG" 2>&1
-    HOTEL_LANGUAGE=en FURNI_LANGUAGE=en CLIENT_THEMES_OFF='' BACKEND=php HOTEL_THEME=''
+    # An older state file has no value for these.
+    HOTEL_LANGUAGE=en FURNI_LANGUAGE=en CLIENT_THEMES_OFF='' BACKEND=php HOTEL_THEME='' GUIDE_MODE=simple GUIDE_TOKEN=''
     # shellcheck disable=SC1090
     . "$STATE_FILE"
     EMULATOR_VERSION=unknown CLIENT_VERSION=unknown ASSETS_VERSION=unknown ATOM_RUST='' ATOM_NUXT=''
