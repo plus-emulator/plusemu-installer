@@ -30,8 +30,10 @@
 # PLUSEMU_CLIENT_THEMES=all|standard,liquid-glass,cyberpunk picks the client looks without the question: "standard" is
 # the built-in look, the others are themes. At least one look stays on. Updates keep the choice and turn new themes on.
 # Choose again on an installed hotel: plusemu-update -Themes
+# -Rust (or PLUSEMU_BACKEND=rust) makes the website with Atom Nuxt and atom-rust instead of Atom CMS. Atom CMS stays
+# for housekeeping only. Switch an installed hotel with: plusemu-update -Rust. There is no way back to PHP.
 
-param([string]$GuideMode, [switch]$Local, [switch]$Update, [switch]$Check, [switch]$Yes, [switch]$Rollback, [switch]$Assets, [switch]$WithAssets, [switch]$InstallCamera, [switch]$WithAir, [string]$Language, [switch]$Themes)
+param([string]$GuideMode, [switch]$Local, [switch]$Update, [switch]$Check, [switch]$Yes, [switch]$Rollback, [switch]$Assets, [switch]$WithAssets, [switch]$InstallCamera, [switch]$WithAir, [string]$Language, [switch]$Themes, [switch]$Rust)
 
 function Get-Setting($Name, $Default) {
     $value = [Environment]::GetEnvironmentVariable($Name)
@@ -54,6 +56,10 @@ $InstallerRef    = Get-Setting 'INSTALLER_REF' 'main'
 $AssetPackUrl    = Get-Setting 'ASSET_PACK_URL' 'https://github.com/plus-emulator/plusemu-installer/releases/download/hotel-files/hotel-files.tar.gz'
 $EmulatorRepo    = 'plus-emulator/PlusEMU'
 $ClientRepo      = 'plus-emulator/Volt'
+$AtomRustRepo    = 'atom-projects/atom-rust'
+$AtomNuxtRepo    = 'atom-projects/atom-nuxt'
+# The IIS rules of the Rust website, in their order.
+$RustIisRules    = 'PlusEMU Atom CMS', 'PlusEMU atom-rust', 'PlusEMU Atom Nuxt'
 # Set to install a build from another place instead of the latest release (recorded as version "custom").
 $EmulatorUrl     = Get-Setting 'EMULATOR_URL' ''
 $ClientUrl       = Get-Setting 'CLIENT_URL' ''
@@ -223,6 +229,25 @@ function Set-EnvValue($File, $Key, $Value) {
     [IO.File]::WriteAllLines($File, $lines, (New-Object Text.UTF8Encoding $false))
 }
 
+function Get-EnvValue($File, $Key) {
+    $line = Get-Content $File | Where-Object { $_.StartsWith("$Key=") } | Select-Object -Last 1
+    if (-not $line) { return '' }
+    return $line.Substring($Key.Length + 1).Trim('"')
+}
+
+# A setting of Atom CMS, and of atom-rust on a Rust hotel. The caller caches Atom CMS's settings.
+function Set-WebsiteSetting($Key, $Value) {
+    Set-EnvValue (Join-Path (Join-Path $HotelRoot 'cms') '.env') $Key $Value
+    $rustEnv = Join-Path (Join-Path $HotelRoot 'atom-rust') '.env'
+    if (-not (Test-Path $rustEnv)) { return }
+    Set-EnvValue $rustEnv $Key $Value
+    # Atom Nuxt depends on atom-rust, so both stop and start again.
+    if ((Get-Service AtomRust -ErrorAction SilentlyContinue).Status -eq 'Running') {
+        Stop-AtomServices
+        Start-Service AtomRust, AtomNuxt
+    }
+}
+
 function Clone($Repo, $Ref, $Dir) {
     # Shallow checkout of exactly that branch or commit.
     if (-not (Test-Path "$Dir\.git")) {
@@ -268,7 +293,7 @@ function Import-Database($File) {
 }
 
 function Read-Versions {
-    $script:Versions = [ordered]@{ EmulatorVersion = 'unknown'; ClientVersion = 'unknown'; AssetsVersion = 'unknown' }
+    $script:Versions = [ordered]@{ EmulatorVersion = 'unknown'; ClientVersion = 'unknown'; AssetsVersion = 'unknown'; AtomRust = ''; AtomNuxt = '' }
     if (-not (Test-Path $VersionsFile)) { return }
     $saved = Get-Content $VersionsFile -Raw -Encoding UTF8 | ConvertFrom-Json
     foreach ($name in @($script:Versions.Keys)) {
@@ -620,6 +645,7 @@ function Write-UpdateCommand {
 #   plusemu-update [-Check] [-Yes] [-Assets] [-Rollback]
 # Switch the hotel's language: plusemu-update -Language <code>
 # Choose the client themes: plusemu-update -Themes
+# Switch the website to Atom Nuxt and atom-rust: plusemu-update -Rust
 # When this file is missing, run the update once from the installer itself (Administrator PowerShell):
 #   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/plus-emulator/plusemu-installer/main/install.ps1))) -Update
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -708,6 +734,20 @@ function Resolve-Local($Saved = $null) {
     return $choice
 }
 
+# A saved hotel keeps its website. A PHP hotel switches with plusemu-update -Rust, and a Rust hotel never goes back.
+function Resolve-Backend($Saved = '') {
+    $default = if ($Saved) { $Saved } else { 'php' }
+    $choice = if ($Rust) { 'rust' } else { (Get-Setting 'PLUSEMU_BACKEND' $default).ToLowerInvariant() }
+    if ($choice -notin 'php', 'rust') { throw 'PLUSEMU_BACKEND must be php (the Atom CMS website) or rust (the Atom Nuxt and atom-rust website).' }
+    if ($Saved -and $choice -ne $Saved) {
+        if ($Saved -eq 'rust') { throw 'This hotel has the Rust website, and the installer cannot switch it back to PHP. Nothing was changed.' }
+        throw 'This hotel has the PHP website. Switch it to the Rust website with: plusemu-update -Rust. Nothing was changed.'
+    }
+    return $choice
+}
+
+function Test-RustBackend { return $state.Backend -eq 'rust' }
+
 function Read-ServerAddresses {
     $domain = Get-Setting 'PLUSEMU_DOMAIN' ''
     while ($true) {
@@ -746,6 +786,8 @@ function Read-Answers {
         $selectedMode = Resolve-GuideMode $state.GuideMode
         $air = Resolve-Air ([bool]$state.Air)
         $language = Resolve-Language "$($state.Language)"
+        # A state file from before this choice has a PHP website.
+        $state | Add-Member -MemberType NoteProperty -Name Backend -Value (Resolve-Backend $(if ($state.Backend) { "$($state.Backend)" } else { 'php' })) -Force
         $airChanged = $air -ne [bool]$state.Air -or $language -ne (Get-HotelLanguage)
         $state | Add-Member -MemberType NoteProperty -Name Air -Value $air -Force
         $state | Add-Member -MemberType NoteProperty -Name Language -Value $language -Force
@@ -772,6 +814,7 @@ function Read-Answers {
     }
 
     $isLocal = Resolve-Local
+    $backend = Resolve-Backend
     # The game connects through the same IIS site as the website, so the browser sees one origin.
     if ($isLocal) { $domain = 'localhost'; $ws = 'ws://localhost/ws' } else { $domain, $ws = Read-ServerAddresses }
 
@@ -798,7 +841,7 @@ function Read-Answers {
     $webhook = if ($isLocal) { '' } else { Select-DiscordWebhook '' $false }
     $script:DiscordWebhookNew = [bool]$webhook
     $air = Resolve-Air $false
-    $theme = Select-Theme
+    $theme = Select-Theme $backend
 
     Write-Host ''
     Write-Host "  Website:    $(if ($isLocal) { 'http://localhost' } else { "https://$domain" })"
@@ -806,6 +849,7 @@ function Read-Answers {
     Write-Host "  Hotel name: $name"
     Write-Host "  Admin:      $user ($mail)"
     Write-Host "  Theme:      $theme"
+    if ($backend -eq 'rust') { Write-Host '  Backend:    Rust: Atom Nuxt and atom-rust (Atom CMS stays for housekeeping)' }
     if ($air) { Write-Host '  AIR client: on (players can also use HabboCustomLauncher)' }
     if ($isLocal) {
         Write-Host '  Local install: only this PC can open the hotel. There is no HTTPS and no Cloudflare.'
@@ -823,7 +867,7 @@ function Read-Answers {
     $script:state = [pscustomobject]@{
         Domain = $domain; WsUrl = $ws; HotelName = $name; AdminUser = $user; AdminEmail = $mail
         GuideMode = $selectedMode; DiscordWebhook = $webhook; Local = $isLocal; Air = $air; AirGameHost = ''
-        Language = Resolve-Language; FurniLanguage = 'en'; Theme = $theme
+        Language = Resolve-Language; FurniLanguage = 'en'; Theme = $theme; Backend = $backend
         AdminPassword = New-AdminPassword; DbPassword = New-Secret 32; DbRootPassword = New-Secret 32
     }
     $state | ConvertTo-Json | Set-Content $StateFile -Encoding UTF8
@@ -836,6 +880,8 @@ function Test-HotelListener($Port, $Process) {
     switch ($Port) {
         80 { return $Process.Id -eq 4 }
         3306 { $mariadb = Find-MariaDb; return [bool]($mariadb -and $path -and $path.StartsWith($mariadb.Substring(0, $mariadb.Length - 'mariadb.exe'.Length), [StringComparison]::OrdinalIgnoreCase)) }
+        8100 { return [bool]($path -and $path.StartsWith((Join-Path $HotelRoot 'atom-rust'), [StringComparison]::OrdinalIgnoreCase)) }
+        3100 { return $Process.ProcessName -eq 'node' -and [bool](Get-Service AtomNuxt -ErrorAction SilentlyContinue) }
         default { return [bool]($path -and $path.StartsWith((Join-Path $HotelRoot 'emulator'), [StringComparison]::OrdinalIgnoreCase)) }
     }
 }
@@ -843,7 +889,9 @@ function Test-HotelListener($Port, $Process) {
 # A PC often runs other web servers or databases. The hotel needs their ports, so the install stops before it changes anything.
 function Assert-FreePorts {
     $busy = @()
-    foreach ($port in 80, 3306, 2096, 8080, 30001) {
+    $ports = @(80, 3306, 2096, 8080, 30001)
+    if (Test-RustBackend) { $ports += 8100, 3100 }
+    foreach ($port in $ports) {
         $listener = Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue | Select-Object -First 1
         if (-not $listener) { continue }
         $process = Get-Process -Id $listener.OwningProcess -ErrorAction SilentlyContinue
@@ -1355,14 +1403,15 @@ function Get-ThemeName($Answer) {
     return ''
 }
 
-function Select-Theme {
+function Select-Theme($Backend) {
     $preset = Get-Setting 'PLUSEMU_THEME' ''
     if ($preset) {
         $theme = Get-ThemeName $preset
         if (-not $theme) { throw "Unknown theme: $preset. Choose 1 (atom), 2 (dusk) or 3 (official)." }
         return $theme
     }
-    Write-Host '  Website themes: 1) Atom  2) Dusk  3) Official (looks like Habbo). You can switch later in Housekeeping.'
+    $later = if ($Backend -eq 'rust') { '' } else { ' You can switch later in Housekeeping.' }
+    Write-Host "  Website themes: 1) Atom  2) Dusk  3) Official (looks like Habbo).$later"
     while ($true) {
         $theme = Get-ThemeName (Ask 'Website theme (1, 2 or 3)' '2')
         if ($theme) { return $theme }
@@ -1426,7 +1475,7 @@ function Install-Cms {
     Run npm.cmd ci --no-audit --no-fund
     $themeOption = @(Get-AtomThemeOption)
     Run "$PhpDir\php.exe" artisan atom:install --emulator=plus @themeOption --skip-build --no-interaction
-    Build-WebsiteThemes "$(Sql "SELECT value FROM website_settings WHERE ``key`` = 'theme'" 'plus')".Trim()
+    if (-not (Test-RustBackend)) { Build-WebsiteThemes "$(Sql "SELECT value FROM website_settings WHERE ``key`` = 'theme'" 'plus')".Trim() }
 
     $done = Sql 'SELECT COUNT(*) FROM website_installation WHERE completed = 1' 'plus'
     if ("$done".Trim() -ne '1') {
@@ -1456,9 +1505,11 @@ $user->forceFill(['username' => getenv('ADMIN_USER'), 'mail' => getenv('ADMIN_EM
         badges_path = "$site/hotel-files/c_images/album1584"; furniture_icons_path = "$site/hotel-files/c_images/hof_furni/icons"
     }
     foreach ($key in $values.Keys) { Sql "UPDATE website_settings SET value = '$($values[$key])' WHERE ``key`` = '$key'" 'plus' | Out-Null }
+    if (Test-RustBackend) { Set-PhpHeadless }
     Run "$PhpDir\php.exe" artisan optimize:clear
     Run "$PhpDir\php.exe" artisan optimize
     Pop-Location
+    if (Test-RustBackend) { Remove-WebsiteBuilds }
 
     $task = Get-ScheduledTask -TaskName 'Atom CMS scheduler' -ErrorAction SilentlyContinue
     if (-not $task) {
@@ -1467,6 +1518,178 @@ $user->forceFill(['username' => getenv('ADMIN_USER'), 'mail' => getenv('ADMIN_EM
         Register-ScheduledTask -TaskName 'Atom CMS scheduler' -Action $action -Trigger $trigger -User 'SYSTEM' -RunLevel Highest | Out-Null
     }
     Ok "Website installed (admin: $($state.AdminUser))"
+}
+
+# In a Rust hotel, Atom CMS serves housekeeping only. Its scheduler stays: atom-rust's scheduled tasks are the same ones.
+function Set-PhpHeadless {
+    $cms = Join-Path $HotelRoot 'cms'
+    $envFile = Join-Path $cms '.env'
+    Set-EnvValue $envFile 'ATOM_MODE' 'headless'
+    Set-EnvValue $envFile 'ATOM_FRONTEND_URL' (Get-SiteUrl)
+    Set-EnvValue $envFile 'ATOM_CORS_ORIGINS' (Get-SiteUrl)
+    # atom-rust names its session cookie from APP_NAME too, so the same name would sign the owner out of one of them.
+    Set-EnvValue $envFile 'SESSION_COOKIE' 'atom_housekeeping_session'
+    $npm = Join-Path (Split-Path (Get-NodeExe)) 'npm.cmd'
+    Push-Location $cms
+    try {
+        if (-not (Test-Path 'node_modules')) { Run $npm ci --no-audit --no-fund }
+        Run $npm run build:housekeeping
+    } finally {
+        Pop-Location
+    }
+}
+
+# The PHP website themes, which a Rust hotel never shows.
+function Remove-WebsiteBuilds {
+    foreach ($dir in 'public\build', 'node_modules') {
+        $path = Join-Path (Join-Path $HotelRoot 'cms') $dir
+        if (Test-Path $path) { Remove-Item $path -Recurse -Force }
+    }
+}
+
+function Optimize-Cms {
+    Push-Location (Join-Path $HotelRoot 'cms')
+    try {
+        Run "$PhpDir\php.exe" artisan optimize:clear
+        Run "$PhpDir\php.exe" artisan optimize
+    } finally {
+        Pop-Location
+    }
+}
+
+# ---------------------------------------------------------------- the Rust website
+# Atom Nuxt shows the pages and atom-rust answers the API. Atom CMS stays for housekeeping only, on the same database.
+
+# Downloads a release asset and unpacks it into $Dir. $Check is a file every complete release holds.
+function Expand-AtomRelease($Repo, $Version, $Asset, $Dir, $Check) {
+    New-Item -ItemType Directory -Force -Path $Dir | Out-Null
+    $file = Join-Path $Downloads $Asset
+    if (-not (Get-CheckedDownload "https://github.com/$Repo/releases/download/$Version" $Asset $file)) {
+        throw "Could not download $Asset $Version. Nothing was changed. Try again later."
+    }
+    $code = 0
+    if ($Asset.EndsWith('.zip')) { Expand-Archive $file $Dir -Force } else { $code = Invoke-Tar @('-xzf', $file, '-C', $Dir) }
+    Remove-Item $file
+    if ($code -ne 0 -or -not (Test-Path (Join-Path $Dir $Check))) { throw "The $Asset $Version download is incomplete. Nothing was changed. Try again later." }
+}
+
+function Expand-AtomRust($Version, $Dir) { Expand-AtomRelease $AtomRustRepo $Version 'atom-rust-windows-x86_64.zip' $Dir 'atom-rust.exe' }
+
+function Expand-AtomNuxt($Version, $Dir) {
+    $theme = if ("$($state.Theme)") { "$($state.Theme)" } else { 'dusk' }
+    Expand-AtomRelease $AtomNuxtRepo $Version "atom-nuxt-$theme.tar.gz" $Dir (Join-Path (Join-Path '.output' 'server') 'index.mjs')
+}
+
+# atom-rust's .env, from the release's example, with the hotel's settings and the website's key.
+function Write-AtomRustEnv($Dir) {
+    $cmsEnv = Join-Path (Join-Path $HotelRoot 'cms') '.env'
+    $envFile = Join-Path $Dir '.env'
+    $logos = Join-Path (Join-Path (Join-Path (Join-Path (Join-Path $HotelRoot 'cms') 'public') 'assets') 'images') 'generated-logos'
+    $site = Get-SiteUrl
+    $https = if ($state.Local) { 'false' } else { 'true' }
+    # IIS connects from 127.0.0.1 and adds the address it got the request from, so atom-rust trusts the proxies Atom CMS trusts, too.
+    $proxies = Get-EnvValue $cmsEnv 'TRUSTED_PROXIES'
+    if ($proxies -ne '127.0.0.1') { $proxies = "127.0.0.1,$proxies" }
+    if (-not (Test-Path $envFile)) { Copy-Item (Join-Path $Dir '.env.example') $envFile }
+    # Sessions live in files: atom-rust's database sessions do not fit the tables it shares with Atom CMS.
+    $settings = [ordered]@{
+        APP_NAME = $state.HotelName; APP_ENV = 'production'; APP_DEBUG = 'false'; APP_URL = $site
+        APP_KEY = Get-EnvValue $cmsEnv 'APP_KEY'; APP_LOCALE = Get-HotelLanguage
+        DATABASE_URL = "mariadb://hotel:$([Uri]::EscapeDataString($state.DbPassword))@127.0.0.1:3306/plus"; DB_CONNECTION = 'mariadb'
+        SERVER_HOST = '127.0.0.1'; SERVER_PORT = '8100'; SESSION_DRIVER = 'file'; CACHE_STORE = 'memory'; SESSION_SECURE_COOKIE = $https
+        TRUSTED_PROXIES = $proxies; ATOM_FRONTEND_URL = $site; ATOM_CORS_ORIGINS = $site; NITRO_CLIENT_PATH = "$site/client"
+        RCON_HOST = '127.0.0.1'; RCON_PORT = '30001'; GENERATED_LOGO_PATH = $logos; LOG_LEVEL = 'warning'
+    }
+    foreach ($key in 'AIR_CLIENT_ENABLED', 'AVATAR_IMAGER_SECRET', 'AVATAR_IMAGER_URL') {
+        $value = Get-EnvValue $cmsEnv $key
+        if ($value) { $settings[$key] = $value }
+    }
+    foreach ($key in $settings.Keys) { Set-EnvValue $envFile $key $settings[$key] }
+    # Only administrators and the service, which runs as SYSTEM, may read the database password and the key.
+    Run icacls.exe $envFile /inheritance:r /grant:r '*S-1-5-32-544:F' '*S-1-5-18:F' /Q
+    $storage = Join-Path $Dir 'storage'
+    New-Item -ItemType Directory -Force -Path (Join-Path (Join-Path $storage 'framework') 'sessions'), $logos | Out-Null
+    Run icacls.exe $storage /grant '*S-1-5-18:(OI)(CI)M' /Q
+}
+
+# Puts the unpacked release $New in place of the installed folder $Name. The items in $Keep move over from the installed one.
+function Install-Folder($New, $Name, [string[]]$Keep = @()) {
+    $dir = Join-Path $HotelRoot $Name
+    $old = "$dir.old"
+    Stop-AtomServices
+    if (Test-Path $old) { Remove-Item $old -Recurse -Force }
+    if (Test-Path $dir) { Move-Folder $dir $old }
+    foreach ($item in $Keep) {
+        if (Test-Path (Join-Path $old $item)) { Move-Item (Join-Path $old $item) (Join-Path $New $item) }
+    }
+    Move-Item $New $dir
+    if (Test-Path $old) { Remove-Item $old -Recurse -Force }
+}
+
+# The release in place of the installed one with its .env and sessions, then the settings and the database.
+function Install-AtomRust($New) {
+    $dir = Join-Path $HotelRoot 'atom-rust'
+    if ($New) { Install-Folder $New 'atom-rust' '.env', 'storage' }
+    Write-AtomRustEnv $dir
+    Push-Location $dir
+    try { Run (Join-Path $dir 'atom-rust.exe') migrate --force } finally { Pop-Location }
+}
+
+function Stop-AtomServices {
+    foreach ($name in 'AtomNuxt', 'AtomRust') {
+        if (Get-Service $name -ErrorAction SilentlyContinue) { Stop-Service $name }
+    }
+}
+
+# Shawl runs both programs as services that start with Windows. Its copy stays outside the folders an update replaces.
+function Start-AtomServices {
+    $service = Join-Path $HotelRoot 'atom-services'
+    $shawl = Join-Path $service 'shawl.exe'
+    $rust = Join-Path $HotelRoot 'atom-rust'
+    $nuxtEnv = Join-Path $service 'nuxt.env'
+    New-Item -ItemType Directory -Force -Path $service | Out-Null
+    if (-not (Test-Path $shawl)) { Copy-Item (Join-Path (Join-Path (Join-Path $HotelRoot 'emulator') 'service') 'shawl.exe') $shawl }
+    Write-Utf8 $nuxtEnv "HOST=127.0.0.1`nPORT=3100`nNUXT_BACKEND_URL=http://127.0.0.1:8100`nNODE_ENV=production`n"
+    if (-not (Get-Service AtomRust -ErrorAction SilentlyContinue)) {
+        Run $shawl add --name AtomRust --cwd $rust '--' (Join-Path $rust 'atom-rust.exe')
+        Run sc.exe config AtomRust start= auto depend= MariaDB DisplayName= 'atom-rust (the website API)'
+    }
+    if (-not (Get-Service AtomNuxt -ErrorAction SilentlyContinue)) {
+        Run $shawl add --name AtomNuxt --cwd (Join-Path $HotelRoot 'atom-nuxt') '--' (Get-NodeExe) "--env-file=$nuxtEnv" '.output\server\index.mjs'
+        Run sc.exe config AtomNuxt start= auto depend= AtomRust DisplayName= 'Atom Nuxt (the website pages)'
+    }
+    Stop-AtomServices
+    Start-Service AtomRust, AtomNuxt
+    foreach ($entry in @(@(8100, 'AtomRust'), @(3100, 'AtomNuxt'))) {
+        for ($i = 0; $i -lt 60 -and -not (Test-PortAnswers $entry[0]); $i++) { Start-Sleep 1 }
+        if (-not (Test-PortAnswers $entry[0])) { throw "The $($entry[1]) service does not answer on port $($entry[0]). See $service\shawl_for_$($entry[1])_rCURRENT.log" }
+    }
+}
+
+# A new install, or a rerun that keeps the installed releases.
+function Install-RustWebsite {
+    Step 'Installing the Rust website (Atom Nuxt and atom-rust)'
+    $new = $null
+    if (-not (Test-Path (Join-Path (Join-Path $HotelRoot 'atom-rust') 'atom-rust.exe'))) {
+        $script:Versions.AtomRust = Get-ReleaseVersion $AtomRustRepo ''
+        if (-not $script:Versions.AtomRust) { throw "Could not find the latest atom-rust release. Check the server's internet connection." }
+        $new = Join-Path $HotelRoot 'atom-rust.new'
+        if (Test-Path $new) { Remove-Item $new -Recurse -Force }
+        Expand-AtomRust $script:Versions.AtomRust $new
+    }
+    Install-AtomRust $new
+    Save-Versions
+    if (-not (Test-Path (Join-Path (Join-Path (Join-Path (Join-Path $HotelRoot 'atom-nuxt') '.output') 'server') 'index.mjs'))) {
+        $script:Versions.AtomNuxt = Get-ReleaseVersion $AtomNuxtRepo ''
+        if (-not $script:Versions.AtomNuxt) { throw "Could not find the latest Atom Nuxt release. Check the server's internet connection." }
+        $new = Join-Path $HotelRoot 'atom-nuxt.new'
+        if (Test-Path $new) { Remove-Item $new -Recurse -Force }
+        Expand-AtomNuxt $script:Versions.AtomNuxt $new
+        Install-Folder $new 'atom-nuxt'
+        Save-Versions
+    }
+    Start-AtomServices
+    Ok "The website runs on Atom Nuxt $($script:Versions.AtomNuxt) and atom-rust $($script:Versions.AtomRust) (services AtomNuxt and AtomRust)"
 }
 
 # Camera photos and room thumbnails, written by the emulator, at /camera/. Only PNG files are served.
@@ -1486,6 +1709,61 @@ function Set-CameraWebsite {
 </configuration>
 '@
     Run icacls.exe $photos /grant '*S-1-5-32-568:(OI)(CI)RX' '*S-1-5-17:(OI)(CI)RX' /Q
+}
+
+# The website part of a Rust hotel, after the hotel's own rules. Global rules run before Atom's web.config and IIS's
+# default document, so "/" reaches Nuxt although the site's folder is cms\public.
+function Set-RustIisRules {
+    Import-Module WebAdministration
+    $apphost = 'MACHINE/WEBROOT/APPHOST'
+    $rules = 'system.webServer/rewrite/globalRules'
+    Remove-RustIisRules
+    $nuxt = Join-Path (Join-Path (Join-Path (Join-Path $HotelRoot 'atom-nuxt') '.output') 'public') '_nuxt'
+    if (-not (Get-WebVirtualDirectory -Site 'Hotel' -Name '_nuxt')) { New-WebVirtualDirectory -Site 'Hotel' -Name '_nuxt' -PhysicalPath $nuxt | Out-Null }
+    $cache = 'system.webServer/staticContent/clientCache'
+    Set-WebConfigurationProperty -PSPath $apphost -Location 'Hotel/_nuxt' -Filter $cache -Name 'cacheControlMode' -Value 'UseMaxAge'
+    Set-WebConfigurationProperty -PSPath $apphost -Location 'Hotel/_nuxt' -Filter $cache -Name 'cacheControlMaxAge' -Value '365.00:00:00'
+    Set-WebConfigurationProperty -PSPath $apphost -Location 'Hotel/_nuxt' -Filter $cache -Name 'cacheControlCustom' -Value 'public, immutable'
+    $variables = 'system.webServer/rewrite/allowedServerVariables'
+    if (-not (Get-WebConfiguration -PSPath $apphost -Filter "$variables/add[@name='HTTP_X_FORWARDED_PROTO']")) {
+        Add-WebConfigurationProperty -PSPath $apphost -Filter $variables -Name '.' -Value @{ name = 'HTTP_X_FORWARDED_PROTO' }
+    }
+    $proto = if ($state.Local) { 'http' } else { 'https' }
+    # The site itself serves the virtual folders, Atom CMS's files, housekeeping and Livewire; atom-rust the API; Nuxt the rest.
+    $targets = @(
+        @('^((client|hotel-files|camera|_nuxt|assets|storage|build-housekeeping|vendor|housekeeping|livewire(-[a-z0-9]+)?)(/.*)?|(css|js|fonts)/filament/.*)$', ''),
+        @('^((api|install)(/.*)?)$', 'http://127.0.0.1:8100/{R:1}'),
+        @('^(.*)$', 'http://127.0.0.1:3100/{R:1}')
+    )
+    for ($i = 0; $i -lt $RustIisRules.Count; $i++) {
+        $rule = "$rules/rule[@name='$($RustIisRules[$i])']"
+        Add-WebConfigurationProperty -PSPath $apphost -Filter $rules -Name '.' -Value @{ name = $RustIisRules[$i]; stopProcessing = 'True' }
+        Set-WebConfigurationProperty -PSPath $apphost -Filter "$rule/match" -Name 'url' -Value $targets[$i][0]
+        Add-WebConfigurationProperty -PSPath $apphost -Filter "$rule/conditions" -Name '.' -Value @{ input = '{HTTP_HOST}'; pattern = "^$([regex]::Escape($state.Domain))$" }
+        if (-not $targets[$i][1]) { Set-WebConfigurationProperty -PSPath $apphost -Filter "$rule/action" -Name 'type' -Value 'None'; continue }
+        Add-WebConfigurationProperty -PSPath $apphost -Filter "$rule/serverVariables" -Name '.' -Value @{ name = 'HTTP_X_FORWARDED_PROTO'; value = $proto }
+        Set-WebConfigurationProperty -PSPath $apphost -Filter "$rule/action" -Name 'type' -Value 'Rewrite'
+        Set-WebConfigurationProperty -PSPath $apphost -Filter "$rule/action" -Name 'url' -Value $targets[$i][1]
+    }
+    # Atom Nuxt ships images under /assets/ too, so a file Atom CMS does not have comes from Nuxt. Only site rules can
+    # check for a file, and they run before Atom's web.config.
+    $rule = "system.webServer/rewrite/rules/rule[@name='PlusEMU Atom Nuxt assets']"
+    Add-WebConfigurationProperty -PSPath $apphost -Location 'Hotel' -Filter 'system.webServer/rewrite/rules' -Name '.' -Value @{ name = 'PlusEMU Atom Nuxt assets'; stopProcessing = 'True' }
+    Set-WebConfigurationProperty -PSPath $apphost -Location 'Hotel' -Filter "$rule/match" -Name 'url' -Value '^assets/.*$'
+    Add-WebConfigurationProperty -PSPath $apphost -Location 'Hotel' -Filter "$rule/conditions" -Name '.' -Value @{ input = '{REQUEST_FILENAME}'; matchType = 'IsFile'; negate = 'True' }
+    Set-WebConfigurationProperty -PSPath $apphost -Location 'Hotel' -Filter "$rule/action" -Name 'type' -Value 'Rewrite'
+    Set-WebConfigurationProperty -PSPath $apphost -Location 'Hotel' -Filter "$rule/action" -Name 'url' -Value 'http://127.0.0.1:3100/{R:0}'
+}
+
+function Remove-RustIisRules {
+    Import-Module WebAdministration
+    $apphost = 'MACHINE/WEBROOT/APPHOST'
+    foreach ($name in $RustIisRules) {
+        $rule = "system.webServer/rewrite/globalRules/rule[@name='$name']"
+        if (Get-WebConfiguration -PSPath $apphost -Filter $rule) { Clear-WebConfiguration -PSPath $apphost -Filter $rule }
+    }
+    $rule = "system.webServer/rewrite/rules/rule[@name='PlusEMU Atom Nuxt assets']"
+    if (Get-WebConfiguration -PSPath $apphost -Location 'Hotel' -Filter $rule) { Clear-WebConfiguration -PSPath $apphost -Location 'Hotel' -Filter $rule }
 }
 
 function Set-IisSite {
@@ -1614,6 +1892,7 @@ function Set-IisSite {
     Set-WebConfigurationProperty -PSPath $apphost -Filter $action -Name 'type' -Value 'Rewrite'
     Set-WebConfigurationProperty -PSPath $apphost -Filter $action -Name 'url' -Value 'http://127.0.0.1:8080/api/{R:1}'
     if ($script:AirReady) { Set-AirWebsite }
+    if (Test-RustBackend) { Set-RustIisRules }
 
     # IIS needs to read the website, and write Atom's storage and cache.
     # Well-known SIDs: IIS_IUSRS, IUSR, Administrators, SYSTEM (locale-independent).
@@ -1745,7 +2024,7 @@ function Set-IisLimits($Site, [bool]$IsLocal = $false) {
 function Set-HotelPermissions {
     # IIS needs to read the client and the hotel files; only administrators may read the emulator's passwords.
     # Well-known SIDs stay valid when built-in group names are localized.
-    foreach ($dir in 'client', 'hotel-files', 'camera') {
+    foreach ($dir in 'client', 'hotel-files', 'camera', 'atom-nuxt') {
         $path = Join-Path $HotelRoot $dir
         if (Test-Path $path) { Run icacls.exe $path /grant '*S-1-5-32-568:(OI)(CI)RX' '*S-1-5-17:(OI)(CI)RX' /Q }
     }
@@ -1775,7 +2054,7 @@ function Set-LogCleanup {
     Write-Utf8 $CleanupScript @"
 # Installed by the PlusEMU installer. The "PlusEMU log cleanup" task runs this every day.
 `$limit = (Get-Date).AddDays(-14)
-foreach (`$pattern in '$HotelRoot\emulator\service\*.log', '$HotelRoot\cms\storage\logs\*.log', "`$env:SystemDrive\inetpub\logs\LogFiles\$iisLogs\*.log") {
+foreach (`$pattern in '$HotelRoot\emulator\service\*.log', '$HotelRoot\atom-services\*.log', '$HotelRoot\cms\storage\logs\*.log', "`$env:SystemDrive\inetpub\logs\LogFiles\$iisLogs\*.log") {
     Get-ChildItem `$pattern -File -ErrorAction SilentlyContinue | Where-Object LastWriteTime -lt `$limit | Remove-Item -Force -ErrorAction SilentlyContinue
 }
 "@
@@ -1814,7 +2093,7 @@ function Invoke-NightlyBackup {
         $zip = New-Object IO.Compression.GZipStream($out, [IO.Compression.CompressionMode]::Compress)
         try { $in.CopyTo($zip) } finally { $zip.Dispose(); $out.Dispose(); $in.Dispose() }
         Remove-Item $sql
-        $files = @('emulator/Config', 'emulator/plugins', 'client/configuration', 'client/plugins', 'client/themes', 'cms/.env', 'cms/storage/app', 'hotel-files/gamedata', 'camera') |
+        $files = @('emulator/Config', 'emulator/plugins', 'client/configuration', 'client/plugins', 'client/themes', 'cms/.env', 'cms/storage/app', 'atom-rust/.env', 'hotel-files/gamedata', 'camera') |
             Where-Object { Test-Path (Join-Path $HotelRoot $_) }
         # Exit code 1 only means a file changed while it was read. The staged plugin copies are the emulator's own cache.
         $code = Invoke-Tar (@('-C', $HotelRoot, '--exclude=emulator/plugins/.staging', '-czf', (Join-Path $partial 'hotel.tar.gz')) + $files)
@@ -2055,7 +2334,7 @@ function Set-AirCms {
     $cms = Join-Path $HotelRoot 'cms'
     $envFile = Join-Path $cms '.env'
     if (@(Get-Content $envFile) -contains 'AIR_CLIENT_ENABLED="true"') { return }
-    Set-EnvValue $envFile 'AIR_CLIENT_ENABLED' 'true'
+    Set-WebsiteSetting 'AIR_CLIENT_ENABLED' 'true'
     Push-Location $cms
     try {
         Run "$PhpDir\php.exe" artisan optimize:clear
@@ -2068,6 +2347,8 @@ function Set-AirCms {
 # On an installed hotel: the web route, the firewall and the website button.
 function Set-AirServer {
     Set-AirWebsite
+    # The AIR rule goes in front of the Rust website's catch-all rule.
+    if (Test-RustBackend) { Set-RustIisRules }
     Ok 'IIS passes the AIR client''s launcher and game data requests to the emulator'
     if (-not $state.Local) {
         Set-AirFirewall
@@ -2447,7 +2728,7 @@ function Set-LanguageWebsite {
     if (-not (Test-Path $envFile)) { return }
     $code = Get-HotelLanguage
     if (@(Get-Content $envFile) -contains "APP_LOCALE=`"$code`"") { return }
-    Set-EnvValue $envFile 'APP_LOCALE' $code
+    Set-WebsiteSetting 'APP_LOCALE' $code
     Push-Location $cms
     try {
         Run "$PhpDir\php.exe" artisan optimize:clear
@@ -2530,7 +2811,8 @@ function Invoke-SetLanguage {
 # ---------------------------------------------------------------- health check
 
 # Each check: its name (the function Test-Health<Name>), what it checks, the command that shows more,
-# and Server when only a server install has the thing it checks, or Air when only a hotel with the AIR client has it.
+# and Server when only a server install has the thing it checks, Air when only a hotel with the AIR client has it,
+# or Rust when only a hotel with the Rust website has it.
 function Get-HealthChecks {
     return @(
         @{ Name = 'Emulator'; Label = 'The emulator service'; Look = "Get-Content $HotelRoot\emulator\service\shawl_for_PlusEMU_rCURRENT.log -Tail 100" }
@@ -2546,7 +2828,9 @@ function Get-HealthChecks {
         @{ Name = 'AirLauncher'; Label = 'The AIR client settings (air.json)'; Look = "Get-Content $HotelRoot\emulator\service\shawl_for_PlusEMU_rCURRENT.log -Tail 100"; Air = $true }
         @{ Name = 'AirGamedata'; Label = 'The AIR client game data'; Look = "Get-Content $HotelRoot\emulator\service\shawl_for_PlusEMU_rCURRENT.log -Tail 100"; Air = $true }
         @{ Name = 'AirPort'; Label = 'The AIR client game port (30000)'; Look = "Get-Content $HotelRoot\emulator\service\shawl_for_PlusEMU_rCURRENT.log -Tail 100"; Air = $true }
-    ) | Where-Object { -not ($state.Local -and $_.Server) -and -not ($_.Air -and -not $state.Air) }
+        @{ Name = 'AtomRust'; Label = 'The website API (atom-rust, port 8100)'; Look = "Get-Content $HotelRoot\atom-services\shawl_for_AtomRust_rCURRENT.log -Tail 100"; Rust = $true }
+        @{ Name = 'AtomNuxt'; Label = 'The website pages (Atom Nuxt, port 3100)'; Look = "Get-Content $HotelRoot\atom-services\shawl_for_AtomNuxt_rCURRENT.log -Tail 100"; Rust = $true }
+    ) | Where-Object { -not ($state.Local -and $_.Server) -and -not ($_.Air -and -not $state.Air) -and -not ($_.Rust -and $state.Backend -ne 'rust') }
 }
 
 # Runs curl.exe without logging and returns its exit code and output.
@@ -2629,6 +2913,8 @@ function Test-HealthAirGamedata {
 }
 
 function Test-HealthAirPort { if (-not (Test-PortAnswers 30000)) { return 'Nothing answers on port 30000.' } }
+function Test-HealthAtomRust { if ((Get-Service AtomRust -ErrorAction SilentlyContinue).Status -ne 'Running' -or -not (Test-PortAnswers 8100)) { return 'The AtomRust service does not answer on port 8100.' } }
+function Test-HealthAtomNuxt { if ((Get-Service AtomNuxt -ErrorAction SilentlyContinue).Status -ne 'Running' -or -not (Test-PortAnswers 3100)) { return 'The AtomNuxt service does not answer on port 3100.' } }
 
 # Returns $null when Discord took the message, or the reason when it did not.
 function Send-Discord($Webhook, $Text) {
@@ -3095,6 +3381,14 @@ function Write-Guide {
     Ok 'Guide written (also on your desktop)'
 }
 
+# The command that starts every service of the hotel by hand.
+function Get-StartAllCommand {
+    $names = @('MariaDB', 'W3SVC', 'PlusEMU')
+    if (Test-Path (Join-Path $HotelRoot 'camera-service')) { $names += 'PlusEMUCamera' }
+    if (Test-RustBackend) { $names += 'AtomRust', 'AtomNuxt' }
+    return "Start-Service $($names -join ', ')"
+}
+
 # The guide for this PC, in place of the server's Cloudflare guide.
 function Write-LocalGuide($Guide) {
     Render (Join-Path $Templates 'guide-local.html') $Guide ([ordered]@{
@@ -3102,7 +3396,8 @@ function Write-LocalGuide($Guide) {
         CREDENTIALS_FILE = $StateFile; CREDENTIALS_COMMAND = "Get-Content $StateFile"
         START_COMMAND = 'Start-Service PlusEMU'; STOP_COMMAND = 'Stop-Service PlusEMU'; RESTART_COMMAND = 'Restart-Service PlusEMU'
         LOG_COMMAND = "Get-Content $HotelRoot\emulator\service\shawl_for_PlusEMU_rCURRENT.log -Tail 50 -Wait"
-        STOP_ALL_COMMAND = 'Stop-Service PlusEMU, W3SVC, MariaDB'; HEALTH_RUN = "& '$HealthScript'"; UPDATE_RUN = 'plusemu-update'
+        START_ALL_COMMAND = Get-StartAllCommand
+        STOP_ALL_COMMAND = "Stop-Service $(if (Test-RustBackend) { 'AtomNuxt, AtomRust, ' })PlusEMU, W3SVC, MariaDB"; HEALTH_RUN = "& '$HealthScript'"; UPDATE_RUN = 'plusemu-update'
         BACKUP_RUN = "Start-ScheduledTask 'PlusEMU nightly backup'"; BACKUP_DIR = $NightlyRoot
         SERVER_INSTALL = "irm https://raw.githubusercontent.com/$InstallerRepo/main/install.ps1 | iex"
     })
@@ -3140,7 +3435,7 @@ function Write-GuideFile {
         DOMAIN = $state.Domain; SERVER_IP = $ServerIp; HOTEL_NAME = $state.HotelName; WS_DNS_ROW = $wsRow; WS_HOST = $WsHost
         GUIDE_MODE_TITLE = (Get-Culture).TextInfo.ToTitleCase($mode)
         GUIDE_MODE_DETAILS = [IO.File]::ReadAllText((Join-Path $Templates "guide-$mode.html"))
-        CREDENTIALS_FILE = $StateFile; RESTART_COMMAND = 'Restart-Service PlusEMU'
+        CREDENTIALS_FILE = $StateFile; RESTART_COMMAND = 'Restart-Service PlusEMU'; START_ALL_COMMAND = Get-StartAllCommand
         LOG_COMMAND = "Get-Content $HotelRoot\emulator\service\shawl_for_PlusEMU_rCURRENT.log -Tail 50 -Wait"
     }) (Join-Path $Templates 'certificate-windows.html')
     Copy-Item $guide "$([Environment]::GetFolderPath('Desktop'))\Hotel setup guide.html" -Force
@@ -3201,6 +3496,7 @@ function Complete-Install {
     if (@(Get-ClientThemeIds (Join-Path $HotelRoot 'client-themes')).Count) { Write-Host '  Choose other client themes later: plusemu-update -Themes' }
     Write-Host "  Nightly backups of the database and your settings: $NightlyRoot"
     Write-Host "  Check the hotel now (Administrator PowerShell): & '$HealthScript' (it runs every 5 minutes; log: $HealthLog)"
+    Write-Host "  Everything starts by itself when the $(if ($state.Local) { 'PC' } else { 'server' }) starts. Start it all again (Administrator PowerShell): $(Get-StartAllCommand)"
     if ($state.Local) { Write-Host '  This hotel works on this PC only. For a public hotel, run the installer without -Local on a server.' }
     if ($script:AirReady) { Write-AirSummary }
     Write-Host '  Store passwords somewhere safe. Change the initial admin password after logging in;'
@@ -3356,7 +3652,9 @@ function New-Snapshot($WithHotelFiles) {
     # The emulator's own database backups stay in place and are not copied again.
     # Exit code 1 only means a file changed while it was read, for example a log of the running emulator.
     $parts = @('emulator', 'client')
-    if (Test-Path (Join-Path $HotelRoot 'client-themes')) { $parts += 'client-themes' }
+    foreach ($part in 'client-themes', 'atom-rust', 'atom-nuxt', 'cms/.env') {
+        if (Test-Path (Join-Path $HotelRoot $part)) { $parts += $part }
+    }
     $code = Invoke-Tar (@('-C', $HotelRoot, '--exclude=emulator/backups', '-czf', (Join-Path $partial 'files.tar.gz')) + $parts)
     if ($code -notin 0, 1) { throw "Backing up the program files failed (tar exit code $code). See $script:Log" }
     if ($WithHotelFiles) {
@@ -3369,12 +3667,15 @@ function New-Snapshot($WithHotelFiles) {
 
 function Restore-Snapshot($Snapshot, $RestoreDatabase) {
     Stop-EmulatorService
+    Stop-AtomServices
     $staging = Join-Path $HotelRoot '.restore'
     if (Test-Path $staging) { Remove-Item $staging -Recurse -Force }
     New-Item -ItemType Directory -Path $staging | Out-Null
     if ((Invoke-Tar @('-xzf', (Join-Path $Snapshot 'files.tar.gz'), '-C', $staging)) -ne 0) { throw "Could not unpack the program files of $Snapshot." }
     $names = @('emulator', 'client')
-    if (Test-Path (Join-Path $staging 'client-themes')) { $names += 'client-themes' }
+    foreach ($name in 'client-themes', 'atom-rust', 'atom-nuxt') {
+        if (Test-Path (Join-Path $staging $name)) { $names += $name }
+    }
     if (Test-Path (Join-Path $Snapshot 'hotel-files.tar')) {
         if ((Invoke-Tar @('-xf', (Join-Path $Snapshot 'hotel-files.tar'), '-C', $staging)) -ne 0) { throw "Could not unpack the hotel files of $Snapshot." }
         $names += 'hotel-files'
@@ -3384,8 +3685,8 @@ function Restore-Snapshot($Snapshot, $RestoreDatabase) {
     New-Item -ItemType Directory -Path $previous | Out-Null
     $moved = @()
     try {
-        # The release's themes of the current client go aside too, also when the backup has none.
-        foreach ($name in @($names + 'client-themes' | Select-Object -Unique)) {
+        # The release's themes of the current client and the Rust website go aside too, also when the backup has none.
+        foreach ($name in @($names + 'client-themes', 'atom-rust', 'atom-nuxt' | Select-Object -Unique)) {
             $dir = Join-Path $HotelRoot $name
             if (Test-Path $dir) { Move-Folder $dir (Join-Path $previous $name); $moved += $name }
         }
@@ -3401,12 +3702,26 @@ function Restore-Snapshot($Snapshot, $RestoreDatabase) {
     $backups = $sources | Where-Object { Test-Path $_ } | Select-Object -First 1
     if ($backups -and -not (Test-Path $stagedBackups)) { Move-Item $backups $stagedBackups }
     foreach ($name in $names) { Move-Item (Join-Path $staging $name) (Join-Path $HotelRoot $name) }
+    # The website's settings are cached, so changed ones are cached again. The file keeps its permissions.
+    $savedEnv = Join-Path (Join-Path $staging 'cms') '.env'
+    $cmsEnv = Join-Path (Join-Path $HotelRoot 'cms') '.env'
+    $envChanged = (Test-Path $savedEnv) -and (Get-FileHash $savedEnv).Hash -ne (Get-FileHash $cmsEnv).Hash
+    if ($envChanged) { [IO.File]::WriteAllBytes($cmsEnv, [IO.File]::ReadAllBytes($savedEnv)) }
     Remove-Item $staging -Recurse -Force -ErrorAction SilentlyContinue
     Set-HotelPermissions
     if ($RestoreDatabase) { Invoke-DatabaseRestore (Join-Path $Snapshot 'database.sql') }
     if (Test-Path (Join-Path $Snapshot 'versions.json')) { Copy-Item (Join-Path $Snapshot 'versions.json') $VersionsFile -Force }
     else { Remove-Item $VersionsFile -ErrorAction SilentlyContinue }
     Start-EmulatorService
+    if ($envChanged) { Optimize-Cms }
+    if (Test-Path (Join-Path $HotelRoot 'atom-rust')) {
+        Start-Service AtomRust, AtomNuxt
+    } else {
+        # A switch that did not finish goes back to the PHP website.
+        $services = @(Get-Service AtomNuxt, AtomRust -ErrorAction SilentlyContinue)
+        foreach ($service in $services) { Run sc.exe delete $service.Name }
+        if ($services) { Remove-RustIisRules }
+    }
 }
 
 function Remove-OldSnapshots {
@@ -3473,9 +3788,13 @@ function Restore-LastBackup {
     if (-not $target) { throw "No backup found in $BackupRoot. Nothing was changed." }
     $name = $target.Name
     $versions = 'unknown versions'
+    $saved = $null
     if (Test-Path (Join-Path $target.FullName 'versions.json')) {
         $saved = Get-Content (Join-Path $target.FullName 'versions.json') -Raw -Encoding UTF8 | ConvertFrom-Json
         $versions = "emulator $($saved.EmulatorVersion), client $($saved.ClientVersion)"
+    }
+    if ((Test-RustBackend) -and -not ($saved -and $saved.AtomRust)) {
+        throw 'The newest backup is from before the switch to the Rust website, and a rollback cannot take the website back to PHP. Nothing was changed.'
     }
     $withHotelFiles = Test-Path (Join-Path $target.FullName 'hotel-files.tar')
     Say ''
@@ -3564,6 +3883,16 @@ function Update-Hotel([switch]$Check) {
     $updateEmulator = $installed.EmulatorVersion -ne $latestEmulator
     $updateClient = $installed.ClientVersion -ne $latestClient
     $updateAssets = $installed.AssetsVersion -ne $latestAssets
+    $latestRust = $installed.AtomRust
+    $latestNuxt = $installed.AtomNuxt
+    if (Test-RustBackend) {
+        $latestRust = Get-ReleaseVersion $AtomRustRepo ''
+        if (-not $latestRust) { throw "Could not find the latest atom-rust release. Check the server's internet connection." }
+        $latestNuxt = Get-ReleaseVersion $AtomNuxtRepo ''
+        if (-not $latestNuxt) { throw "Could not find the latest Atom Nuxt release. Check the server's internet connection." }
+    }
+    $updateRust = $installed.AtomRust -ne $latestRust
+    $updateNuxt = $installed.AtomNuxt -ne $latestNuxt
     $shipped = Join-Path $HotelRoot 'client-themes'
     $themesSelected = $false
     Say ''
@@ -3581,7 +3910,13 @@ function Update-Hotel([switch]$Check) {
     else { Say "  Client (Volt):      $($installed.ClientVersion) (up to date)" }
     if ($updateAssets) { Say "  Hotel files:        $($installed.AssetsVersion) -> $latestAssets (about 550 MB)" }
     else { Say "  Hotel files:        $($installed.AssetsVersion) (up to date)" }
-    if (-not $updateEmulator -and -not $updateClient -and -not $updateAssets) {
+    if (Test-RustBackend) {
+        if ($updateRust) { Say "  atom-rust:          $($installed.AtomRust) -> $latestRust" }
+        else { Say "  atom-rust:          $($installed.AtomRust) (up to date)" }
+        if ($updateNuxt) { Say "  Atom Nuxt:          $($installed.AtomNuxt) -> $latestNuxt" }
+        else { Say "  Atom Nuxt:          $($installed.AtomNuxt) (up to date)" }
+    }
+    if (-not $updateEmulator -and -not $updateClient -and -not $updateAssets -and -not $updateRust -and -not $updateNuxt) {
         Say ''
         if (-not $Check) {
             Use-CurrentHabbicons (Join-Path $HotelRoot 'client')
@@ -3642,6 +3977,14 @@ function Update-Hotel([switch]$Check) {
         if (-not (Get-CheckedDownload $pack.Base $pack.Name $archive)) { throw 'Could not download the hotel files. Nothing was changed. Try again later.' }
         Ok "Hotel files $latestAssets"
     }
+    if ($updateRust) {
+        Expand-AtomRust $latestRust (Join-Path $script:Work 'atom-rust')
+        Ok "atom-rust $latestRust"
+    }
+    if ($updateNuxt) {
+        Expand-AtomNuxt $latestNuxt (Join-Path $script:Work 'atom-nuxt')
+        Ok "Atom Nuxt $latestNuxt"
+    }
     if ($updateClient) { $themesSelected = Select-ClientThemes $newThemes }
 
     Step 'Backing up your hotel'
@@ -3692,6 +4035,15 @@ function Update-Hotel([switch]$Check) {
         if ((Invoke-Tar @('-xzf', $archive, '-C', $hotelFiles)) -ne 0) { throw "Unpacking the hotel files failed. See $script:Log" }
         Ok "Hotel files $latestAssets installed"
     }
+    if ($updateRust) {
+        $script:RestoreDatabase = $true
+        Install-AtomRust (Join-Path $script:Work 'atom-rust')
+    }
+    if ($updateNuxt) { Install-Folder (Join-Path $script:Work 'atom-nuxt') 'atom-nuxt' }
+    if ($updateRust -or $updateNuxt) {
+        Start-AtomServices
+        Ok "atom-rust $latestRust and Atom Nuxt $latestNuxt run (your .env and sessions are kept)"
+    }
     Set-HotelPermissions
 
     Step 'Starting the emulator'
@@ -3725,6 +4077,8 @@ function Update-Hotel([switch]$Check) {
     $script:Versions.EmulatorVersion = $latestEmulator
     $script:Versions.ClientVersion = $latestClient
     if ($updateAssets) { $script:Versions.AssetsVersion = $latestAssets }
+    $script:Versions.AtomRust = $latestRust
+    $script:Versions.AtomNuxt = $latestNuxt
     Save-Versions
     Remove-OldSnapshots
     Write-UpdateCommand
@@ -3733,6 +4087,7 @@ function Update-Hotel([switch]$Check) {
     Say ''
     Say 'Your hotel is up to date.' 'Green'
     Say "  Emulator: $($script:Versions.EmulatorVersion)    Client: $($script:Versions.ClientVersion)    Hotel files: $($script:Versions.AssetsVersion)"
+    if (Test-RustBackend) { Say "  atom-rust: $latestRust    Atom Nuxt: $latestNuxt" }
     Say '  Players get the new client when they reload the hotel page.'
     Say "  Backup of the previous version: $snapshot"
     Say '  Undo this update: plusemu-update -Rollback'
@@ -3740,7 +4095,81 @@ function Update-Hotel([switch]$Check) {
     Say ''
 }
 
-function Invoke-Update([switch]$Check, [switch]$Yes, [switch]$Rollback, [switch]$Assets) {
+# -Rust on an installed PHP hotel: the website moves to Atom Nuxt and atom-rust. Housekeeping stays on Atom CMS.
+function Switch-ToRust {
+    Say ''
+    if (Test-RustBackend) {
+        Say '  This hotel already has the Rust website. Update it with: plusemu-update' 'Green'
+        return
+    }
+    $state | Add-Member -MemberType NoteProperty -Name Backend -Value 'rust' -Force
+    $latestRust = Get-ReleaseVersion $AtomRustRepo ''
+    if (-not $latestRust) { throw "Could not find the latest atom-rust release. Check the server's internet connection." }
+    $latestNuxt = Get-ReleaseVersion $AtomNuxtRepo ''
+    if (-not $latestNuxt) { throw "Could not find the latest Atom Nuxt release. Check the server's internet connection." }
+    $site = Get-SiteUrl
+    Say 'Switch the website to Rust' 'White'
+    Say "  The website changes to Atom Nuxt $latestNuxt (the pages) and atom-rust $latestRust (the API)."
+    Say "  Housekeeping stays at $site/housekeeping. Accounts, rooms and all other data stay."
+    Say '  A backup is made first. If a step fails, the hotel goes back to the PHP website.'
+    Confirm-Update 'Switch the website now?'
+    if ($state.Local) { Assert-FreePorts }
+    Assert-UpdateSpace $false
+    $script:Work = Join-Path $HotelRoot ".update-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
+    New-Item -ItemType Directory -Path $script:Work | Out-Null
+    $script:TotalSteps = 5
+    $script:Step = 0
+
+    Step 'Downloading the Rust website'
+    Expand-AtomRust $latestRust (Join-Path $script:Work 'atom-rust')
+    Expand-AtomNuxt $latestNuxt (Join-Path $script:Work 'atom-nuxt')
+    Ok "atom-rust $latestRust and Atom Nuxt $latestNuxt"
+
+    Step 'Backing up your hotel'
+    $snapshot = New-Snapshot $false
+    Ok "Your hotel is saved in $snapshot"
+    $script:RestoreFrom = $snapshot
+    $script:RestoreDatabase = $true
+
+    Step 'Installing the Rust website'
+    Install-AtomRust (Join-Path $script:Work 'atom-rust')
+    Set-PhpHeadless
+    Optimize-Cms
+    Install-Folder (Join-Path $script:Work 'atom-nuxt') 'atom-nuxt'
+    Start-AtomServices
+    Ok 'atom-rust and Atom Nuxt run (services AtomRust and AtomNuxt). Atom CMS serves housekeeping only'
+
+    Step 'Pointing IIS to the Rust website'
+    Set-RustIisRules
+    Set-HotelPermissions
+    $script:RestoreFrom = $null
+    Ok "IIS serves the Rust website at $site"
+
+    Step 'Checking the hotel'
+    $script:Versions.AtomRust = $latestRust
+    $script:Versions.AtomNuxt = $latestNuxt
+    Save-State
+    Save-Versions
+    Remove-WebsiteBuilds
+    Remove-OldSnapshots
+    Set-LogCleanup
+    Write-HealthCommand
+    Write-UpdateCommand
+    if (Test-Path $BackupScript) { Write-BackupScript }
+    Get-InstallerFiles
+    Get-Derived
+    Write-GuideFile
+    Say ''
+    Say 'Your website now runs on Atom Nuxt and atom-rust.' 'Green'
+    Say "  Website: $site    Housekeeping (Atom CMS): $site/housekeeping"
+    Say "  The services AtomRust (port 8100) and AtomNuxt (port 3100) start by themselves when the $(if ($state.Local) { 'PC' } else { 'server' }) starts."
+    Say "  Start everything again (Administrator PowerShell): $(Get-StartAllCommand)"
+    Say "  The PHP website themes are removed. Backup from before the switch: $snapshot"
+    Say '  Updates bring new atom-rust and Atom Nuxt releases too: plusemu-update'
+    Say ''
+}
+
+function Invoke-Update([switch]$Check, [switch]$Yes, [switch]$Rollback, [switch]$Assets, [switch]$Rust) {
     Assert-Administrator
     if (-not (Test-Path $StateFile) -or -not (Test-Path (Join-Path (Join-Path $HotelRoot 'emulator') 'Plus Emulator.exe'))) {
         throw 'No hotel from the PlusEMU installer was found on this server. Install one first.'
@@ -3759,7 +4188,8 @@ function Invoke-Update([switch]$Check, [switch]$Yes, [switch]$Rollback, [switch]
         $script:EmulatorStopped = $false
         $script:Work = $null
         try {
-            if ($Rollback) { Restore-LastBackup }
+            if ($Rust) { Switch-ToRust }
+            elseif ($Rollback) { Restore-LastBackup }
             elseif ($Assets) {
                 Update-HotelFiles -Check:$Check
                 if (-not $Check) {
@@ -3774,6 +4204,8 @@ function Invoke-Update([switch]$Check, [switch]$Yes, [switch]$Rollback, [switch]
     } finally {
         $lock.Dispose()
     }
+    # The health check skips its run while the update holds the lock.
+    if ($Rust) { Invoke-InstallHealthCheck }
 }
 
 # -InstallCamera: set up the camera on a hotel that is already installed.
@@ -3832,6 +4264,7 @@ function Install-Hotel {
         }
     }
     if ($state.Air) { $script:TotalSteps += 2 }
+    if (Test-RustBackend) { $script:TotalSteps += 1 }
     Say "  Admin and database passwords are saved in $StateFile. Retrieve them in Administrator PowerShell: Get-Content $StateFile"
     Get-EmulatorRelease
     Get-Derived
@@ -3847,6 +4280,7 @@ function Install-Hotel {
     Install-ClientThemes (Join-Path $HotelRoot 'client-themes') (Join-Path $HotelRoot 'client')
     Install-Camera
     Install-Cms
+    if (Test-RustBackend) { Install-RustWebsite }
     Set-HotelLanguage -Restart
     Set-IisSite
     Protect-Server
@@ -3867,7 +4301,7 @@ try {
     } elseif ($Update -and $Language) {
         Invoke-SetLanguage
     } elseif ($Update) {
-        Invoke-Update -Check:$Check -Yes:$Yes -Rollback:$Rollback -Assets:$Assets
+        Invoke-Update -Check:$Check -Yes:$Yes -Rollback:$Rollback -Assets:$Assets -Rust:$Rust
     } else {
         Test-Prerequisites
         # Updates, backups and the health check wait for the installer.
