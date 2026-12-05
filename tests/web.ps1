@@ -122,6 +122,14 @@ try {
     Reset-Iis
     Set-IisSite *> $null
     Assert ($script:Calls -notcontains 'Remove-Website Default Web Site') 'A site with the owner''s own binding was removed'
+    # The emulator backs up the database with MariaDB's own dump tool, not with a MySQL one it may find on PATH.
+    function Get-MariaDb { return (Join-Path (Join-Path $testDir 'mariadb') 'mariadb.exe') }
+    $json = '{"Database":{}}' | ConvertFrom-Json
+    Set-DumpCommand $json
+    Assert ($json.Database.Migrations.DumpCommand -eq (Join-Path (Join-Path $testDir 'mariadb') 'mariadb-dump.exe')) "Dump tool: $($json.Database.Migrations.DumpCommand)"
+    $json = '{"Database":{"Migrations":{"Backup":false}}}' | ConvertFrom-Json
+    Set-DumpCommand $json
+    Assert (-not $json.Database.Migrations.Backup -and $json.Database.Migrations.DumpCommand) 'The other migration settings changed'
     Write-Host 'PowerShell web server checks passed'
 } finally {
     Remove-Item $testDir -Recurse -Force
