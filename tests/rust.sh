@@ -602,6 +602,22 @@ run_update --rollback --yes
 grep -qx 'echo atom-rust v1.0.0' "$HOTEL_ROOT/atom-rust/atom-rust"
 grep -qx "ATOM_RUST='v1.0.0'" "$VERSIONS_FILE"
 
+# ---------------------------------------------------------------- website settings on a Rust hotel
+
+AVATAR_SECRET_FILE=$TEST_DIR/etc/avatar-imager.secret
+mkdir -p "$HOTEL_ROOT/emulator/CameraRenderer" "$cms/app/Http/Controllers/Api"
+touch "$HOTEL_ROOT/emulator/CameraRenderer/avatar.mjs" "$cms/app/Http/Controllers/Api/AvatarImageController.php"
+: > "$CALLS"
+air_website
+HOTEL_LANGUAGE=fr language_website
+website_avatars
+rust_env=$HOTEL_ROOT/atom-rust/.env
+expect_env "$rust_env" 'AIR_CLIENT_ENABLED="true"'
+expect_env "$rust_env" 'APP_LOCALE="fr"'
+expect_env "$rust_env" "AVATAR_IMAGER_SECRET=\"$(cat "$AVATAR_SECRET_FILE")\""
+expect_env "$cms/.env" 'APP_LOCALE="fr"'
+expect_call 'systemctl try-restart atom-rust'
+
 # ---------------------------------------------------------------- the whole run
 
 for step in preflight require_processor load_installer_files derive_settings install_packages install_toolchains download_releases setup_database \

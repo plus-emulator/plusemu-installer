@@ -210,6 +210,12 @@ set_env() { # set_env <file> <KEY> <value>: replace or append KEY=value in a .en
     fi
 }
 
+website_setting() { # website_setting <KEY> <value>: in Atom CMS's .env, and in atom-rust's on a Rust hotel; the caller caches Atom CMS's settings
+    local rust=$HOTEL_ROOT/atom-rust/.env
+    set_env "$HOTEL_ROOT/cms/.env" "$1" "$2"
+    if [ -f "$rust" ]; then set_env "$rust" "$1" "$2" && systemctl try-restart atom-rust; fi
+}
+
 clone() { # clone <repo> <branch or commit> <dir>: shallow checkout of exactly that ref
     if [ ! -d "$3/.git" ]; then
         rm -rf "$3"
@@ -1359,7 +1365,7 @@ website_avatars() { # the website uses the hotel's own avatar images only while 
     fi
     current=$(env_value "$cms/.env" AVATAR_IMAGER_SECRET)
     if [ "$current" != "$secret" ]; then
-        set_env "$cms/.env" AVATAR_IMAGER_SECRET "$secret"
+        website_setting AVATAR_IMAGER_SECRET "$secret"
         # The website reads its settings from a cache.
         if [ -f "$cms/bootstrap/cache/config.php" ]; then
             (cd "$cms" && php artisan config:cache && chown -R www-data:www-data bootstrap/cache) || return 1
@@ -3078,7 +3084,7 @@ air_firewall() { # the game port is open to every address, because the AIR clien
 air_website() { # the website's "Open AIR client" button
     local cms=$HOTEL_ROOT/cms
     if grep -qx 'AIR_CLIENT_ENABLED="true"' "$cms/.env"; then return 0; fi
-    set_env "$cms/.env" AIR_CLIENT_ENABLED true
+    website_setting AIR_CLIENT_ENABLED true
     (cd "$cms" && php artisan optimize:clear && php artisan optimize) || return 1
     chown -R www-data:www-data "$cms/storage" "$cms/bootstrap/cache"
 }
@@ -3317,7 +3323,7 @@ language_website() { # the website's default language; a visitor still gets thei
     local env=$HOTEL_ROOT/cms/.env
     [ -f "$env" ] || return 0
     if grep -qxF "APP_LOCALE=\"$HOTEL_LANGUAGE\"" "$env"; then return 0; fi
-    set_env "$env" APP_LOCALE "$HOTEL_LANGUAGE"
+    website_setting APP_LOCALE "$HOTEL_LANGUAGE"
     (cd "$HOTEL_ROOT/cms" && php artisan optimize:clear && php artisan optimize) || say "      ${yellow}The website reads its new language after: cd $HOTEL_ROOT/cms && sudo php artisan optimize${reset}"
 }
 
