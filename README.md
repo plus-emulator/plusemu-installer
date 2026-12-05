@@ -617,6 +617,41 @@ Habbo blocks many data center addresses. When `build` fails with HTTP 403 or 463
 python3 tools/language-pack.py build --language de --source <folder with external_flash_texts.txt, furnidata.json and productdata.json> --out dist
 ```
 
+## Rust website
+
+By default the website is Atom CMS (PHP). With `--rust` the website is Atom Nuxt (the pages) with atom-rust (the API) instead. Atom CMS stays for housekeeping only, at `/housekeeping`. All three use the same database and the same `APP_KEY`, so accounts and two-factor logins work on both.
+
+**New install:**
+```bash
+curl -fsSL https://raw.githubusercontent.com/plus-emulator/plusemu-installer/main/install.sh | sudo bash -s -- --rust
+```
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/plus-emulator/plusemu-installer/main/install.ps1))) -Rust
+```
+
+`PLUSEMU_BACKEND=rust` does the same. The [website theme](#unattended-installs) question picks the Atom Nuxt theme. It works for servers and for a [local install](#local-install). The releases are built for x86_64 only.
+
+**Switch an installed PHP hotel:**
+```bash
+sudo plusemu-update --rust
+```
+```powershell
+plusemu-update -Rust
+```
+
+It makes a backup first. If a step fails, the hotel goes back to the PHP website. Accounts, rooms and all other data stay. There is no switch back to PHP, and `--rollback` does not go back to before the switch.
+
+**What the installer sets up (Linux)**
+- atom-rust in `/var/www/hotel/atom-rust` as the `atom-rust` systemd service, on `127.0.0.1:8100`. Its settings are in `/var/www/hotel/atom-rust/.env`, readable by root and `www-data` only. Sessions are files in its `storage/` folder, the cache is in memory.
+- Atom Nuxt in `/var/www/hotel/atom-nuxt` as the `atom-nuxt` systemd service, on `127.0.0.1:3100`.
+- Both services start by themselves when the server starts. Your setup guide shows the command that starts everything by hand, for example `sudo systemctl start mariadb nginx php8.5-fpm plusemu atom-rust atom-nuxt`.
+- Atom CMS in headless mode: it builds only the housekeeping, not the website themes. Its scheduler keeps running, so atom-rust runs no scheduler of its own.
+- nginx keeps every hotel route (client, hotel files, camera, avatars, AIR, the game connection, the emulator's `/api/` paths). After them: Atom CMS static files and `/housekeeping` and Livewire go to PHP, `/api/` and `/install` go to atom-rust, `/_nuxt/` comes from disk with a cache of one year, and every other page comes from Atom Nuxt.
+- `plusemu-update` also installs new atom-rust and Atom Nuxt releases, keeps atom-rust's `.env` and sessions, and runs its database migrations.
+- The health check also checks both services, and the nightly backup also saves atom-rust's `.env`.
+
+Windows uses `C:\Hotel\atom-rust` and `C:\Hotel\atom-nuxt` with the `AtomRust` and `AtomNuxt` services.
+
 ## One-command updates
 
 Hotels set up with this installer update the emulator, the client and the hotel files in place, on Linux and on Windows.
@@ -662,6 +697,7 @@ plusemu-update
 - `with-air`: turn on the AIR client, without updating anything. Later updates keep it on (see [Habbo AIR client](#habbo-air-client)).
 - `language <code>`: switch the hotel's language, without updating anything. Later updates keep it (see [Hotel language](#hotel-language)).
 - `themes`: choose the [client looks](#client-themes) again, without updating or downloading anything. Later updates keep the choice.
+- `rust`: switch the website of a PHP hotel to Atom Nuxt and atom-rust, without updating anything else (see [Rust website](#rust-website)).
 - `rollback`: restore the last backup. The database goes back too, so progress since then is lost. The client themes and their settings go back too, and so does the choice of client looks.
 - `assets`: hotel files only, without stopping the emulator. Adds every stock file the hotel lacks and leaves the files it already has as they are. Only the `gamedata` index (clothing, effects, products, texts) is replaced; the previous one is kept in the backups folder as `gamedata-<version>`. Run the full update afterwards when new clothing does not show: the emulator's clothing data comes with it.
 
@@ -699,6 +735,9 @@ sudo plusemu-update --rollback
 
 # Choose the client themes again
 sudo plusemu-update --themes
+
+# Switch the website to Atom Nuxt and atom-rust
+sudo plusemu-update --rust
 ```
 
 ```powershell
@@ -707,6 +746,7 @@ plusemu-update -Yes
 plusemu-update -Assets
 plusemu-update -Rollback
 plusemu-update -Themes
+plusemu-update -Rust
 ```
 
 Log: `/var/log/plusemu-update.log` or `C:\ProgramData\PlusEMU\update.log`. Post it here if something breaks (no passwords).
@@ -788,6 +828,7 @@ To install without questions, set the answers in environment variables:
 | `PLUSEMU_YES=1` | Skip the confirmation question |
 | `PLUSEMU_CLIENT_THEMES` | The [client looks](#client-themes) that players can pick: `all`, or ids separated by commas. `standard` is the built-in look, for example `standard,liquid-glass,cyberpunk`. A list without `standard` turns the standard look off, for example `cyberpunk`. At least one look must stay on: `none` or a list with no ids stops the run with a message and changes nothing. Works for installs, updates and `--themes`. Without it, a run with no terminal keeps the last choice (all looks the first time). |
 | `PLUSEMU_AIR=1` | Set up the [Habbo AIR client](#habbo-air-client) (the same as `--with-air` or `-WithAir`). Once on, it stays on. |
+| `PLUSEMU_BACKEND=rust` | The [Rust website](#rust-website) (the same as `--rust` or `-Rust`). `php` is the default. A saved install keeps its choice; switch a PHP hotel with `plusemu-update --rust`. |
 | `PLUSEMU_LANGUAGE=<code>` | The [hotel language](#hotel-language) (the same as `--language` or `-Language`): `en`, `de`, `nl`, `fr`, `es`, `it`, `fi`, `tr` or `br`. |
 | `PLUSEMU_CLOUDFLARE_TOKEN` | Cloudflare API token for [Connect Cloudflare automatically](#connect-cloudflare-automatically). It is used once and never saved. Without it, `PLUSEMU_YES=1` skips that step. |
 

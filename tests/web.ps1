@@ -84,6 +84,8 @@ try {
     Expect-Config 'system.webServer/proxy|enabled|True'
     Expect-Config 'system.webServer/proxy|xForwardedForHeaderName|X-Forwarded-For'
     Expect-Config 'system.webServer/proxy|includePortInXForwardedFor|False'
+    # Atom Nuxt and atom-rust answer only for the hotel's own host name.
+    Expect-Config 'system.webServer/proxy|preserveHostHeader|True'
     Set-IisSite *> $null
     Expect-Config 'system.webServer/rewrite/allowedServerVariables|.|name=HTTP_X_REAL_IP'
     Expect-Config "$websocket/serverVariables|.|name=HTTP_X_REAL_IP;value={HTTP_CF_CONNECTING_IP}"
