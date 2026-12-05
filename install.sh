@@ -2162,9 +2162,12 @@ rust_website_locations() { # the website part of the hotel's site for the Rust w
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;"
     printf '%s\n' "$RUST_WEBSITE_MARK"
-    for path in assets storage build-housekeeping css/filament js/filament fonts/filament vendor; do
+    for path in storage build-housekeeping css/filament js/filament fonts/filament vendor; do
         printf "    location /%s/ { %stry_files \$uri =404; }\n" "$path" "${conn_limit:+$conn_limit }"
     done
+    # Atom Nuxt ships images under /assets/ too, so a file Atom CMS does not have comes from Nuxt's folder.
+    printf "    location /assets/ { %stry_files \$uri @nuxt_assets; }\n" "${conn_limit:+$conn_limit }"
+    printf "    location @nuxt_assets { root %s; try_files \$uri =404; }\n" "$nuxt"
     cat <<EOF
 
     location /housekeeping {

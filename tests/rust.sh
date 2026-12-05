@@ -286,9 +286,12 @@ for line in '    location /client/ {' '    location = /api/gamedata/furnidata { 
     [ -n "$n" ] && [ "$n" -lt "$website" ] || { echo "the hotel route is missing or after the website: $line"; exit 1; }
 done
 # Static files of Atom CMS, as today.
-for path in assets storage build-housekeeping css/filament js/filament fonts/filament vendor; do
+for path in storage build-housekeeping css/filament js/filament fonts/filament vendor; do
     expect_site "    location /$path/ { limit_conn plusemu_conn 50; try_files \$uri =404; }"
 done
+# Atom Nuxt's own images are under /assets/ too.
+expect_site "    location /assets/ { limit_conn plusemu_conn 50; try_files \$uri @nuxt_assets; }"
+expect_site "    location @nuxt_assets { root $HOTEL_ROOT/atom-nuxt/.output/public; try_files \$uri =404; }"
 # Housekeeping and Livewire go to PHP.
 expect_site '    location /housekeeping {'
 expect_site '    location ~ ^/livewire(-[a-z0-9]+)?/ {'
