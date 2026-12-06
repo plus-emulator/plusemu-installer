@@ -755,20 +755,20 @@ Running the installer again also refreshes the hotel files when a newer pack exi
 
 ### The hotel files pack
 
-Both installers download `hotel-files.tar.gz` from the rolling [`hotel-files` release](https://github.com/plus-emulator/plusemu-installer/releases/tag/hotel-files). The pack is built from the `plusemu-assets` bucket by [`tools/hotel-files.py`](tools/hotel-files.py) and published by the [Hotel files workflow](.github/workflows/hotel-files.yml) (every Monday, or by hand through "Run workflow"). The workflow needs a `CLOUDFLARE_API_TOKEN` repository secret with read access to the bucket.
+Both installers download `hotel-files.tar.gz` from the rolling [`hotel-files` release](https://github.com/plus-emulator/plusemu-installer/releases/tag/hotel-files). The pack is built from the `plusemu-assets` bucket by [`tools/hotel-files.py`](tools/hotel-files.py) and published by the [Hotel files workflow](.github/workflows/hotel-files.yml) (every Monday, or by hand through "Run workflow"). The workflow needs two repository secrets, `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY`. Make them in the Cloudflare dashboard under R2, "Manage API tokens", "Create API token": permission "Object Read only", applied to the `plusemu-assets` bucket only. Such keys can only read files that are already public, so the workflow never holds a token that can change anything.
 
 The pack holds everything the installed client loads from `/hotel-files/`: `assets/` (furniture, figure, effect and pet libraries as `.hab`, images, sounds), `c_images/`, `gamedata/`, `images/`, `sounds/` and `habbicons/`. It leaves out the client build (that comes with the Volt release), CMS screenshots, the `.nitro` copies of the libraries (the client loads `.hab`) and stray editor files. The first 12 characters of the pack's SHA-256 are the version the installers record and compare.
 
-To see what the bucket has that the published pack lacks:
+A Cloudflare API token with R2 read access works too, in `CLOUDFLARE_API_TOKEN` instead of the two keys. To see what the bucket has that the published pack lacks:
 
 ```bash
-CLOUDFLARE_API_TOKEN=... python3 -I tools/hotel-files.py check
+R2_ACCESS_KEY_ID=... R2_SECRET_ACCESS_KEY=... python3 -I tools/hotel-files.py check
 ```
 
 To build and publish by hand:
 
 ```bash
-CLOUDFLARE_API_TOKEN=... python3 -I tools/hotel-files.py build --out dist
+R2_ACCESS_KEY_ID=... R2_SECRET_ACCESS_KEY=... python3 -I tools/hotel-files.py build --out dist
 gh release upload hotel-files dist/hotel-files.tar.gz dist/SHA256SUMS --clobber
 ```
 
