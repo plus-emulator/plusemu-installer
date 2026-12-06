@@ -60,6 +60,14 @@ def api_token():
     return token
 
 
+def credentials():
+    raise NotImplementedError
+
+
+def sign(host, path, query, key_id, secret, now, region='auto'):
+    raise NotImplementedError
+
+
 def list_bucket():
     """Every object in the bucket: key, size, etag, last_modified."""
     token = api_token()
