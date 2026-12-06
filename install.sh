@@ -538,9 +538,21 @@ select_theme() { # sets HOTEL_THEME from PLUSEMU_THEME or the answer, and dusk o
 }
 
 # A saved hotel keeps its website. A PHP hotel switches with plusemu-update --rust, and a Rust hotel never goes back.
-select_backend() { # select_backend [saved choice]: sets BACKEND to php or rust from --rust, PLUSEMU_BACKEND or the saved choice
-    local saved=${1:-}
-    BACKEND=${BACKEND_OPTION:-${PLUSEMU_BACKEND:-${saved:-php}}}
+select_backend() { # select_backend [saved choice]: sets BACKEND to php or rust from --rust, PLUSEMU_BACKEND, the saved choice or the answer
+    local saved=${1:-} choice
+    BACKEND=${BACKEND_OPTION:-${PLUSEMU_BACKEND:-$saved}}
+    if [ -z "$BACKEND" ] && [ "${ARCH:-x64}" = x64 ]; then
+        say "  Website: 1) PHP (Atom CMS)  2) Rust (Atom Nuxt and atom-rust, with their source code to change)."
+        while [ -z "$BACKEND" ]; do
+            ask choice "Website (1 or 2)" "1"
+            case $choice in
+                1 | php) BACKEND=php ;;
+                2 | rust) BACKEND=rust ;;
+                *) say "  ${yellow}Type 1 or 2.${reset}" ;;
+            esac
+        done
+    fi
+    BACKEND=${BACKEND:-php}
     case $BACKEND in
         php | rust) ;;
         *) die "PLUSEMU_BACKEND must be php (the Atom CMS website) or rust (the Atom Nuxt and atom-rust website)." ;;
@@ -1792,6 +1804,27 @@ install_rust_website() { # a new install, or a rerun that keeps the installed re
     fi
     start_atom_services
     ok "The website runs on Atom Nuxt $ATOM_NUXT and atom-rust $ATOM_RUST (services atom-nuxt and atom-rust)"
+    get_website_source
+}
+
+# The owner's copy to change: cloned once, then later runs and updates never touch it.
+get_website_source() { # the source code of atom-rust and Atom Nuxt at the installed releases, in $HOTEL_ROOT/source
+    local root=$HOTEL_ROOT/source name repo version dir owner
+    owner=$(sudo_user)
+    mkdir -p "$root"
+    for name in atom-rust atom-nuxt; do
+        dir=$root/$name
+        if [ -d "$dir/.git" ]; then continue; fi
+        if [ "$name" = atom-rust ]; then repo=$ATOM_RUST_REPO version=${ATOM_RUST:-}; else repo=$ATOM_NUXT_REPO version=${ATOM_NUXT:-}; fi
+        rm -rf "$dir.new"
+        if git clone -q ${version:+--branch "$version"} "https://github.com/$repo.git" "$dir.new" && mv "$dir.new" "$dir"; then
+            if [ -n "$owner" ]; then chown "$owner:" "$root" && chown -R "$owner:" "$dir"; fi
+            continue
+        fi
+        rm -rf "$dir.new"
+        say "      ${yellow}Could not download the $name source code. Get it later with: git clone ${version:+--branch $version }https://github.com/$repo.git $dir${reset}"
+    done
+    if [ -d "$root/atom-rust/.git" ] && [ -d "$root/atom-nuxt/.git" ]; then ok "Your copy of the source code is in $root. How to build and use it: see \"Change the Rust website\" in the installer README"; fi
 }
 
 cloudflare_ranges() { # Cloudflare's published address ranges, one per line; fails unless both lists download and parse
@@ -4562,6 +4595,7 @@ switch_to_rust() { # --rust on an installed PHP hotel: the website moves to Atom
     ATOM_RUST=$latest_rust ATOM_NUXT=$latest_nuxt
     save_state
     save_versions
+    get_website_source
     remove_website_builds
     prune_snapshots
     refresh_installed_hotel
@@ -4850,7 +4884,10 @@ update_main() {
         if air_check; then ok "The AIR client works"; else say "      ${yellow}The AIR client does not work yet: $AIR_ERROR See: journalctl -u plusemu -n 100${reset}"; fi
     fi
     EMULATOR_VERSION=$latest_emulator CLIENT_VERSION=$latest_client
-    if rust_on; then ATOM_RUST=$latest_rust ATOM_NUXT=$latest_nuxt; fi
+    if rust_on; then
+        ATOM_RUST=$latest_rust ATOM_NUXT=$latest_nuxt
+        get_website_source
+    fi
     if [ "$update_assets" = 1 ]; then ASSETS_VERSION=$latest_assets; fi
     save_versions
     prune_snapshots

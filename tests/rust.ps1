@@ -50,6 +50,10 @@ try {
         $script:Calls.Add("$args")
         $exe = Split-Path $args[0] -Leaf
         if ($exe -eq 'atom-rust.exe' -and $script:MigrationFails) { throw 'The migration failed' }
+        if ($exe -eq 'git' -and $args[1] -eq 'clone') {
+            if ($script:CloneFails) { throw 'git clone failed' }
+            New-Item -ItemType Directory -Force -Path (Join-Path $args[-1] '.git') | Out-Null
+        }
         if ($exe -eq 'shawl.exe' -and $args[1] -eq 'add') { $script:Services[$args[3]] = [pscustomobject]@{ Name = $args[3]; Status = 'Stopped'; StartType = 'Manual' } }
         if ($exe -eq 'sc.exe' -and $args[1] -eq 'config') { $script:Services[$args[2]].StartType = 'Automatic' }
         if ($exe -eq 'sc.exe' -and $args[1] -eq 'delete') { $script:Services.Remove($args[2]) }
@@ -131,7 +135,9 @@ try {
     # ---------------------------------------------------------------- the choice
 
     $Rust = $false
-    Assert ((Resolve-Backend) -eq 'php') 'A new hotel gets the PHP website unless asked'
+    $env:PLUSEMU_YES = '1'
+    Assert ((Resolve-Backend 6> $null) -eq 'php') 'An unattended new hotel gets the PHP website unless asked'
+    Remove-Item Env:\PLUSEMU_YES
     $Rust = $true
     Assert ((Resolve-Backend) -eq 'rust') '-Rust picks the Rust website'
     $Rust = $false
@@ -149,6 +155,26 @@ try {
     $Rust = $true
     Assert-Throws { Resolve-Backend 'php' } 'plusemu-update -Rust'
     $Rust = $false
+    # A new install asks which website to use when no option chose it. The default answer is PHP.
+    function Ask($Question, $Default) { $script:Asked += $Question; if ($script:Answer) { return $script:Answer } else { return $Default } }
+    $script:Asked = @(); $script:Answer = '2'
+    Assert ((Resolve-Backend 6> $null) -eq 'rust') 'Answer 2 did not pick the Rust website'
+    Assert ($script:Asked.Count -eq 1) 'The website question was not asked once'
+    $script:Answer = '1'
+    Assert ((Resolve-Backend 6> $null) -eq 'php') 'Answer 1 did not pick the PHP website'
+    $script:Answer = ''
+    Assert ((Resolve-Backend 6> $null) -eq 'php') 'The default answer is not the PHP website'
+    # The options and a saved hotel still choose without a question.
+    $script:Asked = @(); $script:Answer = '2'
+    $Rust = $true
+    Assert ((Resolve-Backend) -eq 'rust') '-Rust did not pick the Rust website'
+    $Rust = $false
+    $env:PLUSEMU_BACKEND = 'php'
+    Assert ((Resolve-Backend) -eq 'php') 'PLUSEMU_BACKEND=php did not pick the PHP website'
+    Remove-Item Env:\PLUSEMU_BACKEND
+    Assert ((Resolve-Backend 'php') -eq 'php') 'A saved PHP hotel changed its website'
+    Assert ($script:Asked.Count -eq 0) 'The website question was asked although the choice was made'
+    Remove-Item Function:\Ask
 
     # Housekeeping cannot switch the theme of the Rust website.
     function Ask { return '2' }
@@ -327,11 +353,31 @@ try {
     Assert ((Get-Content (Join-Path $HotelRoot 'atom-rust/atom-rust.exe')) -eq 'atom-rust v0.1.0') 'A rerun replaced the installed atom-rust'
     Assert (@(Get-Content $rustEnv) -contains 'SESSION_DRIVER="file"') 'A rerun did not write the settings again'
     # A new install gets the newest releases and starts them.
-    Remove-Item (Join-Path $HotelRoot 'atom-rust'), (Join-Path $HotelRoot 'atom-nuxt') -Recurse -Force
+    Remove-Item (Join-Path $HotelRoot 'atom-rust'), (Join-Path $HotelRoot 'atom-nuxt'), (Join-Path $HotelRoot 'source') -Recurse -Force
     $script:Services.Clear()
+    $script:Calls.Clear()
     Install-RustWebsite *> $null
     Assert ((Get-Content (Join-Path $HotelRoot 'atom-nuxt/.output/server/index.mjs')) -eq 'nuxt v0.2.0') 'A new install did not get the newest Atom Nuxt'
     Assert ($script:Services.AtomRust.Status -eq 'Running' -and $script:Services.AtomNuxt.Status -eq 'Running') 'A new install did not start the services'
+    # The owner gets the source code of both, at the installed releases, to change it.
+    $source = Join-Path $HotelRoot 'source'
+    foreach ($name in 'atom-rust', 'atom-nuxt') { Assert (Test-Path (Join-Path (Join-Path $source $name) '.git')) "The $name source code is missing" }
+    Assert (@($script:Calls -match '^git clone -q --branch v0\.2\.0 https://github\.com/atom-projects/atom-rust\.git ').Count -eq 1) "The atom-rust source is not the installed release: $($script:Calls -match '^git')"
+    Assert (@($script:Calls -match '^git clone -q --branch v0\.2\.0 https://github\.com/atom-projects/atom-nuxt\.git ').Count -eq 1) "The Atom Nuxt source is not the installed release: $($script:Calls -match '^git')"
+    Assert (-not (Test-Path (Join-Path $source 'atom-rust.new'))) 'A partial source download stayed'
+    # A rerun keeps the owner's source code as it is.
+    Set-Content (Join-Path $source 'atom-rust/mine') 'my change'
+    $script:Calls.Clear()
+    Install-RustWebsite *> $null
+    Assert (Test-Path (Join-Path $source 'atom-rust/mine')) "A rerun changed the owner's source code"
+    Assert (@($script:Calls -match '^git').Count -eq 0) 'A rerun downloaded the source code again'
+    # Without the source code the hotel still works; the owner gets the command to download it.
+    Remove-Item $source -Recurse -Force
+    $script:CloneFails = $true
+    $output = Install-RustWebsite 6>&1 | Out-String
+    $script:CloneFails = $false
+    Assert (-not (Test-Path (Join-Path $source 'atom-rust'))) 'A failed download left a source folder'
+    Assert ($output.Contains('git clone --branch v0.2.0 https://github.com/atom-projects/atom-rust.git')) "The owner did not get the download command: $output"
 
     # ---------------------------------------------------------------- the guide and the health check
 
