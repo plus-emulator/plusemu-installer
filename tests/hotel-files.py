@@ -77,6 +77,14 @@ class HotelFilesListingTest(unittest.TestCase):
         self.assertIn('Credential=key-id/', sent)
         self.assertNotIn('key-secret', sent)
 
+    def test_a_truncated_page_without_a_next_token_stops_the_run(self):
+        broken = page([('gamedata/FigureMap.json', 99, 'c0ff', '2026-11-21T20:29:10.951Z')]).replace(
+            b'<IsTruncated>false</IsTruncated>', b'<IsTruncated>true</IsTruncated>')
+        with mock.patch.dict(os.environ, R2_KEYS), \
+                mock.patch.object(tool.urllib.request, 'urlopen', lambda request, timeout=None: io.BytesIO(broken)), \
+                self.assertRaises(SystemExit):
+            tool.list_bucket()
+
     def test_without_credentials_the_error_names_the_secrets(self):
         with mock.patch.dict(os.environ, NO_CREDENTIALS), self.assertRaises(SystemExit) as stop:
             tool.list_bucket()
