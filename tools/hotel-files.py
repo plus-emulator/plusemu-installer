@@ -119,9 +119,11 @@ def list_bucket():
                             'size': int(item.findtext('s3:Size', namespaces=names)),
                             'etag': item.findtext('s3:ETag', namespaces=names),
                             'last_modified': item.findtext('s3:LastModified', namespaces=names)})
-        cursor = result.findtext('s3:NextContinuationToken', namespaces=names)
-        if result.findtext('s3:IsTruncated', namespaces=names) != 'true' or not cursor:
+        if result.findtext('s3:IsTruncated', namespaces=names) != 'true':
             break
+        cursor = result.findtext('s3:NextContinuationToken', namespaces=names)
+        if not cursor:
+            sys.exit('Listing the bucket failed: a page says more follow but gives no continuation token.')
     return objects
 
 
