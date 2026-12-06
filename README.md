@@ -52,6 +52,8 @@ The installer asks these questions. Press Enter to accept a suggested answer:
 6. A Discord webhook URL for health alerts (optional, press Enter to skip). See [Health check and Discord alerts](#health-check-and-discord-alerts).
 7. Only with the advanced guide on Linux: whether to install CrowdSec (default no). See [CrowdSec](#crowdsec-advanced-guide-linux).
 
+Before these questions, a new install asks which website to use: `1` PHP (Atom CMS, the default) or `2` Rust (Atom Nuxt and atom-rust, see [Rust website](#rust-website)). Then it asks for the website theme.
+
 After you confirm, the installer runs on its own in about 10 minutes. A [local install](#local-install) asks only questions 3 to 5.
 
 To let players also use Habbo's AIR desktop client, add `--with-air` (Linux) or `-WithAir` (Windows). See [Habbo AIR client](#habbo-air-client).
@@ -78,7 +80,7 @@ Remove-Item Env:\PLUSEMU_LOCAL
 
 With a downloaded script: `.\install.ps1 -Local`.
 
-The installer asks three questions. Press Enter to accept the suggested answer: the hotel name (`PlusEMU`), the admin username (`admin`) and the admin email (`admin@localhost.test`).
+The installer asks which website to use (PHP or Rust) and the website theme, then three questions. Press Enter to accept the suggested answer: the hotel name (`PlusEMU`), the admin username (`admin`) and the admin email (`admin@localhost.test`).
 
 Before it installs anything, it checks the ports the hotel needs: 80 (website), 3306 (MariaDB), 2096 (game), 8080 (emulator API) and 30001 (RCON). When another program uses one of them, the installer names the port and the program, stops and keeps no settings. Stop that program, for example another web server or database, and run the installer again. The hotel's own programs may use these ports, so a rerun works.
 
@@ -619,7 +621,7 @@ python3 tools/language-pack.py build --language de --source <folder with externa
 
 ## Rust website
 
-By default the website is Atom CMS (PHP). With `--rust` the website is Atom Nuxt (the pages) with atom-rust (the API) instead. Atom CMS stays for housekeeping only, at `/housekeeping`. All three use the same database and the same `APP_KEY`, so accounts and two-factor logins work on both.
+A new install asks which website to use: `1` PHP (Atom CMS, the default) or `2` Rust. The Rust website is Atom Nuxt (the pages) with atom-rust (the API). `--rust` picks Rust without the question. Atom CMS stays for housekeeping only, at `/housekeeping`. All three use the same database and the same `APP_KEY`, so accounts and two-factor logins work on both.
 
 **New install:**
 ```bash
@@ -629,7 +631,7 @@ curl -fsSL https://raw.githubusercontent.com/plus-emulator/plusemu-installer/mai
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/plus-emulator/plusemu-installer/main/install.ps1))) -Rust
 ```
 
-`PLUSEMU_BACKEND=rust` does the same. The [website theme](#unattended-installs) question picks the Atom Nuxt theme. It works for servers and for a [local install](#local-install). The releases are built for x86_64 only.
+`PLUSEMU_BACKEND=rust` does the same, and `PLUSEMU_BACKEND=php` picks PHP without the question. The [website theme](#unattended-installs) question picks the Atom Nuxt theme. It works for servers and for a [local install](#local-install). The releases are built for x86_64 only.
 
 **Switch an installed PHP hotel:**
 ```bash
@@ -649,8 +651,49 @@ It makes a backup first. If a step fails, the hotel goes back to the PHP website
 - nginx keeps every hotel route (client, hotel files, camera, avatars, AIR, the game connection, the emulator's `/api/` paths). After them: Atom CMS static files and `/housekeeping` and Livewire go to PHP, `/api/` and `/install` go to atom-rust, `/_nuxt/` comes from disk with a cache of one year, and every other page comes from Atom Nuxt.
 - `plusemu-update` also installs new atom-rust and Atom Nuxt releases, keeps atom-rust's `.env` and sessions, and runs its database migrations.
 - The health check also checks both services, and the nightly backup also saves atom-rust's `.env`.
+- Your own copy of the source code of both, at the installed releases, in `/var/www/hotel/source/atom-rust` and `/var/www/hotel/source/atom-nuxt`. It belongs to the account that ran `sudo`. See [Change the Rust website](#change-the-rust-website).
 
-Windows uses `C:\Hotel\atom-rust` and `C:\Hotel\atom-nuxt` with the `AtomRust` and `AtomNuxt` services.
+Windows uses `C:\Hotel\atom-rust`, `C:\Hotel\atom-nuxt` and `C:\Hotel\source` with the `AtomRust` and `AtomNuxt` services.
+
+### Change the Rust website
+
+The installer runs ready-built releases. To change the website, edit your copy of the source code, build it, and put the result in place of the release. Each copy is a Git checkout of the installed release. Make a branch for your changes first, for example `git switch -c my-hotel`.
+
+**atom-rust** needs Rust ([rustup.rs](https://rustup.rs)) to build:
+
+```bash
+cd /var/www/hotel/source/atom-rust
+cargo build --release
+sudo systemctl stop atom-rust
+sudo cp target/release/atom-rust /var/www/hotel/atom-rust/atom-rust
+sudo -u www-data env -C /var/www/hotel/atom-rust ./atom-rust migrate --force   # only when you added a migration
+sudo systemctl start atom-rust
+```
+
+When you changed the setup page, also copy it: `sudo cp -r public/. /var/www/hotel/atom-rust/public/`.
+
+**Atom Nuxt** uses the Node.js that the installer already installed. Build your theme with `build:atom`, `build:dusk` or `build:official`:
+
+```bash
+cd /var/www/hotel/source/atom-nuxt
+npm ci
+npm run build:dusk
+sudo systemctl stop atom-nuxt
+sudo rm -rf /var/www/hotel/atom-nuxt/.output
+sudo cp -r .output /var/www/hotel/atom-nuxt/.output
+sudo systemctl start atom-nuxt
+```
+
+On Windows, build in `C:\Hotel\source\atom-rust` and `C:\Hotel\source\atom-nuxt` the same way. Stop the `AtomRust` or `AtomNuxt` service, copy `target\release\atom-rust.exe` to `C:\Hotel\atom-rust\` or `.output` to `C:\Hotel\atom-nuxt\`, then start the service again.
+
+**Updates:** `plusemu-update` puts new releases in place of your builds. The installer never changes your copy of the source code. To keep your changes after an update, commit them, get the new release in your copy, and build again:
+
+```bash
+git fetch --tags
+git rebase v1.2.0   # the new release; plusemu-update --check shows it
+```
+
+Then build and copy again as above. The installer downloads the source code only once. A Rust hotel from installer 2.8.0 gets it with its next `plusemu-update`.
 
 ## One-command updates
 
@@ -828,7 +871,7 @@ To install without questions, set the answers in environment variables:
 | `PLUSEMU_YES=1` | Skip the confirmation question |
 | `PLUSEMU_CLIENT_THEMES` | The [client looks](#client-themes) that players can pick: `all`, or ids separated by commas. `standard` is the built-in look, for example `standard,liquid-glass,cyberpunk`. A list without `standard` turns the standard look off, for example `cyberpunk`. At least one look must stay on: `none` or a list with no ids stops the run with a message and changes nothing. Works for installs, updates and `--themes`. Without it, a run with no terminal keeps the last choice (all looks the first time). |
 | `PLUSEMU_AIR=1` | Set up the [Habbo AIR client](#habbo-air-client) (the same as `--with-air` or `-WithAir`). Once on, it stays on. |
-| `PLUSEMU_BACKEND=rust` | The [Rust website](#rust-website) (the same as `--rust` or `-Rust`). `php` is the default. A saved install keeps its choice; switch a PHP hotel with `plusemu-update --rust`. |
+| `PLUSEMU_BACKEND=rust` | The [Rust website](#rust-website) (the same as `--rust` or `-Rust`). `php` picks the PHP website. Without it, a new install asks, and an unattended run takes `php`. A saved install keeps its choice; switch a PHP hotel with `plusemu-update --rust`. |
 | `PLUSEMU_LANGUAGE=<code>` | The [hotel language](#hotel-language) (the same as `--language` or `-Language`): `en`, `de`, `nl`, `fr`, `es`, `it`, `fi`, `tr` or `br`. |
 | `PLUSEMU_CLOUDFLARE_TOKEN` | Cloudflare API token for [Connect Cloudflare automatically](#connect-cloudflare-automatically). It is used once and never saved. Without it, `PLUSEMU_YES=1` skips that step. |
 
