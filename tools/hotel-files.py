@@ -10,13 +10,17 @@ libraries (the client loads .hab) and stray editor files.
     python3 tools/hotel-files.py list objects.json      # only the bucket listing
     python3 tools/hotel-files.py check                  # compare the bucket with the published pack
 
-Listing the bucket needs a Cloudflare API token with R2 read access in CLOUDFLARE_API_TOKEN (or
-in the file named by CLOUDFLARE_API_TOKEN_FILE). Downloads use the public CDN and need no token.
+Listing the bucket needs R2 keys that may read it: R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY (an
+R2 API token with "Object Read only" on this bucket), or a Cloudflare API token with R2 read access in
+CLOUDFLARE_API_TOKEN (or in the file named by CLOUDFLARE_API_TOKEN_FILE). Downloads use the public
+CDN and need no keys.
 """
 import argparse
 import concurrent.futures
+import datetime
 import gzip
 import hashlib
+import hmac
 import io
 import json
 import os
@@ -28,9 +32,11 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ElementTree
 
 ACCOUNT = '3fdff0e3dfbd383625477d7bfd7e5b7d'
 BUCKET = 'plusemu-assets'
+S3_HOST = f'{ACCOUNT}.r2.cloudflarestorage.com'
 CDN = 'https://assets.plusemu.dev/'
 PUBLISHED = 'https://github.com/plus-emulator/plusemu-installer/releases/download/hotel-files/'
 PACK = 'hotel-files.tar.gz'
@@ -51,34 +57,73 @@ def wanted(key):
     return not key.endswith(EXCLUDE_SUFFIXES) and name not in EXCLUDE_NAMES
 
 
-def api_token():
+def credentials():
+    """R2 keys (key id, secret) from R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY, or made from a Cloudflare API token."""
+    key_id, secret = os.environ.get('R2_ACCESS_KEY_ID'), os.environ.get('R2_SECRET_ACCESS_KEY')
+    if key_id and secret:
+        return key_id, secret
     token = os.environ.get('CLOUDFLARE_API_TOKEN')
     if not token and os.environ.get('CLOUDFLARE_API_TOKEN_FILE'):
         token = pathlib.Path(os.environ['CLOUDFLARE_API_TOKEN_FILE']).read_text().strip()
     if not token:
-        sys.exit('Set CLOUDFLARE_API_TOKEN (or CLOUDFLARE_API_TOKEN_FILE) to list the bucket.')
-    return token
+        sys.exit('Set R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY (or CLOUDFLARE_API_TOKEN) to list the bucket.')
+    # R2 accepts an API token as S3 keys: the token id and the SHA-256 of the token value.
+    request = urllib.request.Request('https://api.cloudflare.com/client/v4/user/tokens/verify',
+                                     headers={'Authorization': 'Bearer ' + token})
+    with urllib.request.urlopen(request, timeout=60) as response:
+        data = json.load(response)
+    if not data.get('success'):
+        sys.exit(f'The Cloudflare API token was refused: {data.get("errors")}')
+    return data['result']['id'], hashlib.sha256(token.encode()).hexdigest()
+
+
+def sign(host, path, query, key_id, secret, now, region='auto'):
+    """The query string and headers of a signed S3 GET request (AWS Signature Version 4)."""
+    stamp = now.strftime('%Y%m%dT%H%M%SZ')
+    day = stamp[:8]
+    query_string = '&'.join(f"{urllib.parse.quote(str(k), safe='-_.~')}={urllib.parse.quote(str(v), safe='-_.~')}"
+                            for k, v in sorted(query.items()))
+    empty = hashlib.sha256(b'').hexdigest()
+    headers = {'host': host, 'x-amz-content-sha256': empty, 'x-amz-date': stamp}
+    signed = ';'.join(sorted(headers))
+    canonical = '\n'.join(['GET', path, query_string, ''.join(f'{k}:{headers[k]}\n' for k in sorted(headers)), signed, empty])
+    scope = f'{day}/{region}/s3/aws4_request'
+    to_sign = f'AWS4-HMAC-SHA256\n{stamp}\n{scope}\n{hashlib.sha256(canonical.encode()).hexdigest()}'
+    key = ('AWS4' + secret).encode()
+    for part in (day, region, 's3', 'aws4_request'):
+        key = hmac.new(key, part.encode(), hashlib.sha256).digest()
+    signature = hmac.new(key, to_sign.encode(), hashlib.sha256).hexdigest()
+    headers['authorization'] = f'AWS4-HMAC-SHA256 Credential={key_id}/{scope}, SignedHeaders={signed}, Signature={signature}'
+    return query_string, headers
 
 
 def list_bucket():
     """Every object in the bucket: key, size, etag, last_modified."""
-    token = api_token()
-    base = f'https://api.cloudflare.com/client/v4/accounts/{ACCOUNT}/r2/buckets/{BUCKET}/objects'
+    key_id, secret = credentials()
+    path = '/' + BUCKET
+    names = {'s3': 'http://s3.amazonaws.com/doc/2006-03-01/'}
     objects, cursor = [], None
     while True:
-        query = {'per_page': 1000}
+        query = {'list-type': 2, 'max-keys': 1000}
         if cursor:
-            query['cursor'] = cursor
-        request = urllib.request.Request(base + '?' + urllib.parse.urlencode(query),
-                                         headers={'Authorization': 'Bearer ' + token})
-        with urllib.request.urlopen(request, timeout=60) as response:
-            data = json.load(response)
-        if not data.get('success'):
-            sys.exit(f'Listing the bucket failed: {data.get("errors")}')
-        objects.extend(data['result'])
-        cursor = (data.get('result_info') or {}).get('cursor')
-        if not cursor or not data['result']:
+            query['continuation-token'] = cursor
+        query_string, headers = sign(S3_HOST, path, query, key_id, secret, datetime.datetime.now(datetime.timezone.utc))
+        request = urllib.request.Request(f'https://{S3_HOST}{path}?{query_string}', headers=headers)
+        try:
+            with urllib.request.urlopen(request, timeout=60) as response:
+                result = ElementTree.fromstring(response.read())
+        except urllib.error.HTTPError as error:
+            sys.exit(f'Listing the bucket failed: HTTP {error.code} {error.read()[:300]!r}')
+        for item in result.findall('s3:Contents', names):
+            objects.append({'key': item.findtext('s3:Key', namespaces=names),
+                            'size': int(item.findtext('s3:Size', namespaces=names)),
+                            'etag': item.findtext('s3:ETag', namespaces=names),
+                            'last_modified': item.findtext('s3:LastModified', namespaces=names)})
+        if result.findtext('s3:IsTruncated', namespaces=names) != 'true':
             break
+        cursor = result.findtext('s3:NextContinuationToken', namespaces=names)
+        if not cursor:
+            sys.exit('Listing the bucket failed: a page says more follow but gives no continuation token.')
     return objects
 
 
