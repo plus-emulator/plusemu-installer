@@ -736,8 +736,16 @@ function Resolve-Local($Saved = $null) {
 
 # A saved hotel keeps its website. A PHP hotel switches with plusemu-update -Rust, and a Rust hotel never goes back.
 function Resolve-Backend($Saved = '') {
-    $default = if ($Saved) { $Saved } else { 'php' }
-    $choice = if ($Rust) { 'rust' } else { (Get-Setting 'PLUSEMU_BACKEND' $default).ToLowerInvariant() }
+    $choice = if ($Rust) { 'rust' } else { "$(Get-Setting 'PLUSEMU_BACKEND' "$Saved")".ToLowerInvariant() }
+    if (-not $choice) {
+        Write-Host '  Website: 1) PHP (Atom CMS)  2) Rust (Atom Nuxt and atom-rust, with their source code to change).'
+        while (-not $choice) {
+            $answer = "$(Ask 'Website (1 or 2)' '1')".ToLowerInvariant()
+            if ($answer -in '1', 'php') { $choice = 'php' }
+            elseif ($answer -in '2', 'rust') { $choice = 'rust' }
+            else { Write-Host '  Type 1 or 2.' -ForegroundColor Yellow }
+        }
+    }
     if ($choice -notin 'php', 'rust') { throw 'PLUSEMU_BACKEND must be php (the Atom CMS website) or rust (the Atom Nuxt and atom-rust website).' }
     if ($Saved -and $choice -ne $Saved) {
         if ($Saved -eq 'rust') { throw 'This hotel has the Rust website, and the installer cannot switch it back to PHP. Nothing was changed.' }
@@ -1699,6 +1707,29 @@ function Install-RustWebsite {
     }
     Start-AtomServices
     Ok "The website runs on Atom Nuxt $($script:Versions.AtomNuxt) and atom-rust $($script:Versions.AtomRust) (services AtomNuxt and AtomRust)"
+    Get-WebsiteSource
+}
+
+# The owner's copy to change: cloned once, then later runs and updates never touch it.
+function Get-WebsiteSource {
+    $root = Join-Path $HotelRoot 'source'
+    New-Item -ItemType Directory -Force -Path $root | Out-Null
+    foreach ($item in @(@('atom-rust', $AtomRustRepo, $script:Versions.AtomRust), @('atom-nuxt', $AtomNuxtRepo, $script:Versions.AtomNuxt))) {
+        $name, $repo, $version = $item
+        $dir = Join-Path $root $name
+        if (Test-Path (Join-Path $dir '.git')) { continue }
+        $new = "$dir.new"
+        if (Test-Path $new) { Remove-Item $new -Recurse -Force }
+        $branch = if ($version) { @('--branch', $version) } else { @() }
+        try {
+            Run git clone -q @branch "https://github.com/$repo.git" $new
+            Move-Item $new $dir
+        } catch {
+            if (Test-Path $new) { Remove-Item $new -Recurse -Force }
+            Say "      Could not download the $name source code. Get it later with: git clone $(if ($version) { "--branch $version " })https://github.com/$repo.git $dir" 'Yellow'
+        }
+    }
+    if ((Test-Path (Join-Path $root 'atom-rust\.git')) -and (Test-Path (Join-Path $root 'atom-nuxt\.git'))) { Ok "Your copy of the source code is in $root. How to build and use it: see `"Change the Rust website`" in the installer README" }
 }
 
 # Camera photos and room thumbnails, written by the emulator, at /camera/. Only PNG files are served.
@@ -4088,6 +4119,7 @@ function Update-Hotel([switch]$Check) {
     $script:Versions.AtomRust = $latestRust
     $script:Versions.AtomNuxt = $latestNuxt
     Save-Versions
+    if (Test-RustBackend) { Get-WebsiteSource }
     Remove-OldSnapshots
     Write-UpdateCommand
     if (Test-Path $BackupScript) { Write-BackupScript }
@@ -4158,6 +4190,7 @@ function Switch-ToRust {
     $script:Versions.AtomNuxt = $latestNuxt
     Save-State
     Save-Versions
+    Get-WebsiteSource
     Remove-WebsiteBuilds
     Remove-OldSnapshots
     Set-LogCleanup

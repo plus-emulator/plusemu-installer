@@ -59,6 +59,13 @@ runuser() {
     printf 'runuser %s\n' "$*" >> "$CALLS"
     if [[ $* == *migrate* ]]; then [ "$MIGRATE" = ok ]; fi
 }
+git() { # records the call; a clone makes an empty checkout unless GIT_CLONE=failed
+    printf 'git %s\n' "$*" >> "$CALLS"
+    if [ "${1:-}" = clone ]; then
+        [ "${GIT_CLONE:-ok}" = ok ] || return 128
+        mkdir -p "${*: -1}/.git"
+    fi
+}
 port_answers() { return 0; }
 run_health_check() { echo run_health_check >> "$CALLS"; }
 configure_firewall() { :; }
@@ -183,6 +190,27 @@ rm "$STATE_FILE"
 : > "$TEST_DIR/terminal"
 (server_answers; ARCH=arm64 PLUSEMU_BACKEND=rust fails ask_questions)
 expect_no_terminal 'Website themes'
+# A new install asks which website to use when no option chose it. Without an answer it is PHP.
+answer=$TEST_DIR/answer
+chosen() { (TTY=$answer; select_backend "$@" > /dev/null; printf '%s' "$BACKEND"); }
+printf '2\n' > "$answer"
+: > "$TEST_DIR/terminal"
+[ "$(chosen)" = rust ]
+expect_terminal '1) PHP'
+expect_terminal '2) Rust'
+printf '1\n' > "$answer"
+[ "$(chosen)" = php ]
+: > "$answer"
+[ "$(chosen)" = php ]
+# The options still choose without a question.
+printf '2\n' > "$answer"
+: > "$TEST_DIR/terminal"
+[ "$(PLUSEMU_BACKEND=php chosen)" = php ]
+[ "$(BACKEND_OPTION=rust chosen)" = rust ]
+# A saved hotel and a server that is not x86_64 are never asked.
+[ "$(chosen php)" = php ]
+[ "$(ARCH=arm64 chosen)" = php ]
+expect_no_terminal '2) Rust'
 
 # ---------------------------------------------------------------- the atom-rust settings
 
@@ -397,7 +425,8 @@ expect_call 'systemctl restart atom-rust atom-nuxt'
 mkdir -p "$cms/node_modules"
 : > "$CALLS"
 BACKEND=rust HOTEL_THEME=official ATOM_RUST='' ATOM_NUXT='' EMULATOR_VERSION=v1 CLIENT_VERSION=c1 ASSETS_VERSION=pack
-install_rust_website
+: > "$TEST_DIR/terminal"
+SUDO_USER=owner install_rust_website
 [ -x "$HOTEL_ROOT/atom-rust/atom-rust" ] && [ -f "$HOTEL_ROOT/atom-rust/public/install/index.html" ]
 expect_env "$HOTEL_ROOT/atom-rust/.env" 'SESSION_DRIVER="file"'
 [ "$(cat "$HOTEL_ROOT/atom-nuxt/.output/server/index.mjs")" = 'nuxt v1.0.0 official' ]
@@ -405,6 +434,15 @@ grep -qx "ATOM_RUST='v1.0.0'" "$VERSIONS_FILE" && grep -qx "ATOM_NUXT='v1.0.0'" 
 expect_call "runuser -u www-data -- env -C $HOTEL_ROOT/atom-rust ./atom-rust migrate --force"
 expect_call 'systemctl restart atom-rust atom-nuxt'
 [ ! -e "$HOTEL_ROOT/atom-rust.new" ] && [ ! -e "$HOTEL_ROOT/atom-nuxt.new" ]
+# The owner gets the source code of both, at the installed releases, to change it.
+expect_call "git clone -q --branch v1.0.0 https://github.com/atom-projects/atom-rust.git $HOTEL_ROOT/source/atom-rust.new"
+expect_call "git clone -q --branch v1.0.0 https://github.com/atom-projects/atom-nuxt.git $HOTEL_ROOT/source/atom-nuxt.new"
+[ -d "$HOTEL_ROOT/source/atom-rust/.git" ] && [ -d "$HOTEL_ROOT/source/atom-nuxt/.git" ]
+[ ! -e "$HOTEL_ROOT/source/atom-rust.new" ]
+expect_call "chown -R owner: $HOTEL_ROOT/source/atom-rust"
+expect_call "chown -R owner: $HOTEL_ROOT/source/atom-nuxt"
+expect_terminal "$HOTEL_ROOT/source"
+printf 'my change\n' > "$HOTEL_ROOT/source/atom-rust/mine"
 # A rerun keeps the installed releases and their settings, and writes the hotel's settings again.
 printf 'MAIL_MAILER="smtp"\n' >> "$HOTEL_ROOT/atom-rust/.env"
 mv "$RELEASES" "$TEST_DIR/releases-away"
@@ -414,6 +452,15 @@ mv "$TEST_DIR/releases-away" "$RELEASES"
 expect_env "$HOTEL_ROOT/atom-rust/.env" 'MAIL_MAILER="smtp"'
 expect_call 'migrate --force'
 expect_call 'systemctl restart atom-rust atom-nuxt'
+# The owner's source code stays as it is.
+[ -f "$HOTEL_ROOT/source/atom-rust/mine" ]
+expect_no_call '^git |^chown .*/source'
+# Without the source code the hotel still works; the owner gets the command to download it.
+rm -rf "$HOTEL_ROOT/source"
+: > "$TEST_DIR/terminal"
+GIT_CLONE=failed install_rust_website
+[ ! -e "$HOTEL_ROOT/source/atom-rust" ] && [ ! -e "$HOTEL_ROOT/source/atom-rust.new" ]
+expect_terminal 'git clone --branch v1.0.0 https://github.com/atom-projects/atom-rust.git'
 
 # ---------------------------------------------------------------- the guide, the summary, the health check and the backup
 
@@ -548,8 +595,10 @@ NGINX_TEST=ok
 # The switch.
 : > "$CALLS"
 : > "$TEST_DIR/terminal"
+rm -rf "$HOTEL_ROOT/source"
 run_update --rust --yes
 [ "$(state BACKEND)" = rust ]
+[ -d "$HOTEL_ROOT/source/atom-rust/.git" ] && [ -d "$HOTEL_ROOT/source/atom-nuxt/.git" ]
 grep -qx "ATOM_RUST='v1.0.0'" "$VERSIONS_FILE" && grep -qx "ATOM_NUXT='v1.0.0'" "$VERSIONS_FILE"
 grep -qx "EMULATOR_VERSION='v1'" "$VERSIONS_FILE"
 [ -x "$HOTEL_ROOT/atom-rust/atom-rust" ]
@@ -607,8 +656,11 @@ grep -qx 'systemctl stop atom-rust atom-nuxt' "$CALLS"
 expect_call 'systemctl restart atom-rust atom-nuxt'
 MIGRATE=ok
 : > "$CALLS"
+rm -rf "$HOTEL_ROOT/source"
 run_update --yes
 grep -qx 'echo atom-rust v2.0.0' "$HOTEL_ROOT/atom-rust/atom-rust"
+# A Rust hotel from before the source code gets it with its next update.
+expect_call "git clone -q --branch v2.0.0 https://github.com/atom-projects/atom-rust.git $HOTEL_ROOT/source/atom-rust.new"
 [ "$(cat "$HOTEL_ROOT/atom-nuxt/.output/server/index.mjs")" = 'nuxt v2.0.0 dusk' ]
 expect_env "$HOTEL_ROOT/atom-rust/.env" 'MAIL_MAILER="smtp"'
 [ -f "$HOTEL_ROOT/atom-rust/storage/framework/sessions/abc" ]
