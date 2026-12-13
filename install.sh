@@ -261,6 +261,7 @@ HOTEL_THEME='${HOTEL_THEME:-dusk}'
 FURNI_LANGUAGE='${FURNI_LANGUAGE:-en}'
 CLIENT_THEMES_OFF='${CLIENT_THEMES_OFF:-}'
 BACKEND='${BACKEND:-php}'
+INSTALL_MANAGER='${INSTALL_MANAGER:-no}'
 EOF
     chmod 600 "$STATE_FILE"
     umask 022
@@ -968,6 +969,7 @@ ask_questions() {
         select_air "$AIR"
         select_language "$HOTEL_LANGUAGE"
         select_backend "$BACKEND"
+        if [ -n "${PLUSEMU_MANAGER:-}" ]; then select_manager; fi
         choose_ssh_key
         select_guide_mode "$GUIDE_MODE"
         if [ -z "${GUIDE_TOKEN:-}" ]; then GUIDE_TOKEN=$(random_secret 12); fi
@@ -992,6 +994,7 @@ ask_questions() {
     select_language
     select_backend
     select_theme
+    select_manager
     choose_ssh_key
     if is_local; then
         # The game connects through the same nginx as the website, so the browser sees one origin.
@@ -1478,7 +1481,11 @@ refresh_camera() { # after an update or a restore: the camera service of the emu
 select_manager() {
     local choice=${PLUSEMU_MANAGER:-}
     if [ -z "$choice" ] && [ "${PLUSEMU_YES:-0}" != 1 ]; then
-        ask choice "Install Plus Manager too? This builds the private admin panel from source (y/n)" n
+        while true; do
+            ask choice "Install Plus Manager too? This builds the private admin panel from source (y/n)" n
+            case ${choice,,} in y | yes | n | no) break ;; esac
+            say "  Type y or n."
+        done
     fi
     case ${choice,,} in
         1 | yes | y) INSTALL_MANAGER=yes ;;
@@ -1487,19 +1494,27 @@ select_manager() {
     esac
 }
 
+manager_requirements() {
+    if port_answers 8000 || [ -n "$(port_listener 8000)" ]; then die "Port 8000 is in use. Free it before installing Plus Manager."; fi
+    require_free_space 6 /opt
+    if ! awk '/^(MemAvailable|SwapFree):/ {kb += $2} END {exit kb < 2097152}' /proc/meminfo; then
+        die "Free at least 2 GB of memory including swap before building Plus Manager."
+    fi
+}
+
 manager_build() {
     local tag
-    require_free_space 6 /opt
     tag=$(release_version plus-emulator/plus-manager '') || die "Could not find the latest Plus Manager release."
     [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "Unexpected Plus Manager release tag."
     say "      Building Plus Manager $tag. This can take several minutes."
     DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get update
-    DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get install -y --no-install-recommends \
+    DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get install -o DPkg::Lock::Timeout=300 -y --no-install-recommends \
         build-essential cmake pkg-config libsqlite3-dev ca-certificates curl xz-utils
 
     runuser -u plus-manager -- env -i HOME="$1/.build" PATH=/opt/plusemu-node/bin:/usr/local/bin:/usr/bin:/bin \
         bash -euo pipefail -s -- "$1" "$tag" "$ARCH" 3>&- 9>&- <<'BUILD'
 stage=$1 tag=$2 arch=$3
+echo 1000 > /proc/self/oom_score_adj
 mkdir -m 700 "$HOME"
 cd "$HOME"
 get() { curl -fsSL --retry 3 "$1" -o "$2"; }
@@ -1523,16 +1538,16 @@ get "$base" rustup-init
 get "$base.sha256" rustup-init.sha256
 sha256sum --check rustup-init.sha256
 chmod +x rustup-init
-./rustup-init -y --profile minimal --default-toolchain stable --no-modify-path
+./rustup-init -y --profile minimal --default-toolchain stable --no-modify-path < /dev/null
 export PATH="$HOME/.cargo/bin:$PATH"
 
 get "https://github.com/plus-emulator/plus-manager/archive/refs/tags/$tag.tar.gz" source.tar.gz
 mkdir source
 tar -xzf source.tar.gz -C source --strip-components=1
 cd source
-npm ci --include=dev --no-audit --no-fund
-npm run build
-cargo build --release --locked --jobs 2
+npm ci --include=dev --no-audit --no-fund < /dev/null
+npm run build < /dev/null
+cargo build --release --locked --jobs 2 < /dev/null
 mv target/release/plus-manager .env.example database public resources storage "$stage/"
 cd "$stage"
 rm -rf .build
@@ -1541,16 +1556,28 @@ BUILD
 
 manager_prepare() (
     set +x
-    local stage credentials db_user password
+    local stage credentials db_user password account_created=no
+    sql <<'EOF' || die "Manager needs the PlusEMU furniture, catalogue and settings tables."
+SELECT 1 FROM plus.furniture, plus.catalog_pages, plus.catalog_offers,
+    plus.catalog_page_offers, plus.catalog_offer_products, plus.server_settings LIMIT 0;
+EOF
     stage=$(mktemp -d "$MANAGER_DIR.XXXXXXXX")
-    trap 'rm -rf "$stage"; rm -f "${credentials:-}"' EXIT
+    cleanup_manager() {
+        rm -rf "$stage"
+        rm -f "${credentials:-}"
+        if [ "$account_created" = yes ] && [ ! -e "$MANAGER_DIR" ]; then
+            rm -f "$MANAGER_CREDENTIALS"
+            sql <<< "DROP USER IF EXISTS '$db_user'@'127.0.0.1';"
+        fi
+    }
+    trap cleanup_manager EXIT
     chown plus-manager:plus-manager "$stage"
     manager_build "$stage"
 
     db_user=manager_$(random_secret 12)
     password=$(random_secret 40)
     [ "${#password}" = 40 ] || die "Could not generate the Manager database password."
-    local -a run=(runuser -u plus-manager -- env -C "$stage")
+    local -a run=(runuser -u plus-manager -- env -i -C "$stage" HOME="$stage" PATH=/usr/bin:/bin)
     umask 077
     "${run[@]}" tee .env > /dev/null <<EOF
 APP_NAME="Plus Manager"
@@ -1579,8 +1606,11 @@ EOF
     credentials=$(mktemp "$MANAGER_CREDENTIALS.XXXXXXXX")
     "${run[@]}" ./plus-manager manager:install > "$credentials"
     grep -q 'Password:' "$credentials" || die "Manager did not create an administrator."
-    sql 2>/dev/null <<EOF || die "Could not set up the Manager database account. Check that the PlusEMU database is installed."
+    sql 2>/dev/null <<EOF || die "Could not create the Manager database account."
 CREATE USER '$db_user'@'127.0.0.1' IDENTIFIED BY '$password';
+EOF
+    account_created=yes
+    sql <<EOF || die "Could not grant Manager access to the hotel tables."
 GRANT SELECT, INSERT, UPDATE ON plus.furniture TO '$db_user'@'127.0.0.1';
 GRANT SELECT, INSERT, UPDATE ON plus.catalog_pages TO '$db_user'@'127.0.0.1';
 GRANT SELECT, INSERT, UPDATE ON plus.catalog_offers TO '$db_user'@'127.0.0.1';
@@ -1598,7 +1628,7 @@ install_manager() {
         if [ -e "$unit" ] || [ -e "$MANAGER_CREDENTIALS" ]; then
             die "Found an existing Manager service or login without $MANAGER_DIR. Check the installation first."
         fi
-        if port_answers 8000 || [ -n "$(port_listener 8000)" ]; then die "Port 8000 is in use. Free it before installing Plus Manager."; fi
+        manager_requirements
         id plus-manager > /dev/null 2>&1 || useradd --system --user-group --home-dir "$MANAGER_DIR" --no-create-home --shell /usr/sbin/nologin plus-manager
         manager_prepare
     elif [ ! -f "$MANAGER_DIR/.env" ] || [ ! -x "$MANAGER_DIR/plus-manager" ]; then
@@ -1621,12 +1651,14 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectHome=true
 ProtectSystem=full
+ReadOnlyPaths=$MANAGER_DIR
+ReadWritePaths=$MANAGER_DIR/storage
 
 [Install]
 WantedBy=multi-user.target
 EOF
-        systemctl daemon-reload
     fi
+    systemctl daemon-reload
     systemctl enable --now plus-manager
     for _ in {1..30}; do
         if systemctl is-active --quiet plus-manager && curl -fsS --max-time 2 -o /dev/null "$url" 2>/dev/null; then
@@ -5171,7 +5203,7 @@ main() {
     local first=0 INSTALL_MANAGER=no
     if [ ! -f "$STATE_FILE" ]; then first=1; fi
     ask_questions
-    if [ "$first" = 1 ]; then select_manager; fi
+    if [ "$INSTALL_MANAGER" = yes ] && [ ! -e "$MANAGER_DIR" ]; then manager_requirements; fi
     if is_local; then
         TOTAL_STEPS=11
         # A first run that stops here keeps no settings, so this PC can still get a server install.
@@ -5208,7 +5240,11 @@ main() {
     if ! is_local; then connect_cloudflare; fi
     if air_on; then check_air; fi
     finish
-    if [ "$INSTALL_MANAGER" = yes ]; then install_manager; fi
+    if [ "$INSTALL_MANAGER" = yes ]; then
+        install_manager
+        INSTALL_MANAGER=no
+        save_state
+    fi
 }
 
 main "$@"

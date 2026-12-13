@@ -757,7 +757,7 @@ sudo plusemu-update --install-manager
 
 If you do not have the update command, run `sudo bash install.sh --install-manager` from the current installer folder. A new Linux installation also asks whether to add [Plus Manager](https://github.com/plus-emulator/plus-manager). The default is no.
 
-Allow 6 GB of free space under `/opt` for the build. The installer builds the latest release, creates a separate MariaDB account for the hotel tables and starts the `plus-manager` service. It leaves the running hotel and its web server alone. Running the command again keeps your Manager version, settings and logins.
+The build needs 6 GB of free space under `/opt` and 2 GB of available memory including swap. Keep port `8000` free. The installer builds the latest release, creates a separate MariaDB account for the hotel tables and starts the `plus-manager` service. It leaves the running hotel and its web server alone. Running the command again keeps your Manager version, settings and logins.
 
 1. On the hotel computer, run `sudo cat /etc/plusemu/manager-login`. Save the first admin password privately.
 2. If the hotel runs on a server, open an SSH tunnel from your computer. Replace `user@server` with your SSH login and leave the terminal open.
@@ -766,7 +766,7 @@ Allow 6 GB of free space under `/opt` for the build. The installer builds the la
    ```
 3. Open [Plus Manager](http://127.0.0.1:8000/login). Change your password and remove the initial login file with `sudo rm /etc/plusemu/manager-login`.
 
-Manager listens only on this computer. Back up `/opt/plus-manager/.env` and `/opt/plus-manager/storage` separately. The service runs as `plus-manager`. File changes need write access to the relevant hotel folders. See the [Manager setup guide](https://github.com/plus-emulator/plus-manager#connect-your-hotel) for asset imports and optional maintenance permissions.
+Manager listens only on this computer. Back up `/opt/plus-manager/.env` and `/opt/plus-manager/storage` separately. The service runs as `plus-manager`. It can edit hotel settings and catalogue data. Uploads need write access to the relevant hotel folders. The installer does not grant system service control, install `hab-converter` or enable backups from the panel. The systemd unit blocks `sudo` by default. See the [Manager setup guide](https://github.com/plus-emulator/plus-manager#connect-your-hotel) for asset imports and optional maintenance permissions.
 
 ### Camera on an installed hotel
 
