@@ -22,6 +22,7 @@
 # On an installed hotel, --remote-database changes only the database access and leaves the rest of the hotel alone.
 # --setup-ssh (or PLUSEMU_SETUP_SSH=1) asks for your SSH public key and then turns SSH password login off.
 # PLUSEMU_SSH_KEY gives the public key to an unattended run.
+# PLUSEMU_MANAGER=1 adds Plus Manager. On an installed hotel run sudo plusemu-update --install-manager.
 # --with-air (or PLUSEMU_AIR=1) sets up the Habbo AIR client for players who use HabboCustomLauncher. Updates keep it on.
 # On an installed hotel, turn it on with: sudo plusemu-update --with-air
 # --language <code> (or PLUSEMU_LANGUAGE) shows the client texts, furniture names and website in that language:
@@ -84,6 +85,8 @@ TTY=/dev/tty
 LOGROTATE_CONF=/etc/logrotate.d/plusemu
 JOURNALD_DROPIN=/etc/systemd/journald.conf.d/90-plusemu.conf
 FAIL2BAN_JAIL=/etc/fail2ban/jail.d/plusemu.local
+MANAGER_DIR=/opt/plus-manager
+MANAGER_CREDENTIALS=/etc/plusemu/manager-login
 CAMERA_ENV=/etc/plusemu/camera.env
 CAMERA_BROWSERS=/opt/plusemu-camera-browsers
 CAMERA_APPARMOR=/etc/apparmor.d/plusemu-camera
@@ -258,6 +261,7 @@ HOTEL_THEME='${HOTEL_THEME:-dusk}'
 FURNI_LANGUAGE='${FURNI_LANGUAGE:-en}'
 CLIENT_THEMES_OFF='${CLIENT_THEMES_OFF:-}'
 BACKEND='${BACKEND:-php}'
+INSTALL_MANAGER='${INSTALL_MANAGER:-no}'
 EOF
     chmod 600 "$STATE_FILE"
     umask 022
@@ -965,6 +969,7 @@ ask_questions() {
         select_air "$AIR"
         select_language "$HOTEL_LANGUAGE"
         select_backend "$BACKEND"
+        if [ -n "${PLUSEMU_MANAGER:-}" ]; then select_manager; fi
         choose_ssh_key
         select_guide_mode "$GUIDE_MODE"
         if [ -z "${GUIDE_TOKEN:-}" ]; then GUIDE_TOKEN=$(random_secret 12); fi
@@ -989,6 +994,7 @@ ask_questions() {
     select_language
     select_backend
     select_theme
+    select_manager
     choose_ssh_key
     if is_local; then
         # The game connects through the same nginx as the website, so the browser sees one origin.
@@ -1470,6 +1476,225 @@ refresh_camera() { # after an update or a restore: the camera service of the emu
     else
         say "      ${yellow}The camera could not be set up, so photos do not work. See: journalctl -u plusemu-camera -n 50${reset}"
     fi
+}
+
+select_manager() {
+    local choice=${PLUSEMU_MANAGER:-}
+    if [ -z "$choice" ] && [ "${PLUSEMU_YES:-0}" != 1 ]; then
+        while true; do
+            ask choice "Install Plus Manager too? This builds the private admin panel from source (y/n)" n
+            case ${choice,,} in y | yes | n | no) break ;; esac
+            say "  Type y or n."
+        done
+    fi
+    case ${choice,,} in
+        1 | yes | y) INSTALL_MANAGER=yes ;;
+        0 | no | n | '') INSTALL_MANAGER=no ;;
+        *) die "Set PLUSEMU_MANAGER to 1 or 0." ;;
+    esac
+}
+
+manager_requirements() {
+    if port_answers 8000 || [ -n "$(port_listener 8000)" ]; then die "Port 8000 is in use. Free it before installing Plus Manager."; fi
+    require_free_space 6 /opt
+    if ! awk '/^(MemAvailable|SwapFree):/ {kb += $2} END {exit kb < 2097152}' /proc/meminfo; then
+        die "Free at least 2 GB of memory including swap before building Plus Manager."
+    fi
+}
+
+manager_build() {
+    local tag
+    tag=$(release_version plus-emulator/plus-manager '') || die "Could not find the latest Plus Manager release."
+    [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "Unexpected Plus Manager release tag."
+    say "      Building Plus Manager $tag. This can take several minutes."
+    DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get update
+    DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get install -o DPkg::Lock::Timeout=300 -y --no-install-recommends \
+        build-essential cmake pkg-config libsqlite3-dev ca-certificates curl xz-utils
+
+    runuser -u plus-manager -- env -i HOME="$1/.build" PATH=/opt/plusemu-node/bin:/usr/local/bin:/usr/bin:/bin \
+        bash -euo pipefail -s -- "$1" "$tag" "$ARCH" 3>&- 9>&- <<'BUILD'
+stage=$1 tag=$2 arch=$3
+echo 1000 > /proc/self/oom_score_adj
+mkdir -m 700 "$HOME"
+cd "$HOME"
+get() { curl -fsSL --retry 3 "$1" -o "$2"; }
+
+if ! command -v npm >/dev/null || ! node -e '
+    const [major, minor] = process.versions.node.split(".").map(Number)
+    process.exit((major === 22 && minor >= 18) || (major === 24 && minor >= 11) || major >= 26 ? 0 : 1)
+'; then
+    base=https://nodejs.org/dist/latest-v24.x
+    get "$base/SHASUMS256.txt" SHASUMS256.txt
+    file=$(awk -v arch="$arch" '$2 ~ ("^node-v24[.][0-9]+[.][0-9]+-linux-" arch "[.]tar[.]xz$") {print $2}' SHASUMS256.txt)
+    get "$base/${file:?Missing Node.js archive}" "$file"
+    sha256sum --check --ignore-missing SHASUMS256.txt
+    mkdir node
+    tar -xJf "$file" -C node --strip-components=1
+    export PATH="$HOME/node/bin:$PATH"
+fi
+
+base="https://static.rust-lang.org/rustup/dist/$(uname -m)-unknown-linux-gnu/rustup-init"
+get "$base" rustup-init
+get "$base.sha256" rustup-init.sha256
+sha256sum --check rustup-init.sha256
+chmod +x rustup-init
+./rustup-init -y --profile minimal --default-toolchain stable --no-modify-path < /dev/null
+export PATH="$HOME/.cargo/bin:$PATH"
+
+get "https://github.com/plus-emulator/plus-manager/archive/refs/tags/$tag.tar.gz" source.tar.gz
+mkdir source
+tar -xzf source.tar.gz -C source --strip-components=1
+cd source
+npm ci --include=dev --no-audit --no-fund < /dev/null
+npm run build < /dev/null
+cargo build --release --locked --jobs 2 < /dev/null
+mv target/release/plus-manager .env.example database public resources storage "$stage/"
+cd "$stage"
+rm -rf .build
+BUILD
+}
+
+manager_prepare() (
+    set +x
+    local stage credentials db_user password account_created=no
+    sql <<'EOF' || die "Manager needs the PlusEMU furniture, catalogue and settings tables."
+SELECT 1 FROM plus.furniture, plus.catalog_pages, plus.catalog_offers,
+    plus.catalog_page_offers, plus.catalog_offer_products, plus.server_settings LIMIT 0;
+EOF
+    stage=$(mktemp -d "$MANAGER_DIR.XXXXXXXX")
+    cleanup_manager() {
+        rm -rf "$stage"
+        rm -f "${credentials:-}"
+        if [ "$account_created" = yes ] && [ ! -e "$MANAGER_DIR" ]; then
+            rm -f "$MANAGER_CREDENTIALS"
+            sql <<< "DROP USER IF EXISTS '$db_user'@'127.0.0.1';"
+        fi
+    }
+    trap cleanup_manager EXIT
+    chown plus-manager:plus-manager "$stage"
+    manager_build "$stage"
+
+    db_user=manager_$(random_secret 12)
+    password=$(random_secret 40)
+    [ "${#password}" = 40 ] || die "Could not generate the Manager database password."
+    local -a run=(runuser -u plus-manager -- env -i -C "$stage" HOME="$stage" PATH=/usr/bin:/bin)
+    umask 077
+    "${run[@]}" tee .env > /dev/null <<EOF
+APP_NAME="Plus Manager"
+APP_ENV=production
+APP_KEY=
+APP_DEBUG=false
+APP_URL=http://127.0.0.1:8000
+SESSION_ENCRYPT=true
+SESSION_DRIVER=database
+DB_CONNECTION=sqlite
+DATABASE_URL=sqlite://storage/app/manager.sqlite?mode=rwc&journal_mode=wal
+HOTEL_DATABASE_URL=mysql://$db_user:$password@127.0.0.1:3306/plus
+HOTEL_FILES_PATH=$HOTEL_ROOT/hotel-files
+FIGURE_XML_PATH=$HOTEL_ROOT/emulator/Config/figuredata.xml
+CLIENT_PATH=$HOTEL_ROOT/client
+CLIENT_UI_CONFIG=$HOTEL_ROOT/client/configuration/ui-config.json
+EMULATOR_PLUGINS_PATH=$HOTEL_ROOT/emulator/plugins
+ASSET_ROOTS="Furniture=$HOTEL_ROOT/hotel-files/assets/furniture,Icons=$HOTEL_ROOT/hotel-files/c_images/hof_furni/icons,Clothing=$HOTEL_ROOT/hotel-files/assets/figure"
+EMULATOR_SERVICE=plusemu
+SERVICES=plusemu=Emulator
+HAB_CONVERTER=/usr/local/bin/hab-converter
+EOF
+    "${run[@]}" chmod 600 .env
+    "${run[@]}" touch .plusemu-installer
+    "${run[@]}" ./plus-manager key:generate > /dev/null
+    "${run[@]}" ./plus-manager migrate --force
+    credentials=$(mktemp "$MANAGER_CREDENTIALS.XXXXXXXX")
+    "${run[@]}" ./plus-manager manager:install > "$credentials"
+    grep -q 'Password:' "$credentials" || die "Manager did not create an administrator."
+    sql 2>/dev/null <<EOF || die "Could not create the Manager database account."
+CREATE USER '$db_user'@'127.0.0.1' IDENTIFIED BY '$password';
+EOF
+    account_created=yes
+    sql <<EOF || die "Could not grant Manager access to the hotel tables."
+GRANT SELECT, INSERT, UPDATE ON plus.furniture TO '$db_user'@'127.0.0.1';
+GRANT SELECT, INSERT, UPDATE ON plus.catalog_pages TO '$db_user'@'127.0.0.1';
+GRANT SELECT, INSERT, UPDATE ON plus.catalog_offers TO '$db_user'@'127.0.0.1';
+GRANT SELECT, INSERT ON plus.catalog_page_offers TO '$db_user'@'127.0.0.1';
+GRANT SELECT, INSERT ON plus.catalog_offer_products TO '$db_user'@'127.0.0.1';
+GRANT SELECT, UPDATE ON plus.server_settings TO '$db_user'@'127.0.0.1';
+EOF
+    mv -T "$credentials" "$MANAGER_CREDENTIALS"
+    mv -T "$stage" "$MANAGER_DIR"
+)
+
+install_manager() {
+    local unit=$UNIT_DIR/plus-manager.service url=http://127.0.0.1:8000/login
+    if [ ! -e "$MANAGER_DIR" ]; then
+        if [ -e "$unit" ] || [ -e "$MANAGER_CREDENTIALS" ]; then
+            die "Found an existing Manager service or login without $MANAGER_DIR. Check the installation first."
+        fi
+        if ! (manager_requirements); then
+            if [ "${1:-}" = optional ]; then
+                say "  Your hotel is installed. Add Plus Manager later with: sudo plusemu-update --install-manager"
+                return
+            fi
+            exit 1
+        fi
+        id plus-manager > /dev/null 2>&1 || useradd --system --user-group --home-dir "$MANAGER_DIR" --no-create-home --shell /usr/sbin/nologin plus-manager
+        manager_prepare
+    elif [ ! -f "$MANAGER_DIR/.plusemu-installer" ]; then
+        die "The installer does not manage $MANAGER_DIR. Your existing files have not been changed."
+    elif [ ! -f "$MANAGER_DIR/.env" ] || [ ! -x "$MANAGER_DIR/plus-manager" ]; then
+        die "Found an incomplete installation in $MANAGER_DIR. Check it before installing Plus Manager."
+    fi
+
+    if [ ! -f "$unit" ]; then
+        cat > "$unit" <<EOF
+[Unit]
+Description=Plus Manager
+After=network.target mariadb.service
+
+[Service]
+User=plus-manager
+WorkingDirectory=$MANAGER_DIR
+ExecStart=$MANAGER_DIR/plus-manager serve --host 127.0.0.1 --port 8000
+Restart=on-failure
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=full
+ReadOnlyPaths=$MANAGER_DIR
+ReadWritePaths=$MANAGER_DIR/storage
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    fi
+    systemctl daemon-reload
+    systemctl enable --now plus-manager
+    for _ in {1..30}; do
+        if systemctl is-active --quiet plus-manager && curl -fsS --max-time 2 -o /dev/null "$url" 2>/dev/null; then
+            ok "Plus Manager is running at $url on this computer."
+            say "  From another computer, first run: ssh -N -L 8000:127.0.0.1:8000 user@server"
+            if [ -f "$MANAGER_CREDENTIALS" ]; then say "  First login: sudo cat $MANAGER_CREDENTIALS"; fi
+            return
+        fi
+        sleep 1
+    done
+    die "Plus Manager did not start. Check sudo journalctl -u plus-manager -n 50."
+}
+
+manager_main() {
+    MODE=update
+    LOG=$UPDATE_LOG
+    preflight 1
+    if [ ! -f "$STATE_FILE" ] || [ ! -x "$HOTEL_ROOT/emulator/Plus Emulator" ]; then
+        die "No hotel from the PlusEMU installer was found on this server. Install one first."
+    fi
+    exec 9> "$LOCK_FILE"
+    flock -n 9 || die "An update or a backup is running. Try again in a few minutes."
+    touch "$LOG"
+    chmod 600 "$LOG"
+    exec >> "$LOG" 2>&1
+    trap 'on_error $LINENO' ERR
+    install_manager
 }
 
 camera_main() { # --install-camera: set up the camera on a hotel that is already installed
@@ -4649,7 +4874,7 @@ update_main() {
                 language_main
                 return
                 ;;
-            *) die "Unknown option: $arg. Usage: plusemu-update [--check] [--yes] [--assets] [--rollback] [--install-camera] [--with-air] [--language <code>] [--themes] [--rust]" ;;
+            *) die "Unknown option: $arg. Usage: plusemu-update [--check] [--yes] [--assets] [--rollback] [--install-camera] [--install-manager] [--with-air] [--language <code>] [--themes] [--rust]" ;;
         esac
     done
     MODE=update
@@ -4906,6 +5131,16 @@ update_main() {
 }
 
 main() {
+    local option
+    for option in "$@"; do
+        if [ "$option" = --install-manager ]; then
+            if [ "$#" != 1 ] && ! { [ "$#" = 2 ] && [ "$1" = update ]; }; then
+                die "Run --install-manager on its own."
+            fi
+            manager_main
+            return
+        fi
+    done
     if [ "${1:-}" = update ]; then
         shift
         update_main "$@"
@@ -4915,7 +5150,7 @@ main() {
         case "$1" in
             --guide-mode)
                 if [ "$#" -lt 2 ] || [ -z "${2:-}" ]; then
-                    die "Usage: install.sh [--local] [--guide-mode simple|advanced] [--remote-database <addresses>|off] [--setup-ssh] [--install-camera] [--with-air] [--language <code>] [--rust]"
+                    die "Usage: install.sh [--local] [--guide-mode simple|advanced] [--remote-database <addresses>|off] [--setup-ssh] [--install-camera] [--install-manager] [--with-air] [--language <code>] [--rust]"
                 fi
                 GUIDE_MODE_OPTION=$2
                 shift 2
@@ -4956,7 +5191,7 @@ main() {
                 REMOTE_DATABASE_OPTION=$2
                 shift 2
                 ;;
-            *) die "Unknown option: $1. Usage: install.sh [--local] [--guide-mode simple|advanced] [--remote-database <addresses>|off] [--setup-ssh] [--install-camera] [--with-air] [--language <code>] [--rust]" ;;
+            *) die "Unknown option: $1. Usage: install.sh [--local] [--guide-mode simple|advanced] [--remote-database <addresses>|off] [--setup-ssh] [--install-camera] [--install-manager] [--with-air] [--language <code>] [--rust]" ;;
         esac
     done
     if [ -n "${REMOTE_DATABASE_OPTION:-}" ] && [ -f "$STATE_FILE" ]; then
@@ -4974,7 +5209,7 @@ main() {
     chmod 600 "$LOG"
     exec >> "$LOG" 2>&1
     load_installer_files
-    local first=0
+    local first=0 INSTALL_MANAGER=no
     if [ ! -f "$STATE_FILE" ]; then first=1; fi
     ask_questions
     if is_local; then
@@ -5013,6 +5248,11 @@ main() {
     if ! is_local; then connect_cloudflare; fi
     if air_on; then check_air; fi
     finish
+    if [ "$INSTALL_MANAGER" = yes ]; then
+        install_manager optional
+        INSTALL_MANAGER=no
+        save_state
+    fi
 }
 
 main "$@"
