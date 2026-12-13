@@ -124,4 +124,37 @@ select_manager
     ask_questions
     if [ "$INSTALL_MANAGER" != yes ]; then echo 'Manager choice lost on retry' >&4; exit 1; fi
 )
+(
+    rm "$unit"
+    MANAGER_DIR=$tmp/manual
+    mkdir "$MANAGER_DIR"
+    cp "$env_file" "$MANAGER_DIR/.env"
+    cp "$tmp/manager/plus-manager" "$MANAGER_DIR/"
+    if (main --install-manager) || [ -e "$unit" ]; then
+        echo 'Manager took over a manual installation' >&4
+        exit 1
+    fi
+)
+(
+    export PLUSEMU_LOCAL=1 PLUSEMU_YES=1 PLUSEMU_BACKEND=php PLUSEMU_THEME=dusk PLUSEMU_MANAGER=1
+    STATE_FILE=$tmp/fresh/hotel.env
+    MANAGER_DIR=$tmp/optional
+    MANAGER_CREDENTIALS=$tmp/fresh/manager-login
+    TTY=/dev/null
+    for step in select_guide_mode require_processor load_installer_files check_local_ports derive_settings \
+        install_packages install_toolchains download_releases setup_database download_hotel_files \
+        start_emulator write_client_config apply_client_themes install_camera install_cms language_apply \
+        configure_web secure_server write_guide install_update_command; do
+        eval "$step() { :; }"
+    done
+    port_answers() { [ "$1" = 8000 ]; }
+    finish() { touch "$tmp/finished"; }
+    (main --local)
+    [ -f "$tmp/finished" ]
+    [ ! -e "$MANAGER_DIR" ]
+    grep -q 'plusemu-update --install-manager' "$tmp/terminal"
+    # shellcheck disable=SC1090
+    . "$STATE_FILE"
+    [ "$INSTALL_MANAGER" = no ]
+)
 echo 'Manager installation passed' >&4
