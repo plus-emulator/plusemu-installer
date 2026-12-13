@@ -757,7 +757,7 @@ sudo plusemu-update --install-manager
 
 If you do not have the update command, run `sudo bash install.sh --install-manager` from the current installer folder. A new Linux installation also asks whether to add [Plus Manager](https://github.com/plus-emulator/plus-manager). The default is no.
 
-The build needs 6 GB of free space under `/opt` and 2 GB of available memory including swap. Keep port `8000` free. The installer builds the latest release, creates a separate MariaDB account for the hotel tables and starts the `plus-manager` service. It leaves the running hotel and its web server alone. Running the command again keeps your Manager version, settings and logins.
+The build needs 6 GB of free space under `/opt` and 2 GB of available memory including swap. Keep port `8000` free. If these requirements are not met, a new hotel still installs. Add Manager later with the command above. The installer builds the latest release, creates a separate MariaDB account for the hotel tables and starts the `plus-manager` service. It leaves the running hotel and its web server alone. Running the command again keeps your Manager version, settings and logins. The installer leaves manual installations in `/opt/plus-manager` alone.
 
 1. On the hotel computer, run `sudo cat /etc/plusemu/manager-login`. Save the first admin password privately.
 2. If the hotel runs on a server, open an SSH tunnel from your computer. Replace `user@server` with your SSH login and leave the terminal open.

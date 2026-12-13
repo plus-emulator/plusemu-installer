@@ -1601,6 +1601,7 @@ SERVICES=plusemu=Emulator
 HAB_CONVERTER=/usr/local/bin/hab-converter
 EOF
     "${run[@]}" chmod 600 .env
+    "${run[@]}" touch .plusemu-installer
     "${run[@]}" ./plus-manager key:generate > /dev/null
     "${run[@]}" ./plus-manager migrate --force
     credentials=$(mktemp "$MANAGER_CREDENTIALS.XXXXXXXX")
@@ -1628,9 +1629,17 @@ install_manager() {
         if [ -e "$unit" ] || [ -e "$MANAGER_CREDENTIALS" ]; then
             die "Found an existing Manager service or login without $MANAGER_DIR. Check the installation first."
         fi
-        manager_requirements
+        if ! (manager_requirements); then
+            if [ "${1:-}" = optional ]; then
+                say "  Your hotel is installed. Add Plus Manager later with: sudo plusemu-update --install-manager"
+                return
+            fi
+            exit 1
+        fi
         id plus-manager > /dev/null 2>&1 || useradd --system --user-group --home-dir "$MANAGER_DIR" --no-create-home --shell /usr/sbin/nologin plus-manager
         manager_prepare
+    elif [ ! -f "$MANAGER_DIR/.plusemu-installer" ]; then
+        die "The installer does not manage $MANAGER_DIR. Your existing files have not been changed."
     elif [ ! -f "$MANAGER_DIR/.env" ] || [ ! -x "$MANAGER_DIR/plus-manager" ]; then
         die "Found an incomplete installation in $MANAGER_DIR. Check it before installing Plus Manager."
     fi
@@ -5203,7 +5212,6 @@ main() {
     local first=0 INSTALL_MANAGER=no
     if [ ! -f "$STATE_FILE" ]; then first=1; fi
     ask_questions
-    if [ "$INSTALL_MANAGER" = yes ] && [ ! -e "$MANAGER_DIR" ]; then manager_requirements; fi
     if is_local; then
         TOTAL_STEPS=11
         # A first run that stops here keeps no settings, so this PC can still get a server install.
@@ -5241,7 +5249,7 @@ main() {
     if air_on; then check_air; fi
     finish
     if [ "$INSTALL_MANAGER" = yes ]; then
-        install_manager
+        install_manager optional
         INSTALL_MANAGER=no
         save_state
     fi
