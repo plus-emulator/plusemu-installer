@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2034
+set -Eeuo pipefail
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+tmp=$(mktemp -d)
+trap 's=$?; if ((s)); then cat "$tmp/terminal" >&4; fi; rm -rf "$tmp"' EXIT
+# shellcheck disable=SC1090
+source <(sed '/^main "\$@"$/d' "$ROOT/install.sh")
+exec 4>&1 3>"$tmp/terminal"
+exec >"$tmp/output" 2>&1
+HOTEL_ROOT=$tmp/hotel
+STATE_FILE=$tmp/hotel.env
+LOCK_FILE=$tmp/lock
+UNIT_DIR=$tmp/systemd
+MANAGER_DIR=$tmp/manager
+MANAGER_CREDENTIALS=$tmp/credentials
+LOG=$tmp/log
+UPDATE_LOG=$tmp/update.log
+TTY=$tmp/answers
+mkdir -p "$UNIT_DIR" "$HOTEL_ROOT"/{emulator,hotel-files,client}
+preflight() { :; }
+port_listener() { :; }
+port_answers() { return 1; }
+id() { echo 123; }
+chown() { :; }
+systemctl() { echo "$*" >>"$tmp/services"; }
+sql() { cat >>"$tmp/grants"; }
+curl() { [[ $* == *127.0.0.1:8000/login* ]]; }
+manager_build() {
+    echo build >>"$tmp/builds"
+    mkdir -p "$1/storage/app"
+    printf 'APP_KEY=\nAPP_ENV=local\nDATABASE_URL=sqlite://storage/app/manager.sqlite\n' >"$1/.env.example"
+    cat >"$1/plus-manager" <<'STUB'
+#!/usr/bin/env bash
+case "$*" in
+    key:generate*) sed -i 's/^APP_KEY=.*/APP_KEY=test-key/' .env ;;
+    'migrate --force') touch storage/app/manager.sqlite ;;
+    manager:install) echo 'Password: one-time-secret' ;;
+    *) exit 1 ;;
+esac
+STUB
+    chmod +x "$1/plus-manager"
+}
+runuser() { while [ "$1" != -- ]; do shift; done; shift; "$@"; }
+for mode in 'update --install-manager' '--install-manager'; do
+    read -ra args <<<"$mode"
+    if (main "${args[@]}"); then exit 1; fi
+    grep -q 'No hotel' "$tmp/terminal"
+done
+printf 'DB_PASSWORD=hotel-secret\n' >"$STATE_FILE"
+touch "$HOTEL_ROOT/emulator/Plus Emulator"
+chmod +x "$HOTEL_ROOT/emulator/Plus Emulator"
+cp "$STATE_FILE" "$tmp/original"
+if (main update --check --install-manager); then exit 1; fi
+if (main --install-manager --local); then exit 1; fi
+if (exec 8>"$LOCK_FILE"; flock 8; main update --install-manager); then exit 1; fi
+[ ! -e "$tmp/builds" ]
+(main update --install-manager)
+env_file=$MANAGER_DIR/.env
+unit=$UNIT_DIR/plus-manager.service
+grep -qx 'User=plus-manager' "$unit"
+grep -q 'serve --host 127.0.0.1 --port 8000' "$unit"
+grep -q 'enable .*plus-manager' "$tmp/services"
+if grep -E 'restart (plusemu|nginx|mariadb)' "$tmp/services"; then exit 1; fi
+[ "$(env_value "$env_file" HOTEL_FILES_PATH)" = "$HOTEL_ROOT/hotel-files" ]
+[ "$(env_value "$env_file" CLIENT_UI_CONFIG)" = "$HOTEL_ROOT/client/configuration/ui-config.json" ]
+[ "$(env_value "$env_file" APP_KEY)" = test-key ]
+[ "$(env_value "$env_file" APP_ENV)" = production ]
+[[ $(env_value "$env_file" DATABASE_URL) == sqlite:* ]]
+[[ $(env_value "$env_file" HOTEL_DATABASE_URL) == mysql://*'@127.0.0.1:3306/plus' ]]
+[ "$(stat -c %a "$env_file")" = 600 ]
+[ "$(stat -c %a "$MANAGER_CREDENTIALS")" = 600 ]
+grep -q one-time-secret "$MANAGER_CREDENTIALS"
+grep -q 'plus.furniture' "$tmp/grants"
+if grep -Ei 'GRANT ALL|DROP |TRUNCATE |hotel-secret' "$tmp/grants" "$env_file"; then exit 1; fi
+echo player-data >"$MANAGER_DIR/storage/app/manager.sqlite"
+cp "$env_file" "$tmp/config"
+cp "$tmp/grants" "$tmp/original-grants"
+(main --install-manager)
+cmp "$tmp/config" "$env_file"
+cmp "$tmp/original" "$STATE_FILE"
+cmp "$tmp/original-grants" "$tmp/grants"
+grep -qx player-data "$MANAGER_DIR/storage/app/manager.sqlite"
+grep -q one-time-secret "$MANAGER_CREDENTIALS"
+[ "$(wc -l <"$tmp/builds")" = 1 ]
+touch "$LOG" "$UPDATE_LOG"
+if grep -E 'one-time-secret|hotel-secret' "$tmp"/{terminal,output} "$tmp"/*.log; then exit 1; fi
+PLUSEMU_YES=1 select_manager
+[ "$INSTALL_MANAGER" = no ]
+PLUSEMU_MANAGER=1 select_manager
+[ "$INSTALL_MANAGER" = yes ]
+echo y >"$TTY"
+select_manager
+[ "$INSTALL_MANAGER" = yes ]
+echo 'Manager installation passed' >&4
