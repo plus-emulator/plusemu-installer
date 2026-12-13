@@ -736,6 +736,7 @@ plusemu-update
 **Options** (Linux `--check`, Windows `-Check`, and so on)
 - `check`: show available updates, change nothing.
 - `yes`: update without the "Update now?" question.
+- `install-manager` (Linux): [add Plus Manager](#plus-manager-on-linux) to an existing hotel.
 - `install-camera`: set up the camera only, without updating anything (see [Camera on an installed hotel](#camera-on-an-installed-hotel)).
 - `with-air`: turn on the AIR client, without updating anything. Later updates keep it on (see [Habbo AIR client](#habbo-air-client)).
 - `language <code>`: switch the hotel's language, without updating anything. Later updates keep it (see [Hotel language](#hotel-language)).
@@ -745,6 +746,27 @@ plusemu-update
 - `assets`: hotel files only, without stopping the emulator. Adds every stock file the hotel lacks and leaves the files it already has as they are. Only the `gamedata` index (clothing, effects, products, texts) is replaced; the previous one is kept in the backups folder as `gamedata-<version>`. Run the full update afterwards when new clothing does not show: the emulator's clothing data comes with it.
 
 `--with-assets` is still accepted and does nothing: the hotel files are part of every update now.
+
+### Plus Manager on Linux
+
+On a hotel set up with the Linux installer, run this command on its own.
+
+```bash
+sudo plusemu-update --install-manager
+```
+
+If you do not have the update command, run `sudo bash install.sh --install-manager` from the current installer folder. A new Linux installation also asks whether to add [Plus Manager](https://github.com/plus-emulator/plus-manager). The default is no.
+
+Allow 6 GB of free space under `/opt` for the build. The installer builds the latest release, creates a separate MariaDB account for the hotel tables and starts the `plus-manager` service. It leaves the running hotel and its web server alone. Running the command again keeps your Manager version, settings and logins.
+
+1. On the hotel computer, run `sudo cat /etc/plusemu/manager-login`. Save the first admin password privately.
+2. If the hotel runs on a server, open an SSH tunnel from your computer. Replace `user@server` with your SSH login and leave the terminal open.
+   ```bash
+   ssh -N -L 8000:127.0.0.1:8000 user@server
+   ```
+3. Open [Plus Manager](http://127.0.0.1:8000/login). Change your password and remove the initial login file with `sudo rm /etc/plusemu/manager-login`.
+
+Manager listens only on this computer. Back up `/opt/plus-manager/.env` and `/opt/plus-manager/storage` separately. The service runs as `plus-manager`. File changes need write access to the relevant hotel folders. See the [Manager setup guide](https://github.com/plus-emulator/plus-manager#connect-your-hotel) for asset imports and optional maintenance permissions.
 
 ### Camera on an installed hotel
 
@@ -870,6 +892,7 @@ To install without questions, set the answers in environment variables:
 | `PLUSEMU_THEME` | Website theme: `1` or `atom`, `2` or `dusk` (default), `3` or `official`. All three are built, so you can switch later in Housekeeping, under CMS settings, `theme`. |
 | `PLUSEMU_YES=1` | Skip the confirmation question |
 | `PLUSEMU_CLIENT_THEMES` | The [client looks](#client-themes) that players can pick: `all`, or ids separated by commas. `standard` is the built-in look, for example `standard,liquid-glass,cyberpunk`. A list without `standard` turns the standard look off, for example `cyberpunk`. At least one look must stay on: `none` or a list with no ids stops the run with a message and changes nothing. Works for installs, updates and `--themes`. Without it, a run with no terminal keeps the last choice (all looks the first time). |
+| `PLUSEMU_MANAGER=1` | Add [Plus Manager](#plus-manager-on-linux) to a new Linux hotel. Use `0` to skip it. |
 | `PLUSEMU_AIR=1` | Set up the [Habbo AIR client](#habbo-air-client) (the same as `--with-air` or `-WithAir`). Once on, it stays on. |
 | `PLUSEMU_BACKEND=rust` | The [Rust website](#rust-website) (the same as `--rust` or `-Rust`). `php` picks the PHP website. Without it, a new install asks, and an unattended run takes `php`. A saved install keeps its choice; switch a PHP hotel with `plusemu-update --rust`. |
 | `PLUSEMU_LANGUAGE=<code>` | The [hotel language](#hotel-language) (the same as `--language` or `-Language`): `en`, `de`, `nl`, `fr`, `es`, `it`, `fi`, `tr` or `br`. |
