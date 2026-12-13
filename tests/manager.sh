@@ -24,7 +24,19 @@ port_answers() { return 1; }
 id() { echo 123; }
 chown() { :; }
 systemctl() { echo "$*" >>"$tmp/services"; }
-sql() { cat >>"$tmp/grants"; }
+sql() {
+    local statement
+    while IFS= read -r statement; do
+        echo "$statement" >>"$tmp/grants"
+        if [ "${FAIL_GRANT:-0}" = 1 ]; then
+            case "$statement" in
+                'CREATE USER '*) touch "$tmp/account" ;;
+                'GRANT '*) return 1 ;;
+                'DROP USER '*) rm -f "$tmp/account" ;;
+            esac
+        fi
+    done
+}
 curl() { [[ $* == *127.0.0.1:8000/login* ]]; }
 manager_build() {
     echo build >>"$tmp/builds"
@@ -92,4 +104,24 @@ PLUSEMU_MANAGER=1 select_manager
 echo y >"$TTY"
 select_manager
 [ "$INSTALL_MANAGER" = yes ]
+(
+    MANAGER_DIR=$tmp/retry
+    MANAGER_CREDENTIALS=$tmp/retry-login
+    FAIL_GRANT=1
+    if (manager_prepare); then echo 'Manager ignored a failed grant' >&4; exit 1; fi
+    if [ -e "$tmp/account" ] || [ -e "$MANAGER_CREDENTIALS" ] || compgen -G "$MANAGER_DIR*" >/dev/null; then
+        echo 'Manager left a partial installation' >&4
+        exit 1
+    fi
+)
+(
+    STATE_FILE=$tmp/new/hotel.env
+    TTY=/dev/null
+    export PLUSEMU_LOCAL=1 PLUSEMU_YES=1 PLUSEMU_BACKEND=php PLUSEMU_THEME=dusk
+    INSTALL_MANAGER=no
+    PLUSEMU_MANAGER=1 ask_questions
+    INSTALL_MANAGER=no
+    ask_questions
+    if [ "$INSTALL_MANAGER" != yes ]; then echo 'Manager choice lost on retry' >&4; exit 1; fi
+)
 echo 'Manager installation passed' >&4
