@@ -303,6 +303,29 @@ if "$BACKUP_COMMAND" >> "$BACKUP_LOG" 2>&1; then echo 'upload failure ignored'; 
 [ -f "$UPLOAD_DIR/revoked" ]
 [ -f "$UPLOAD_DIR/removed" ]
 [ "$(sha256sum "$config")" = "$saved" ]
+rm "$UPLOAD_DIR/fail"
+stage=$(mktemp -d "$BACKUP_ROOT/manager-XXXXXXXX")
+echo assets > "$stage/manager-assets.zip"
+uploads=$(grep -c ' copyto ' "$UPLOAD_DIR/calls")
+"$BACKUP_COMMAND" --manager-assets "${stage##*/}" >> "$BACKUP_LOG" 2>&1
+if [ "$(tar -xOf "$UPLOAD_DIR/archive.tar" manager-assets.zip)" != assets ]; then
+    echo 'R2 archive missing Manager assets'
+    exit 1
+fi
+[ "$(grep -c ' copyto ' "$UPLOAD_DIR/calls")" = "$((uploads + 1))" ]
+[ "$(cat "$(backups | tail -1)/manager-assets.zip")" = assets ]
+[ ! -e "$stage/manager-assets.zip" ]
+if "$BACKUP_COMMAND" --manager-assets 'manager-../other' >> "$BACKUP_LOG" 2>&1; then
+    echo 'Accepted an unsafe Manager asset source'
+    exit 1
+fi
+touch "$UPLOAD_DIR/fail"
+echo assets > "$stage/manager-assets.zip"
+if "$BACKUP_COMMAND" --manager-assets "${stage##*/}" >> "$BACKUP_LOG" 2>&1; then
+    echo 'Manager upload failure ignored'
+    exit 1
+fi
+[ "$(cat "$(backups | tail -1)/manager-assets.zip")" = assets ]
 CHOICE=local
 (main --setup-backups)
 [ ! -e "$config" ]
