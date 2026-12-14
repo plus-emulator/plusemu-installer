@@ -1671,13 +1671,14 @@ EOF
 
 manager_login() {
     local url=https://manager.$DOMAIN
-    local -a probe=(curl -fsS --max-time 8 -o /dev/null)
-    [ "$("${probe[@]}" -w '%{http_code}' "$url/login")" = 200 ] &&
-        [ "$("${probe[@]}" -w '%{http_code} %{redirect_url}' "$url/")" = "302 $url/login" ]
+    local -a probe=(curl -fsS --max-time 8)
+    [[ $("${probe[@]}" "$url/login") == *"Plus Manager"* ]] &&
+        [ "$("${probe[@]}" -o /dev/null -w '%{http_code} %{redirect_url}' "$url/")" = "302 $url/login" ]
 }
 
 manager_proxy() (
-    local site=$NGINX_DIR/conf.d/plusemu-manager.conf config result changed=no previous='' url=https://manager.$DOMAIN
+    local site=$NGINX_DIR/conf.d/plusemu-manager.conf config result backup changed=no previous='' url=https://manager.$DOMAIN
+    local CF_ERROR='' CF_ZONE=''
     local -a manager=(runuser -u plus-manager -- env -i -C "$MANAGER_DIR" PATH=/usr/bin:/bin)
     config=$(manager_site) || return 1
     if [ -e "$site" ]; then
@@ -1689,6 +1690,7 @@ manager_proxy() (
         printf '%s\n' "$config" > "$site" || return 1
         changed=yes
     fi
+    # shellcheck disable=SC2317 # Called by the EXIT trap.
     restore_manager() {
         if [ "$changed" = yes ]; then rm -f "$site"; fi
         if [ -n "$previous" ]; then
@@ -1701,11 +1703,24 @@ manager_proxy() (
         echo "$result"
         return 1
     fi
+    if [ -n "$CLOUDFLARE_TOKEN" ]; then
+        if [[ ! $SERVER_IP =~ ^[0-9]+(\.[0-9]+){3}$ ]] || [ "$(remote_database_list "$SERVER_IP")" != "$SERVER_IP" ]; then
+            say "  Could not determine the server IPv4 address. Check the network and retry."
+            return 1
+        fi
+        if ! cf_api GET "/zones?name=$DOMAIN" || ! CF_ZONE=$(jq -er '.result[0].id // empty' <<< "$CF_BODY") ||
+            ! cloudflare_proxy_dns "manager.$DOMAIN"; then
+            say "  Could not set up manager.$DOMAIN. Check Zone Read and DNS Edit for $DOMAIN. ${CF_ERROR:-}"
+            return 1
+        fi
+        unset CLOUDFLARE_TOKEN
+    fi
     if ! "${manager[@]}" grep -Fxq "APP_URL=$url" .env || ! "${manager[@]}" grep -Fxq 'TRUSTED_PROXIES=127.0.0.1' .env; then
-        previous=$("${manager[@]}" mktemp .env.XXXXXXXX) || return 1
-        "${manager[@]}" cp .env "$previous" || return 1
-        "${manager[@]}" sed -i -e '/^TRUSTED_PROXIES=/d' -e '/^APP_URL=/d' \
-            -e "\$a APP_URL=$url\\nTRUSTED_PROXIES=127.0.0.1" .env || return 1
+        backup=$("${manager[@]}" mktemp .env.XXXXXXXX) || return 1
+        "${manager[@]}" cp .env "$backup" || return 1
+        previous=$backup
+        "${manager[@]}" sed -i -e "1i APP_URL=$url\nTRUSTED_PROXIES=127.0.0.1" \
+            -e '/^TRUSTED_PROXIES=/d' -e '/^APP_URL=/d' .env || return 1
         systemctl restart plus-manager || return 1
         manager_wait || return 1
     fi
@@ -1716,29 +1731,27 @@ manager_proxy() (
 
 manager_publish() (
     set +x
-    local host=manager.$DOMAIN CF_ERROR='' CF_ZONE='' CLOUDFLARE_TOKEN=${manager_token:-}
+    local host=manager.$DOMAIN CLOUDFLARE_TOKEN=${manager_token:-}
     if [[ ! $DOMAIN =~ ^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$ ]] || [ "${WS_HOST,,}" = "$host" ]; then
         say "  Check the domain and WebSocket address in $STATE_FILE. Manager needs its own hostname."
         return 1
     fi
-    if ! openssl x509 -in "$SSL_DIR/cert.pem" -noout -checkhost "$host" | grep -q 'does match certificate'; then
+    if ! grep -qs 'default 0;' "$REAL_IP_CONF"; then
+        say "  Refresh the trusted Cloudflare addresses with sudo plusemu-cloudflare-ips before publishing Manager."
+        return 1
+    fi
+    if ! openssl x509 -in "$SSL_DIR/cert.pem" -noout -checkend 0 > /dev/null ||
+        ! openssl x509 -in "$SSL_DIR/cert.pem" -noout -checkhost "$host" | grep -q 'does match certificate'; then
         say "  The hotel needs an HTTPS certificate that covers $host."
         return 1
     fi
     if [ -z "$CLOUDFLARE_TOKEN" ]; then
-        read_secret CLOUDFLARE_TOKEN "Paste a Cloudflare token with Zone Read and DNS Edit for $DOMAIN" || true
+        read_secret CLOUDFLARE_TOKEN "Paste a Cloudflare token with Zone Read and DNS Edit for $DOMAIN, or press Enter to use existing DNS" || true
     fi
-    if [ -z "$CLOUDFLARE_TOKEN" ]; then
-        if [ -f "$NGINX_DIR/conf.d/plusemu-manager.conf" ] && manager_login; then return 0; fi
+    if [ -z "$CLOUDFLARE_TOKEN" ] && ! getent ahosts "$host" > /dev/null; then
         say "  To create the DNS record for $host, provide a Cloudflare token at the prompt or set PLUSEMU_CLOUDFLARE_TOKEN."
         return 1
     fi
-    if ! cf_api GET "/zones?name=$DOMAIN" || ! CF_ZONE=$(jq -er '.result[0].id // empty' <<< "$CF_BODY") ||
-        ! cloudflare_proxy_dns "$host"; then
-        say "  Could not set up $host. Check Zone Read and DNS Edit for $DOMAIN. ${CF_ERROR:-}"
-        return 1
-    fi
-    unset CLOUDFLARE_TOKEN
     manager_proxy || return 1
     if ! manager_login; then
         say "  Could not verify https://$host/login yet. Check Cloudflare DNS and Full (strict) TLS, then wait for DNS to update."
@@ -1804,7 +1817,9 @@ EOF
     systemctl enable --now plus-manager
     manager_wait || die "Plus Manager did not start. Check sudo journalctl -u plus-manager -n 50."
     if [ -f "$MANAGER_CREDENTIALS" ]; then say "  First login: sudo cat $MANAGER_CREDENTIALS"; fi
-    if is_local || [ -z "${DOMAIN:-}" ]; then
+    if [ -z "${DOMAIN:-}" ]; then
+        say "  No domain is saved in $STATE_FILE. Set up a hotel domain before publishing Manager."
+    elif is_local; then
         ok "Plus Manager is running at http://127.0.0.1:8000/login on this computer."
     elif manager_publish; then
         ok "Sign in to Plus Manager at https://manager.$DOMAIN/login"
@@ -4423,7 +4438,7 @@ cloudflare_setup() { # runs every step with CLOUDFLARE_TOKEN; on failure CLOUDFL
 }
 
 read_secret() { # read_secret <variable> <question>: a hidden answer from the terminal; fails without one
-    local choice
+    local answer
     [ "${PLUSEMU_YES:-0}" != 1 ] || return 1
     printf '  %s: ' "$2" >&3
     IFS= read -rs answer < "$TTY" 2> /dev/null || return 1
@@ -4434,8 +4449,9 @@ read_secret() { # read_secret <variable> <question>: a hidden answer from the te
 connect_cloudflare() {
     step "Connecting your hotel to Cloudflare"
     # A trace (bash -x) would print the token, so it stays off until the token is gone.
-    local trace=${-//[^x]/} token=${PLUSEMU_CLOUDFLARE_TOKEN:-} question retry
+    local trace=${-//[^x]/} token question retry
     { set +x; } 2> /dev/null
+    token=${PLUSEMU_CLOUDFLARE_TOKEN:-}
     unset PLUSEMU_CLOUDFLARE_TOKEN
     CLOUDFLARE_ERROR=
     say "  Your setup guide: ${bold}${cyan}http://$SERVER_IP/$GUIDE_TOKEN/${reset}"

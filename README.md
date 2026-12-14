@@ -749,24 +749,24 @@ plusemu-update
 
 ### Plus Manager on Linux
 
-On a hotel set up with the Linux installer, run this command on its own.
+On a new Linux hotel, choose **yes** when asked to install [Plus Manager](https://github.com/plus-emulator/plus-manager), or set `PLUSEMU_MANAGER=1`. The default is no. The installer uses your Cloudflare token to publish the sign-in page at `https://manager.<your-domain>/login`. You can open it from any device. You need a Manager account to access the panel.
+
+To add Manager to an existing hotel or repair an install that only gave you a local address, run this command on its own.
 
 ```bash
 sudo plusemu-update --install-manager
 ```
 
-If you do not have the update command, run `sudo bash install.sh --install-manager` from the current installer folder. A new Linux installation also asks whether to add [Plus Manager](https://github.com/plus-emulator/plus-manager). The default is no.
+If you do not have the update command, run `sudo bash install.sh --install-manager` from the current installer folder.
 
-The build needs 6 GB of free space under `/opt` and 2 GB of available memory including swap. Keep port `8000` free. If these requirements are not met, a new hotel still installs. Add Manager later with the command above. The installer builds the latest release, creates a separate MariaDB account for the hotel tables and starts the `plus-manager` service. It leaves the running hotel and its web server alone. Running the command again keeps your Manager version, settings and logins. The installer leaves manual installations in `/opt/plus-manager` alone.
+1. Paste a Cloudflare token for your hotel domain at the hidden prompt. It needs **Zone Read** and **DNS Edit**. For unattended setup, supply `PLUSEMU_CLOUDFLARE_TOKEN` through the process environment. The installer does not save the token.
+2. The installer creates a proxied A record for `manager` or enables the proxy on a matching record. If you already created the proxied record, press Enter to use it. Keep port `8000` private. nginx serves the login over HTTPS using the hotel's certificate.
+3. On the first install, run `sudo cat /etc/plusemu/manager-login` on the hotel server. Save the password privately. Sign in, change it and remove the initial login file with `sudo rm /etc/plusemu/manager-login`.
+4. If the public check fails, check the DNS record, the certificate for `manager.<your-domain>` and Cloudflare's **Full (strict)** setting. Wait for DNS to update, then rerun the command. It keeps existing accounts, data and the installed Manager version. It leaves manual installations in `/opt/plus-manager` alone.
 
-1. On the hotel computer, run `sudo cat /etc/plusemu/manager-login`. Save the first admin password privately.
-2. If the hotel runs on a server, open an SSH tunnel from your computer. Replace `user@server` with your SSH login and leave the terminal open.
-   ```bash
-   ssh -N -L 8000:127.0.0.1:8000 user@server
-   ```
-3. Open [Plus Manager](http://127.0.0.1:8000/login). Change your password and remove the initial login file with `sudo rm /etc/plusemu/manager-login`.
+The build needs 6 GB free under `/opt`, 2 GB of available memory including swap and a free port `8000`. A new hotel still installs if these resources are missing. Add Manager later with the command above. A `--local` hotel keeps [the local sign-in page](http://127.0.0.1:8000/login) and skips Cloudflare.
 
-Manager listens only on this computer. Back up `/opt/plus-manager/.env` and `/opt/plus-manager/storage` separately. The service runs as `plus-manager`. It can edit hotel settings and catalogue data. Uploads need write access to the relevant hotel folders. The installer does not grant system service control, install `hab-converter` or enable backups from the panel. The systemd unit blocks `sudo` by default. See the [Manager setup guide](https://github.com/plus-emulator/plus-manager#connect-your-hotel) for asset imports and optional maintenance permissions.
+Back up `/opt/plus-manager/.env` and `/opt/plus-manager/storage` separately. The service runs as `plus-manager`. It can edit hotel settings and catalogue data. Uploads need write access to the relevant hotel folders. The installer does not grant system service control, install `hab-converter` or enable backups from the panel. The systemd unit blocks `sudo` by default. See the [Manager setup guide](https://github.com/plus-emulator/plus-manager#connect-your-hotel) for asset imports and optional maintenance permissions.
 
 ### Camera on an installed hotel
 
