@@ -315,17 +315,23 @@ fi
 [ "$(grep -c ' copyto ' "$UPLOAD_DIR/calls")" = "$((uploads + 1))" ]
 [ "$(cat "$(backups | tail -1)/manager-assets.zip")" = assets ]
 [ ! -e "$stage/manager-assets.zip" ]
-if "$BACKUP_COMMAND" --manager-assets 'manager-../other' >> "$BACKUP_LOG" 2>&1; then
+if "$BACKUP_COMMAND" --manager-assets 'manager-../other' 2> "$TEST_DIR/asset-error"; then
     echo 'Accepted an unsafe Manager asset source'
     exit 1
 fi
+grep -Fq 'Invalid Manager asset directory' "$TEST_DIR/asset-error" || { echo 'Missing Manager directory diagnostic'; exit 1; }
+if "$BACKUP_COMMAND" --manager-assets "${stage##*/}" 2> "$TEST_DIR/asset-error"; then
+    echo 'Accepted a missing Manager asset archive'
+    exit 1
+fi
+grep -Fq 'Missing or unsafe Manager asset archive' "$TEST_DIR/asset-error"
 touch "$UPLOAD_DIR/fail"
-echo assets > "$stage/manager-assets.zip"
+echo retry-assets > "$stage/manager-assets.zip"
 if "$BACKUP_COMMAND" --manager-assets "${stage##*/}" >> "$BACKUP_LOG" 2>&1; then
     echo 'Manager upload failure ignored'
     exit 1
 fi
-[ "$(cat "$(backups | tail -1)/manager-assets.zip")" = assets ]
+[ "$(cat "$(backups | tail -1)/manager-assets.zip")" = retry-assets ]
 CHOICE=local
 (main --setup-backups)
 [ ! -e "$config" ]
