@@ -3486,9 +3486,9 @@ upload_backup() (
     fi
     archive=$NIGHTLY_ROOT/upload.tar
     trap 'rm -f "$archive"' EXIT
-    local files=(database.sql.gz hotel.tar.gz settings.tar.gz)
-    if [ -f "$target/manager-assets.zip" ]; then files+=(manager-assets.zip); fi
-    tar -C "$target" -cf "$archive" "${files[@]}"
+    local archive_files=(database.sql.gz hotel.tar.gz settings.tar.gz)
+    if [ -f "$target/manager-assets.zip" ]; then archive_files+=(manager-assets.zip); fi
+    tar -C "$target" -cf "$archive" "${archive_files[@]}"
     "$RCLONE" --config "$config" copyto "$archive" "r2:$bucket/plusemu/${target##*/}.tar" --immutable
     touch "${STATE_FILE%/*}/r2.last"
     echo "$(date) Uploaded ${target##*/} to R2"
@@ -3505,9 +3505,15 @@ nightly_backup() {
     fi
     install -d -m 700 "$BACKUP_ROOT" "$NIGHTLY_ROOT"
     if (( $# )); then
-        [[ $# == 2 && $1 == --manager-assets && $2 =~ ^manager-[a-zA-Z0-9_-]+$ ]] || return 1
+        [[ $# == 2 && $1 == --manager-assets && $2 =~ ^manager-[a-zA-Z0-9_-]+$ ]] || {
+            echo 'Invalid Manager asset directory.' >&2
+            return 1
+        }
         assets=$BACKUP_ROOT/$2/manager-assets.zip
-        [[ ! -L $BACKUP_ROOT/$2 && -f $assets && ! -L $assets && -O $assets && -s $assets ]] || return 1
+        [[ ! -L $BACKUP_ROOT/$2 && -f $assets && ! -L $assets && -O $assets && -s $assets ]] || {
+            echo 'Missing or unsafe Manager asset archive.' >&2
+            return 1
+        }
     fi
     database_mb=$(mariadb --protocol=socket -uroot -N -e "SELECT COALESCE(ROUND(SUM(data_length + index_length) / 1048576), 0) FROM information_schema.tables WHERE table_schema = 'plus'")
     free_mb=$(df -Pm "$NIGHTLY_ROOT" | awk 'NR == 2 {print $4}')
