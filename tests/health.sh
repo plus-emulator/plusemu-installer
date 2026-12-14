@@ -163,6 +163,7 @@ export PATH=$TEST_DIR/fakebin:$PATH
 
 openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -keyout "$SSL_DIR/key.pem" -out "$SSL_DIR/cert.pem" -subj /CN=example.com 2> /dev/null
 mkdir "$NIGHTLY_ROOT/20261023-040000-000000000"
+touch "$NIGHTLY_ROOT/20261023-040000-000000000"/{database.sql.gz,hotel.tar.gz}
 echo "$(date) HTTPS is accepted only from Cloudflare's 22 address ranges." > "$CLOUDFLARE_LOG"
 touch "$BACKUP_COMMAND"
 
@@ -284,15 +285,21 @@ expect_ok
 # The newest backup must be younger than 12 hours. Allow time for the first run.
 touch -d '13 hours ago' "$NIGHTLY_ROOT/20261023-040000-000000000"
 expect_problem 'The scheduled backup: The newest scheduled backup'
+mkdir "$NIGHTLY_ROOT"/20261024-040000-00000000{2,3}
+touch "$NIGHTLY_ROOT/20261024-040000-000000002/database.sql.gz"
+touch "$NIGHTLY_ROOT/20261024-040000-000000003/hotel.tar.gz"
+expect_problem 'The scheduled backup'
 mkdir "$NIGHTLY_ROOT/20261024-040000-000000000.partial"
 expect_problem 'The scheduled backup'
 mkdir "$NIGHTLY_ROOT/20261024-040000-000000001"
+touch "$NIGHTLY_ROOT/20261024-040000-000000001"/{database.sql.gz,hotel.tar.gz}
 expect_ok
 rm -r "${NIGHTLY_ROOT:?}"/*
 expect_ok
 touch -d '13 hours ago' "$BACKUP_COMMAND"
 expect_problem 'The scheduled backup'
 mkdir "$NIGHTLY_ROOT/20261024-040000-000000001"
+touch "$NIGHTLY_ROOT/20261024-040000-000000001"/{database.sql.gz,hotel.tar.gz}
 expect_ok
 
 touch -d '13 hours ago' "$TEST_DIR/etc/r2.conf"
