@@ -102,6 +102,7 @@ $AirManifestUrl = Get-Setting 'AIR_MANIFEST_URL' 'https://assets.plusemu.dev/air
 $LanguageManifestUrl = Get-Setting 'LANGUAGE_MANIFEST_URL' 'https://assets.plusemu.dev/language'
 # The AIR client's game port: the emulator's Flash listener, open to every address.
 $AirPort = 30000
+$script:ManagerLoginUrl = ''
 $script:TotalSteps = 13
 $script:Step = 0
 
@@ -3537,6 +3538,11 @@ function Complete-Install {
     Write-Host ''
     Write-Host "  Retrieve saved passwords (Administrator PowerShell): Get-Content $StateFile"
     Write-Host '  Update the emulator, client and hotel files later (Administrator PowerShell): plusemu-update'
+    if ($script:ManagerLoginUrl) {
+        Write-Host "  Plus Manager: $script:ManagerLoginUrl (first login in $StateDir\manager-login.txt)"
+    } else {
+        Write-Host '  Add or repair Plus Manager later (Administrator PowerShell): plusemu-update -InstallManager'
+    }
     if (@(Get-ClientThemeIds (Join-Path $HotelRoot 'client-themes')).Count) { Write-Host '  Choose other client themes later: plusemu-update -Themes' }
     Write-Host "  Nightly backups of the database and your settings: $NightlyRoot"
     Write-Host "  Check the hotel now (Administrator PowerShell): & '$HealthScript' (it runs every 5 minutes; log: $HealthLog)"
@@ -4462,7 +4468,11 @@ function Install-ManagerService($Url) {
         Run $shawl add --name PlusManager --cwd $dir --log-dir "$dir\storage\logs" '--' "$dir\plus-manager.exe" serve --host 127.0.0.1 --port 8000
     }
     $identity = 'NT SERVICE\PlusManager'
-    Run sc.exe config PlusManager obj= $identity start= auto depend= MariaDB
+    try { Run sc.exe config PlusManager obj= $identity start= auto depend= MariaDB }
+    catch {
+        if (-not $service) { Run sc.exe delete PlusManager }
+        throw
+    }
     Run icacls.exe $dir /grant:r "${identity}:(OI)(CI)RX" /Q
     Run icacls.exe "$dir\storage" /grant:r "${identity}:(OI)(CI)M" /Q
     foreach ($folder in 'hotel-files','client') {
@@ -4499,7 +4509,8 @@ function Install-Manager {
         if (-not (Test-ManagerLogin $url)) {
             throw "Cannot verify $url/login. Check the proxied manager A record, HTTPS and Cloudflare Full (strict), then retry."
         }
-        Ok "Plus Manager: $url/login"
+        $script:ManagerLoginUrl = "$url/login"
+        Ok "Plus Manager: $script:ManagerLoginUrl"
     } finally {
         $script:CloudflareToken = $null
         Remove-Item Env:PLUSEMU_CLOUDFLARE_TOKEN -ErrorAction SilentlyContinue
