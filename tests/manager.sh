@@ -138,6 +138,7 @@ select_manager
     real_ip_conf '192.0.2.0/24' >"$REAL_IP_CONF"
     request_limits
     nginx() { [ ! -e "$tmp/reject" ]; }
+    getent() { [ "$2" = manager.example.com ] && [ -f "$tmp/resolves" ]; }
     curl() {
         case "$*" in
             *ipify.org*) echo 192.0.2.10 ;;
@@ -170,6 +171,7 @@ select_manager
     echo hidden-token >"$TTY"
     echo '[]' >"$tmp/dns"
     echo 'CUSTOM=unchanged' >>"$env_file"
+    echo 'TRUSTED_PROXIES=10.10.10.10' >>"$env_file"
     (main update --install-manager)
     if ! grep -q 'https://manager.example.com/login' "$tmp/terminal"; then
         echo 'Missing Manager HTTPS login on a local-only upgrade' >&4
@@ -186,7 +188,10 @@ select_manager
     grep -Fq 'ssl_certificate ' "$site"
     grep -q 'reload nginx' "$tmp/services"
     grep -q 'restart plus-manager' "$tmp/services"
-    grep -qx 'APP_URL=https://manager.example.com' "$env_file"
+    if ! grep -qx 'APP_URL=https://manager.example.com' "$env_file"; then
+        echo 'A proxy setting on the last line lost the public Manager URL' >&4
+        exit 1
+    fi
     grep -qx 'TRUSTED_PROXIES=127.0.0.1' "$env_file"
     grep -qx 'CUSTOM=unchanged' "$env_file"
     grep -qx 'APP_KEY=test-key' "$env_file"
@@ -218,10 +223,28 @@ select_manager
     touch "$tmp/reject"
     if (main --install-manager); then echo 'Manager ignored nginx failure' >&4; exit 1; fi
     [ ! -e "$site" ]
+    [ "$(cat "$tmp/dns")" = '[]' ]
     rm "$tmp/reject"
+    real_ip_conf '192.0.2.0/24' unchecked >"$REAL_IP_CONF"
+    if (main --install-manager); then echo 'Manager ignored unchecked Cloudflare IPs' >&4; exit 1; fi
+    [ "$(cat "$tmp/dns")" = '[]' ]
+    real_ip_conf '192.0.2.0/24' >"$REAL_IP_CONF"
     : >"$TTY"
     if (main --install-manager); then echo 'Manager reported success without DNS' >&4; exit 1; fi
     grep -q 'plusemu-update --install-manager' "$tmp/terminal"
+    touch "$tmp/resolves"
+    cp "$tmp/config" "$env_file"
+    if (systemctl() { [ "$*" != 'reload nginx' ]; }; main --install-manager); then
+        echo 'Manager ignored a failed nginx reload' >&4
+        exit 1
+    fi
+    cmp "$tmp/config" "$env_file"
+    [ ! -e "$site" ]
+    (main --install-manager)
+    grep -qx 'APP_URL=https://manager.example.com' "$env_file"
+    cmp "$tmp/public-site" "$site"
+    [ "$(cat "$tmp/dns")" = '[]' ]
+    rm "$site"
     echo '[]' >"$tmp/dns"
     : >"$tmp/writes"
     rm -f "$unit"
