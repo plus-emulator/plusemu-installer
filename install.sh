@@ -3473,37 +3473,44 @@ CONF
 )
 
 upload_backup() (
-    local target=$1 config=${STATE_FILE%/*}/r2.conf bucket archive
+    local target=$1 scope=$2 config=${STATE_FILE%/*}/r2.conf bucket archive
+    shift 2
     [ -f "$config" ] || return 0
     bucket=$(sed -n '1s/^# bucket = //p' "$config")
     [[ $bucket =~ ^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$ ]] || { echo "Invalid R2 bucket name."; return 1; }
     local free_mb size_mb
-    free_mb=$(df -Pm "$NIGHTLY_ROOT" | awk 'NR == 2 {print $4}')
-    size_mb=$(du -sm "$target" | cut -f1)
+    free_mb=$(df -Pm "$NIGHTLY_ROOT" | awk 'NR == 2 {print $4}') || return 1
+    size_mb=$(du -sm "$target" | cut -f1) || return 1
     if [ "$free_mb" -lt $((size_mb + 2048)) ]; then
         echo "$(date) Not enough space to pack the backup for R2."
         return 1
     fi
     archive=$NIGHTLY_ROOT/upload.tar
     trap 'rm -f "$archive"' EXIT
-    local archive_files=(database.sql.gz hotel.tar.gz settings.tar.gz)
-    if [ -f "$target/manager-assets.zip" ]; then archive_files+=(manager-assets.zip); fi
-    tar -C "$target" -cf "$archive" "${archive_files[@]}"
-    "$RCLONE" --config "$config" copyto "$archive" "r2:$bucket/plusemu/${target##*/}.tar" --immutable
-    touch "${STATE_FILE%/*}/r2.last"
+    tar -C "$target" -cf "$archive" "$@" || return 1
+    "$RCLONE" --config "$config" copyto "$archive" "r2:$bucket/plusemu/${target##*/}${scope:+-$scope}.tar" --immutable || return 1
+    if [ -z "$scope" ]; then touch "${STATE_FILE%/*}/r2.last" || return 1; fi
     echo "$(date) Uploaded ${target##*/} to R2"
 )
 
 # The plusemu-backup command. It saves what a download cannot bring back: the database,
 # the settings, the website's uploads, the hotel's texts and the owner's plugins and themes.
 nightly_backup() {
-    local target partial free_mb database_mb path saved=() settings=() assets=''
+    local target partial free_mb database_mb=0 path saved=() settings=() assets='' scope='' archive_files=()
     exec 9> "$LOCK_FILE"
     if ! flock -w "${BACKUP_LOCK_WAIT:-3600}" 9; then
         echo "$(date) An update is still running; no backup was made."
         return 1
     fi
     install -d -m 700 "$BACKUP_ROOT" "$NIGHTLY_ROOT"
+    if [[ ${1:-} == --manager-scope ]]; then
+        [[ ( $# == 2 && $2 == database ) || ( $# == 4 && $2 == files ) ]] || {
+            echo 'Invalid Manager backup scope.' >&2
+            return 1
+        }
+        scope=$2
+        shift 2
+    fi
     if (( $# )); then
         [[ $# == 2 && $1 == --manager-assets && $2 =~ ^manager-[a-zA-Z0-9_-]+$ ]] || {
             echo 'Invalid Manager asset directory.' >&2
@@ -3515,7 +3522,9 @@ nightly_backup() {
             return 1
         }
     fi
-    database_mb=$(mariadb --protocol=socket -uroot -N -e "SELECT COALESCE(ROUND(SUM(data_length + index_length) / 1048576), 0) FROM information_schema.tables WHERE table_schema = 'plus'")
+    if [ "$scope" != files ]; then
+        database_mb=$(mariadb --protocol=socket -uroot -N -e "SELECT COALESCE(ROUND(SUM(data_length + index_length) / 1048576), 0) FROM information_schema.tables WHERE table_schema = 'plus'")
+    fi
     free_mb=$(df -Pm "$NIGHTLY_ROOT" | awk 'NR == 2 {print $4}')
     if [ "$free_mb" -lt $((database_mb + 2048)) ]; then
         echo "$(date) Only $free_mb MB free in $NIGHTLY_ROOT; no backup was made."
@@ -3524,23 +3533,32 @@ nightly_backup() {
     target=$NIGHTLY_ROOT/$(date -u +%Y%m%d-%H%M%S-%N)
     partial=$target.partial
     install -d -m 700 "$partial"
-    mariadb-dump --protocol=socket -uroot --single-transaction --routines --triggers --events plus | gzip > "$partial/database.sql.gz"
-    for path in emulator/Config emulator/plugins client/configuration client/plugins client/themes cms/.env cms/storage/app atom-rust/.env hotel-files/gamedata camera; do
-        if [ -e "$HOTEL_ROOT/$path" ]; then saved+=("$path"); fi
-    done
-    # Exit code 1 only means a file changed while it was read. The staged plugin copies are the emulator's own cache.
-    tar -C "$HOTEL_ROOT" --exclude=emulator/plugins/.staging --warning=no-file-changed -czf "$partial/hotel.tar.gz" "${saved[@]}" || [ "$?" = 1 ]
-    for path in "$STATE_FILE" "$VERSIONS_FILE" "$SSL_DIR"; do
-        if [ -e "$path" ]; then settings+=("${path#/}"); fi
-    done
-    tar -C / -czf "$partial/settings.tar.gz" "${settings[@]}"
-    if [ -n "$assets" ]; then mv "$assets" "$partial/manager-assets.zip"; fi
+    if [ "$scope" != files ]; then
+        mariadb-dump --protocol=socket -uroot --single-transaction --routines --triggers --events plus | gzip > "$partial/database.sql.gz"
+        archive_files+=(database.sql.gz)
+    fi
+    if [ "$scope" != database ]; then
+        for path in emulator/Config emulator/plugins client/configuration client/plugins client/themes cms/.env cms/storage/app atom-rust/.env hotel-files/gamedata camera; do
+            if [ -e "$HOTEL_ROOT/$path" ]; then saved+=("$path"); fi
+        done
+        # Exit code 1 only means a file changed while it was read. The staged plugin copies are the emulator's own cache.
+        tar -C "$HOTEL_ROOT" --exclude=emulator/plugins/.staging --warning=no-file-changed -czf "$partial/hotel.tar.gz" "${saved[@]}" || [ "$?" = 1 ]
+        for path in "$STATE_FILE" "$VERSIONS_FILE" "$SSL_DIR"; do
+            if [ -e "$path" ]; then settings+=("${path#/}"); fi
+        done
+        tar -C / -czf "$partial/settings.tar.gz" "${settings[@]}"
+        archive_files+=(hotel.tar.gz settings.tar.gz)
+        if [ -n "$assets" ]; then
+            mv "$assets" "$partial/manager-assets.zip"
+            archive_files+=(manager-assets.zip)
+        fi
+    fi
     mv "$partial" "$target"
     find "$NIGHTLY_ROOT" -mindepth 1 -maxdepth 1 -type d -name '*.partial' -exec rm -rf {} +
     find "$NIGHTLY_ROOT" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*' -print0 |
         sort -z | head -z -n -"$KEEP_NIGHTLY" | xargs -0r -I% find % -maxdepth 0 -mtime +6 -exec rm -rf -- {} +
     echo "$(date) Backup saved in $target"
-    upload_backup "$target"
+    upload_backup "$target" "$scope" "${archive_files[@]}" || return 74
 }
 
 install_backup_command() {
@@ -4106,15 +4124,18 @@ health_disk() {
 }
 
 health_backup() {
-    local backups state=${STATE_FILE%/*}
+    local backup newest='' state=${STATE_FILE%/*}
     if [ -f "$state/r2.conf" ] && [ -z "$(find "$state" -maxdepth 1 \( -name r2.conf -o -name r2.last \) -mmin -720)" ]; then
         echo "No successful R2 upload in the last 12 hours."
         return 1
     fi
-    backups=$(find "$NIGHTLY_ROOT" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*' ! -name '*.partial' 2> /dev/null || true)
-    if [ -n "$backups" ] && [ -n "$(find "$NIGHTLY_ROOT" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*' ! -name '*.partial' -mmin -720)" ]; then return 0; fi
+    for backup in "$NIGHTLY_ROOT"/[0-9]*; do
+        [[ $backup != *.partial && -f $backup/database.sql.gz && -f $backup/hotel.tar.gz ]] || continue
+        if [[ $backup -nt $newest ]]; then newest=$backup; fi
+    done
+    if [ -n "$newest" ] && [ -n "$(find "$newest" -maxdepth 0 -mmin -720)" ]; then return 0; fi
     # A new hotel has no backup before its first run.
-    if [ -z "$backups" ] && [ -n "$(find "$BACKUP_COMMAND" -mmin -720 2> /dev/null)" ]; then return 0; fi
+    if [ -z "$newest" ] && [ -n "$(find "$BACKUP_COMMAND" -mmin -720 2> /dev/null)" ]; then return 0; fi
     echo "The newest scheduled backup in $NIGHTLY_ROOT is older than 12 hours."
     return 1
 }
