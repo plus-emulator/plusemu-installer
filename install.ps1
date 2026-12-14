@@ -22,6 +22,8 @@
 # or, when that command is missing, with the installer itself:
 #   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/plus-emulator/plusemu-installer/main/install.ps1))) -Update
 # -WithAssets is accepted for older instructions and ignored: the hotel files are always part of an update.
+# To add Plus Manager later: plusemu-update -InstallManager
+# PLUSEMU_MANAGER=1 installs it during hotel setup. Use 0 to skip it.
 # Set up the camera on a hotel that is already installed: plusemu-update -InstallCamera
 # -WithAir (or PLUSEMU_AIR=1) sets up the Habbo AIR client for players who use HabboCustomLauncher. Updates keep it on.
 # Turn it on for a hotel that is already installed: plusemu-update -WithAir
@@ -33,7 +35,7 @@
 # -Rust (or PLUSEMU_BACKEND=rust) makes the website with Atom Nuxt and atom-rust instead of Atom CMS. Atom CMS stays
 # for housekeeping only. Switch an installed hotel with: plusemu-update -Rust. There is no way back to PHP.
 
-param([string]$GuideMode, [switch]$Local, [switch]$Update, [switch]$Check, [switch]$Yes, [switch]$Rollback, [switch]$Assets, [switch]$WithAssets, [switch]$InstallCamera, [switch]$WithAir, [string]$Language, [switch]$Themes, [switch]$Rust)
+param([string]$GuideMode, [switch]$Local, [switch]$Update, [switch]$Check, [switch]$Yes, [switch]$Rollback, [switch]$Assets, [switch]$WithAssets, [switch]$InstallManager, [switch]$InstallCamera, [switch]$WithAir, [string]$Language, [switch]$Themes, [switch]$Rust)
 
 function Get-Setting($Name, $Default) {
     $value = [Environment]::GetEnvironmentVariable($Name)
@@ -326,7 +328,7 @@ function Get-PublishedHash($SumsFile, $Asset) {
 
 # Downloads $Base/$Asset and checks it against the SHA256SUMS next to it, when there is one.
 # Returns $false when the asset is not there, and stops on a wrong checksum.
-function Get-CheckedDownload($Base, $Asset, $File) {
+function Get-CheckedDownload($Base, $Asset, $File, [switch]$RequireHash) {
     $options = @('-fsSL', '--retry', '3')
     if ($Asset -eq (Get-PackLocation).Name) { $options = @('-fL', '--retry', '3', '--progress-bar') }
     if ((Invoke-Curl ($options + @('-o', $File, "$Base/$Asset"))).Code -ne 0) { return $false }
@@ -335,7 +337,7 @@ function Get-CheckedDownload($Base, $Asset, $File) {
     $expected = $null
     if ($status -eq '200') { $expected = Get-PublishedHash $sums $Asset }
     Remove-Item $sums -ErrorAction SilentlyContinue
-    if ($status -eq '404') { return $true }   # older releases publish no checksums
+    if ($status -eq '404' -and -not $RequireHash) { return $true }   # older releases publish no checksums
     if ($status -ne '200') { throw "Could not download the checksums for $Asset. Nothing was changed. Try again later." }
     if (-not $expected -or (Get-FileHash $File -Algorithm SHA256).Hash -ne $expected.ToUpper()) {
         throw "The download of $Asset does not match its published checksum. Nothing was changed. Try again later."
@@ -645,6 +647,7 @@ function Write-UpdateCommand {
 #   plusemu-update [-Check] [-Yes] [-Assets] [-Rollback]
 # Switch the hotel's language: plusemu-update -Language <code>
 # Choose the client themes: plusemu-update -Themes
+# Add Plus Manager: plusemu-update -InstallManager
 # Switch the website to Atom Nuxt and atom-rust: plusemu-update -Rust
 # When this file is missing, run the update once from the installer itself (Administrator PowerShell):
 #   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/plus-emulator/plusemu-installer/main/install.ps1))) -Update
@@ -850,6 +853,7 @@ function Read-Answers {
     $script:DiscordWebhookNew = [bool]$webhook
     $air = Resolve-Air $false
     $theme = Select-Theme $backend
+    $manager = Resolve-Manager -Fresh
 
     Write-Host ''
     Write-Host "  Website:    $(if ($isLocal) { 'http://localhost' } else { "https://$domain" })"
@@ -858,6 +862,7 @@ function Read-Answers {
     Write-Host "  Admin:      $user ($mail)"
     Write-Host "  Theme:      $theme"
     if ($backend -eq 'rust') { Write-Host '  Backend:    Rust: Atom Nuxt and atom-rust (Atom CMS stays for housekeeping)' }
+    if ($manager) { Write-Host '  Plus Manager: on' }
     if ($air) { Write-Host '  AIR client: on (players can also use HabboCustomLauncher)' }
     if ($isLocal) {
         Write-Host '  Local install: only this PC can open the hotel. There is no HTTPS and no Cloudflare.'
@@ -874,7 +879,7 @@ function Read-Answers {
 
     $script:state = [pscustomobject]@{
         Domain = $domain; WsUrl = $ws; HotelName = $name; AdminUser = $user; AdminEmail = $mail
-        GuideMode = $selectedMode; DiscordWebhook = $webhook; Local = $isLocal; Air = $air; AirGameHost = ''
+        GuideMode = $selectedMode; DiscordWebhook = $webhook; Local = $isLocal; Manager = $manager; Air = $air; AirGameHost = ''
         Language = Resolve-Language; FurniLanguage = 'en'; Theme = $theme; Backend = $backend
         AdminPassword = New-AdminPassword; DbPassword = New-Secret 32; DbRootPassword = New-Secret 32
     }
@@ -3401,7 +3406,7 @@ function Connect-Cloudflare {
         if ([Net.NetworkCredential]::new('', $retry).Password.Trim() -eq 'skip') { break }
         $token = $retry
     }
-    $script:CloudflareToken = $null
+    if (-not $state.Manager -or $script:CloudflareError) { $script:CloudflareToken = $null }
     $token = $null
     $retry = $null
     if ($script:CloudflareError -and $state.CloudflareSetup -eq 'done') {
@@ -4250,6 +4255,273 @@ function Invoke-Update([switch]$Check, [switch]$Yes, [switch]$Rollback, [switch]
 }
 
 # -InstallCamera: set up the camera on a hotel that is already installed.
+function Resolve-Manager([switch]$Fresh) {
+    if ($env:PLUSEMU_MANAGER -eq '1') { return $true }
+    if ($env:PLUSEMU_MANAGER -eq '0') { return $false }
+    if ($env:PLUSEMU_MANAGER) { throw 'Set PLUSEMU_MANAGER to 1 or 0.' }
+    if (-not $Fresh -and $null -ne $state.PSObject.Properties['Manager']) { return [bool]$state.Manager }
+    return (Ask 'Install Plus Manager, the optional hotel control panel? (yes/no)' 'no') -in 'y', 'yes'
+}
+
+function Set-ManagerDns {
+    $name = "manager.$($state.Domain)"
+    $zones = @((Invoke-Cloudflare GET "/zones?name=$($state.Domain)").result | Where-Object { $_ })
+    if ($zones.Count -ne 1) { throw "Cannot find the Cloudflare zone for $name. Check Zone Read permission." }
+    $path = "/zones/$($zones[0].id)/dns_records"
+    $records = @((Invoke-Cloudflare GET "${path}?name=$name&per_page=100").result | Where-Object { $_.type -in 'A', 'AAAA', 'CNAME' })
+    if ($records.Count -gt 1 -or ($records.Count -and ($records[0].type -ne 'A' -or $records[0].content -ne $ServerIp))) {
+        throw "$name already points elsewhere or has conflicting records. Check it in Cloudflare before retrying."
+    }
+    if (-not $records.Count) {
+        $null = Invoke-Cloudflare POST $path @{ type = 'A'; name = $name; content = $ServerIp; proxied = $true; ttl = 1 }
+    } elseif (-not $records[0].proxied) {
+        $null = Invoke-Cloudflare PATCH "$path/$($records[0].id)" @{ content = $ServerIp; proxied = $true }
+    }
+}
+
+function Set-ManagerSite {
+    Import-Module WebAdministration
+    $name = "manager.$($state.Domain)"
+    $site = 'PlusManager'
+    $folder = Join-Path $HotelRoot 'manager-proxy'
+    $cert = Get-HotelCertificate
+    $names = if ($cert) { Get-CertificateNames $cert }
+    if (-not $cert.HasPrivateKey -or $cert.NotAfter -le (Get-Date) -or ($name -notin $names -and "*.$($state.Domain)" -notin $names)) {
+        throw "The hotel's HTTPS certificate must cover $name. Finish Cloudflare setup first."
+    }
+    $existing = Get-Website -Name $site
+    if ($existing) {
+        $binding = Get-WebBinding -Name $site -Protocol https -Port 443 -HostHeader $name
+        if ($existing.physicalPath -ne $folder -or -not $binding -or $binding.sslFlags -ne 1) {
+            throw "Check the existing $site site in IIS. Its path or HTTPS binding differs."
+        }
+    } elseif ((Get-WebBinding -Protocol https -Port 443 -HostHeader $name) -or (Test-Path $folder) -or (Test-Path "IIS:\AppPools\$site")) {
+        throw "An existing IIS binding, pool or directory conflicts with $name."
+    }
+
+    $vars = 'system.webServer/rewrite/allowedServerVariables'
+    $apphost = 'MACHINE/WEBROOT/APPHOST'
+    foreach ($header in 'HTTP_X_FORWARDED_PROTO','HTTP_X_FORWARDED_HOST','HTTP_X_FORWARDED_PORT','HTTP_X_FORWARDED_FOR','HTTP_X_REAL_IP','HTTP_FORWARDED') {
+        if (-not (Get-WebConfiguration -PSPath $apphost -Filter "$vars/add[@name='$header']")) {
+            Add-WebConfigurationProperty -PSPath $apphost -Filter $vars -Name '.' -Value @{ name = $header }
+        }
+    }
+    $config = @"
+<configuration>
+  <system.webServer>
+    <security><requestFiltering><requestLimits maxAllowedContentLength="71303168" /></requestFiltering></security>
+    <httpProtocol><customHeaders>
+      <add name="X-Frame-Options" value="DENY" />
+      <add name="X-Robots-Tag" value="noindex" />
+      <add name="Cache-Control" value="private, no-store" />
+    </customHeaders></httpProtocol>
+    <httpErrors existingResponse="PassThrough" />
+    <rewrite><rules><rule name="Plus Manager" stopProcessing="true">
+      <match url="(.*)" />
+      <conditions><add input="{HTTPS}" pattern="^on$" /></conditions>
+      <serverVariables>
+        <set name="HTTP_X_FORWARDED_PROTO" value="https" />
+        <set name="HTTP_X_FORWARDED_HOST" value="$name" />
+        <set name="HTTP_X_FORWARDED_PORT" value="443" />
+        <set name="HTTP_X_FORWARDED_FOR" value="{REMOTE_ADDR}" />
+        <set name="HTTP_X_REAL_IP" value="{REMOTE_ADDR}" />
+        <set name="HTTP_FORWARDED" value="" />
+      </serverVariables>
+      <action type="Rewrite" url="http://127.0.0.1:8000/{R:1}" />
+    </rule></rules></rewrite>
+  </system.webServer>
+</configuration>
+"@
+    $file = Join-Path $folder 'web.config'
+    if ($existing) {
+        if (-not (Test-Path $file) -or [IO.File]::ReadAllText($file) -ne $config) { throw "Check the custom rules in $file before retrying." }
+    } else {
+        try {
+            New-Item -ItemType Directory -Path $folder | Out-Null
+            Write-Utf8 $file $config
+            New-WebAppPool -Name $site | Out-Null
+            Set-ItemProperty "IIS:\AppPools\$site" -Name managedRuntimeVersion -Value ''
+            New-Website -Name $site -ApplicationPool $site -PhysicalPath $folder -Port 443 -HostHeader $name -Ssl -SslFlags 1 | Out-Null
+            $binding = Get-WebBinding -Name $site -Protocol https -Port 443 -HostHeader $name
+        } catch {
+            if (Get-Website -Name $site) { Remove-Website -Name $site }
+            if (Test-Path "IIS:\AppPools\$site") { Remove-WebAppPool -Name $site }
+            Remove-Item $file -ErrorAction SilentlyContinue
+            if ((Test-Path $folder) -and -not (Get-ChildItem $folder -Force)) { Remove-Item $folder }
+            throw
+        }
+    }
+    if ($binding.certificateHash -ne $cert.Thumbprint) { $binding.AddSslCertificate($cert.Thumbprint, 'My') }
+    if ((Get-Website -Name $site).state -ne 'Started') { Start-Website -Name $site }
+}
+
+function Test-ManagerLogin($Url) {
+    $options = @('-fsS', '--max-time', '8')
+    $page = Get-ProbeResult ($options + "$Url/login")
+    if ($page.Code -ne 0 -or $page.Output -notlike '*Plus Manager*') { return $false }
+    $redirect = Get-ProbeResult ($options + @('-o','NUL','-w','%{http_code} %{redirect_url}',"$Url/"))
+    return $redirect.Code -eq 0 -and $redirect.Output -eq "302 $Url/login"
+}
+
+function Initialize-Manager($Dir, $Url) {
+    $asset = 'plus-manager-windows-x86_64.zip'
+    $version = 'v0.8.0'
+    $zip = Join-Path $Dir $asset
+    if (-not (Get-CheckedDownload "https://github.com/plus-emulator/plus-manager/releases/download/$version" $asset $zip -RequireHash)) {
+        throw "Could not download Plus Manager $version."
+    }
+    Expand-Archive -Path $zip -DestinationPath $Dir -Force
+    Remove-Item $zip
+    New-Item -ItemType Directory -Force -Path "$Dir/storage/app","$Dir/storage/logs" | Out-Null
+    Copy-Item "$HotelRoot/emulator/service/shawl.exe" $Dir
+    $user = 'manager_' + (New-Secret 12)
+    $password = New-Secret 40
+    $hotel = $HotelRoot.Replace('\','/')
+    $proxy = if (-not $state.Local) { '127.0.0.1' }
+    Write-Utf8 "$Dir/.env" @"
+APP_NAME="Plus Manager"
+APP_ENV=production
+APP_DEBUG=false
+APP_KEY=
+APP_URL=$Url
+TRUSTED_PROXIES=$proxy
+SESSION_ENCRYPT=true
+SESSION_DRIVER=database
+DB_CONNECTION=sqlite
+DATABASE_URL=sqlite://storage/app/manager.sqlite?mode=rwc&journal_mode=wal
+HOTEL_DATABASE_URL=mysql://${user}:$password@127.0.0.1:3306/plus
+HOTEL_FILES_PATH=$hotel/hotel-files
+FIGURE_XML_PATH=$hotel/emulator/Config/figuredata.xml
+CLIENT_PATH=$hotel/client
+CLIENT_UI_CONFIG=$hotel/client/configuration/ui-config.json
+ASSET_ROOTS="Catalogue images=$hotel/hotel-files/c_images/catalogue,Furniture=$hotel/hotel-files/c_images/hof_furni,Badges=$hotel/hotel-files/c_images/album1584,Clothing=$hotel/hotel-files/assets/figure"
+"@
+    Push-Location $Dir
+    try {
+        $null = & .\plus-manager.exe key:generate
+        if ($LASTEXITCODE) { throw 'Manager could not generate its key.' }
+        Run "$Dir\plus-manager.exe" migrate --force
+        $credentials = & .\plus-manager.exe manager:install
+        if ($LASTEXITCODE -or -not ($credentials -match 'Password:')) { throw 'Manager could not create the first administrator.' }
+        Write-Utf8 "$Dir/first-login.txt" ($credentials -join [Environment]::NewLine)
+    } finally { Pop-Location }
+
+    $account = "'$user'@'127.0.0.1'"
+    $grants = @"
+CREATE USER $account IDENTIFIED BY '$password';
+GRANT SELECT, INSERT, UPDATE ON plus.furniture TO $account;
+GRANT SELECT, INSERT, UPDATE, DELETE ON plus.catalog_pages TO $account;
+GRANT SELECT, INSERT, UPDATE ON plus.catalog_offers TO $account;
+GRANT SELECT, INSERT, UPDATE (page_id, position), DELETE ON plus.catalog_page_offers TO $account;
+GRANT SELECT, INSERT ON plus.catalog_offer_products TO $account;
+GRANT SELECT, INSERT, UPDATE (image), DELETE ON plus.catalog_page_images TO $account;
+GRANT SELECT ON plus.catalog_page_texts TO $account;
+GRANT SELECT (id, slug, name, weight) ON plus.roles TO $account;
+GRANT SELECT (role_id, permission_key) ON plus.role_permissions TO $account;
+GRANT SELECT, UPDATE ON plus.server_settings TO $account;
+"@
+    $maria = Get-MariaDb
+    $env:MYSQL_PWD = $state.DbRootPassword
+    try {
+        $grants | & $maria -uroot --skip-ssl 2>$null
+        if ($LASTEXITCODE) { throw 'Could not set up the Manager database account. Check the hotel schema.' }
+    } catch {
+        Sql "DROP USER IF EXISTS $account;"
+        throw
+    } finally { Remove-Item Env:MYSQL_PWD -ErrorAction SilentlyContinue }
+    Write-Utf8 "$Dir/.plusemu-installer" $version
+}
+
+function Install-ManagerService($Url) {
+    $dir = Join-Path $StateDir 'manager'
+    $login = Join-Path $StateDir 'manager-login.txt'
+    $service = Get-CimInstance Win32_Service -Filter "Name='PlusManager'"
+    $shawl = Join-Path $dir 'shawl.exe'
+    if ($service -and (-not (Test-Path "$dir/.plusemu-installer") -or ($service.PathName -replace '"','') -notlike "$shawl *")) {
+        throw 'A different PlusManager service already exists.'
+    }
+    if (-not $service -and (Get-NetTCPConnection -State Listen -LocalPort 8000 -ErrorAction SilentlyContinue)) {
+        throw 'Port 8000 is in use. Manager needs it on 127.0.0.1.'
+    }
+    if (-not (Test-Path $dir)) {
+        if (Test-Path $login) { throw "Existing Manager credentials found in $login. Restore the Manager folder first." }
+        $stage = Join-Path $StateDir "manager-$([guid]::NewGuid())"
+        New-Item -ItemType Directory -Path $stage | Out-Null
+        try {
+            Initialize-Manager $stage $Url
+            Move-Item $stage $dir
+        } finally {
+            if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+        }
+    }
+    foreach ($file in '.plusemu-installer','.env','plus-manager.exe','shawl.exe','storage/app/manager.sqlite') {
+        if (-not (Test-Path "$dir/$file" -PathType Leaf)) { throw "Check $dir. Missing $file. Existing files were kept." }
+    }
+    if (Test-Path "$dir/first-login.txt") { Move-Item "$dir/first-login.txt" $login }
+    if (-not $service) {
+        Run $shawl add --name PlusManager --cwd $dir --log-dir "$dir\storage\logs" '--' "$dir\plus-manager.exe" serve --host 127.0.0.1 --port 8000
+    }
+    $identity = 'NT SERVICE\PlusManager'
+    Run sc.exe config PlusManager obj= $identity start= auto depend= MariaDB
+    Run icacls.exe $dir /grant:r "${identity}:(OI)(CI)RX" /Q
+    Run icacls.exe "$dir\storage" /grant:r "${identity}:(OI)(CI)M" /Q
+    foreach ($folder in 'hotel-files','client') {
+        Run icacls.exe (Join-Path $HotelRoot $folder) /grant:r "${identity}:(OI)(CI)RX" /Q
+    }
+    Start-Service PlusManager
+    for ($i = 0; $i -lt 30; $i++) {
+        if (Test-PortAnswers 8000) { break }
+        Start-Sleep 1
+    }
+    $listener = Get-NetTCPConnection -State Listen -LocalPort 8000 -ErrorAction SilentlyContinue
+    if (@($listener).Count -ne 1 -or $listener.LocalAddress -ne '127.0.0.1' -or
+        (Get-Process -Id $listener.OwningProcess).Path -ne "$dir\plus-manager.exe") {
+        throw "Manager did not start on 127.0.0.1:8000. See $dir\storage\logs."
+    }
+}
+
+function Install-Manager {
+    $url = if ($state.Local) { 'http://127.0.0.1:8000' } else { "https://manager.$($state.Domain)" }
+    try {
+        Install-ManagerService $url
+        Say "  First Manager login: Get-Content '$StateDir\manager-login.txt' in Administrator PowerShell. Keep it private."
+        if (-not $state.Local) {
+            if ($WsHost -eq "manager.$($state.Domain)") { throw 'The game already uses the Manager address.' }
+            Set-ManagerSite
+            if ($env:PLUSEMU_CLOUDFLARE_TOKEN) {
+                $script:CloudflareToken = ConvertTo-SecureString $env:PLUSEMU_CLOUDFLARE_TOKEN -AsPlainText -Force
+            }
+            if (-not $script:CloudflareToken -and (Get-Setting 'PLUSEMU_YES' '0') -ne '1') {
+                $script:CloudflareToken = Read-Secret 'Paste the Cloudflare token for Manager DNS, or press Enter if the proxied record already exists'
+            }
+            if ($script:CloudflareToken -and $script:CloudflareToken.Length) { Set-ManagerDns }
+        }
+        if (-not (Test-ManagerLogin $url)) {
+            throw "Cannot verify $url/login. Check the proxied manager A record, HTTPS and Cloudflare Full (strict), then retry."
+        }
+        Ok "Plus Manager: $url/login"
+    } finally {
+        $script:CloudflareToken = $null
+        Remove-Item Env:PLUSEMU_CLOUDFLARE_TOKEN -ErrorAction SilentlyContinue
+    }
+}
+
+function Invoke-InstallManager {
+    Assert-Administrator
+    if (-not (Test-Path $StateFile) -or -not (Test-Path "$HotelRoot/emulator/Plus Emulator.exe")) {
+        throw 'No hotel from the PlusEMU installer was found. Install one first.'
+    }
+    try { $lock = [IO.File]::Open($LockFile, 'OpenOrCreate', 'ReadWrite', 'None') }
+    catch { throw 'An update or a backup is running. Try again in a few minutes.' }
+    try {
+        $script:state = Get-Content $StateFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        Get-Derived
+        $state | Add-Member NoteProperty Manager $true -Force
+        Save-State
+        Install-Manager
+    } finally { $lock.Dispose() }
+}
+
 function Invoke-InstallCamera {
     Assert-Administrator
     $emulator = Join-Path $HotelRoot 'emulator'
@@ -4304,6 +4576,10 @@ function Install-Hotel {
             throw
         }
     }
+    if (-not $first) {
+        $state | Add-Member NoteProperty Manager (Resolve-Manager) -Force
+        Save-State
+    }
     if ($state.Air) { $script:TotalSteps += 2 }
     if (Test-RustBackend) { $script:TotalSteps += 1 }
     Say "  Admin and database passwords are saved in $StateFile. Retrieve them in Administrator PowerShell: Get-Content $StateFile"
@@ -4328,12 +4604,21 @@ function Install-Hotel {
     Write-Guide
     Write-UpdateCommand
     if ($state.Local) { Open-LocalGuide } else { Connect-Cloudflare }
+    if ($state.Manager) {
+        try { Install-Manager }
+        catch { Say "  Manager setup did not finish. $_ Retry with plusemu-update -InstallManager." 'Yellow' }
+    }
     if ($state.Air) { Complete-AirClient }
     Complete-Install
 }
 
 try {
-    if ($InstallCamera) {
+    if ($InstallManager) {
+        if ($Check -or $Rollback -or $WithAir -or $Themes -or $Language -or $Rust -or $Assets -or $InstallCamera) {
+            throw 'Run plusemu-update -InstallManager on its own.'
+        }
+        Invoke-InstallManager
+    } elseif ($InstallCamera) {
         Invoke-InstallCamera
     } elseif ($Update -and $WithAir) {
         Invoke-InstallAir
@@ -4360,7 +4645,10 @@ try {
     }
     Write-Host ''
     Write-Host "  Full log: $script:Log"
-    if ($Update) {
+    if ($InstallManager) {
+        Write-Host '  Fix the problem and run plusemu-update -InstallManager again.'
+        throw
+    } elseif ($Update) {
         Write-Host '  Fix the problem (or ask for help on DevBest with the log), then run plusemu-update again.'
     } else {
         if (Test-Path $StateFile) { Write-Host "  Saved passwords: Get-Content $StateFile (Administrator PowerShell; keep this file private)." }
@@ -4368,6 +4656,7 @@ try {
         Write-Host '  It continues where it stopped.'
     }
 } finally {
+    $script:CloudflareToken = $null
     if ($script:InstallLock) { $script:InstallLock.Dispose() }
     # irm | iex runs in the owner's own window, which keeps the PC's own Node.js afterwards.
     if ($script:LocalNode) { $env:Path = $env:Path.Replace("$script:LocalNode;", ''); $script:LocalNode = $null }
