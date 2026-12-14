@@ -20,6 +20,7 @@
 # --remote-database <addresses> (or PLUSEMU_REMOTE_DATABASE) lets these IPv4 addresses or networks,
 # separated by commas, reach the database on port 3306, for example from HeidiSQL. "off" closes it again.
 # On an installed hotel, --remote-database changes only the database access and leaves the rest of the hotel alone.
+# Choose local or Cloudflare R2 backups on an installed hotel: sudo plusemu-update --setup-backups
 # --setup-ssh (or PLUSEMU_SETUP_SSH=1) asks for your SSH public key and then turns SSH password login off.
 # PLUSEMU_SSH_KEY gives the public key to an unattended run.
 # PLUSEMU_MANAGER=1 adds Plus Manager. On an installed hotel run sudo plusemu-update --install-manager.
@@ -61,6 +62,7 @@ BACKUP_ROOT=/var/backups/plusemu
 KEEP_BACKUPS=3
 NIGHTLY_ROOT=$BACKUP_ROOT/nightly
 KEEP_NIGHTLY=7
+RCLONE=/usr/local/lib/plusemu/rclone
 BACKUP_COMMAND=/usr/local/sbin/plusemu-backup
 BACKUP_CRON=/etc/cron.d/plusemu-backup
 BACKUP_LOG=/var/log/plusemu-backup.log
@@ -1769,6 +1771,27 @@ manager_wait() {
     return 1
 }
 
+sync_manager_r2() (
+    local config=${STATE_FILE%/*}/r2.conf dest=${RCLONE%/*}/manager-r2.conf temp link
+    [ -f "$MANAGER_DIR/.plusemu-installer" ] || return 0
+    if [ ! -f "$config" ]; then
+        rm -f "$dest"
+        return
+    fi
+    if cmp -s "$config" "$dest"; then return 0; fi
+    rm -f "$dest"
+    [ "${PLUSEMU_YES:-0}" != 1 ] || return 0
+    say "  Linking lets the Plus Manager service read all backups, including passwords, and delete unlocked copies."
+    ask link "Connect Plus Manager to this R2 bucket? (yes/no)" no
+    case "${link,,}" in yes | y) ;; *) return 0 ;; esac
+    temp=$(mktemp "$dest.XXXXXX")
+    trap 'rm -f "$temp"' EXIT
+    cp "$config" "$temp"
+    chgrp plus-manager "$temp"
+    chmod 640 "$temp"
+    mv -f "$temp" "$dest"
+)
+
 install_manager() {
     local unit=$UNIT_DIR/plus-manager.service
     if [ ! -e "$MANAGER_DIR" ]; then
@@ -1814,6 +1837,7 @@ WantedBy=multi-user.target
 EOF
     fi
     systemctl daemon-reload
+    sync_manager_r2
     systemctl enable --now plus-manager
     manager_wait || die "Plus Manager did not start. Check sudo journalctl -u plus-manager -n 50."
     if [ -f "$MANAGER_CREDENTIALS" ]; then say "  First login: sudo cat $MANAGER_CREDENTIALS"; fi
@@ -3247,7 +3271,7 @@ Unattended-Upgrade::Remove-Unused-Kernel-Packages "true";
 Unattended-Upgrade::Automatic-Reboot "true";
 Unattended-Upgrade::Automatic-Reboot-Time "now";
 EOF
-    # The package lists refresh at 04:30, after the nightly backup, and updates install at 05:00.
+    # The package lists refresh at 04:30, after the 04:00 backup, and updates install at 05:00.
     mkdir -p /etc/systemd/system/apt-daily.timer.d /etc/systemd/system/apt-daily-upgrade.timer.d
     printf '[Timer]\nOnCalendar=\nOnCalendar=*-*-* 04:30\nRandomizedDelaySec=0\n' > /etc/systemd/system/apt-daily.timer.d/plusemu.conf
     printf '[Timer]\nOnCalendar=\nOnCalendar=*-*-* 05:00\nRandomizedDelaySec=0\n' > /etc/systemd/system/apt-daily-upgrade.timer.d/plusemu.conf
@@ -3317,6 +3341,132 @@ EOF
     ok "Logs are kept for 14 days (the system journal uses at most 1 GB)"
 }
 
+install_rclone() (
+    local version=v1.76.1 platform=amd64 hash tmp
+    if [ "$ARCH" = arm64 ]; then
+        platform=arm64
+        hash=3eef4b7ed3f71f9d8c37ab63939caafb35f61441819bb91c53b4ce5c1181c698
+    else
+        hash=76e009a1d5d9325eeec3f9e0f6140c48f7b06a8cc66cec4d8ce8f1024ffa6c31
+    fi
+    tmp=$(mktemp -d) || return 1
+    trap 'rm -rf "$tmp"' EXIT
+    curl -fsSL --retry 3 "https://downloads.rclone.org/$version/rclone-$version-linux-$platform.zip" -o "$tmp/rclone.zip" || return 1
+    echo "$hash  $tmp/rclone.zip" | sha256sum -c - || die "The rclone download failed its checksum."
+    unzip -p "$tmp/rclone.zip" '*/rclone' > "$tmp/rclone" || return 1
+    install -D -m 755 "$tmp/rclone" "$RCLONE"
+)
+
+choose_backups() {
+    local choice
+    say "  Backups run every six hours and contain passwords. R2 adds a private copy locked for seven days."
+    if [ -f "${STATE_FILE%/*}/r2.conf" ]; then
+        local current
+        current=$(sed -n '1s/^# bucket = //p' "${STATE_FILE%/*}/r2.conf")
+        ask choice "Keep R2, switch to local only or create a new bucket? (keep/local/new)" keep
+        case "${choice,,}" in
+            keep) return ;;
+            local)
+                rm -f "${STATE_FILE%/*}/r2.conf"
+                say "  Revoke the old bucket token for $current in Cloudflare if you no longer need it."
+                return ;;
+            new) say "  After setup succeeds, revoke the token for $current if you no longer need it." ;;
+            *) die "Choose keep, local or new." ;;
+        esac
+    else
+        ask choice "Set up Cloudflare R2 backups automatically? (yes/no)" no
+        case "${choice,,}" in
+            no | n) return ;;
+            yes | y) ;;
+            *) say "  Backups stay local. Run sudo plusemu-update --setup-backups to try again."; return ;;
+        esac
+    fi
+    use_r2=yes
+    say "  Enable R2 first. Add Workers R2 Storage / Edit and Account API Tokens / Edit"
+    say "  to the temporary setup token for this account only. Delete it after setup."
+}
+
+provision_r2() (
+    set +x
+    local account=${1:-} base bucket group policy key='' secret config=${STATE_FILE%/*}/r2.conf temp=''
+    if [ -z "$account" ]; then
+        CLOUDFLARE_TOKEN=${PLUSEMU_CLOUDFLARE_TOKEN:-}
+        unset PLUSEMU_CLOUDFLARE_TOKEN
+        if [ -z "$CLOUDFLARE_TOKEN" ]; then
+            read_secret CLOUDFLARE_TOKEN "Paste your temporary Cloudflare API token" || return 1
+        fi
+        [ -n "$CLOUDFLARE_TOKEN" ] || return 1
+        cf_api GET '/accounts?per_page=2' || die "Could not find the account. Check the Cloudflare token."
+        account=$(jq -er '.result | select(length == 1) | .[0].id' <<< "$CF_BODY") ||
+            die "Limit the setup token to one Cloudflare account."
+    fi
+    [[ $account =~ ^[a-f0-9]{32}$ ]] || return 1
+    base=/accounts/$account
+    cf_api GET "$base/tokens/permission_groups?name=Workers%20R2%20Storage%20Bucket%20Item%20Write" ||
+        die "The setup token needs Account API Tokens / Edit."
+    group=$(jq -er '.result[] | select(.name == "Workers R2 Storage Bucket Item Write") | .id' <<< "$CF_BODY") || return 1
+    [[ $group =~ ^[a-f0-9]{32}$ ]] || return 1
+    install_rclone || return 1
+    bucket=plusemu-backups-$(openssl rand -hex 6) || return 1
+    cf_api POST "$base/r2/buckets" "{\"name\":\"$bucket\"}" ||
+        die "Could not create the backup bucket. Enable R2 and check Workers R2 Storage / Edit."
+    [ "$(jq -r '.result.name' <<< "$CF_BODY")" = "$bucket" ] || return 1
+    rollback_r2_setup() {
+        if [ -n "$temp" ]; then rm -f "$temp"; fi
+        if [[ $key =~ ^[a-f0-9]{32}$ ]]; then
+            cf_api DELETE "$base/tokens/$key" || say "  Revoke the unused account token $bucket."
+        fi
+        cf_api DELETE "$base/r2/buckets/$bucket" || say "  Check the unused bucket $bucket in Cloudflare."
+    }
+    trap rollback_r2_setup EXIT
+    say "  Created private bucket $bucket."
+    cf_api PUT "$base/r2/buckets/$bucket/lock" '{"rules":[{"id":"PlusEMU backups","enabled":true,"prefix":"plusemu/","condition":{"type":"Age","maxAgeSeconds":604800}}]}' ||
+        die "Could not protect $bucket for seven days."
+    policy=$(jq -nc --arg name "$bucket" --arg group "$group" --arg resource "com.cloudflare.edge.r2.bucket.${account}_default_$bucket" \
+        '{name:$name,policies:[{effect:"allow",resources:{($resource):"*"},permission_groups:[{id:$group}]}]}') || return 1
+    temp=$(mktemp "$config.XXXXXX") || return 1
+    cf_api POST "$base/tokens" "$policy" || die "Could not issue the bucket key. Check your account token permissions."
+    key=$(jq -er '.result.id' <<< "$CF_BODY") || return 1
+    [[ $key =~ ^[a-f0-9]{32}$ ]] || return 1
+    secret=$(jq -ej '.result.value | strings | select(length > 0)' <<< "$CF_BODY" | sha256sum | cut -d' ' -f1) || return 1
+    cat > "$temp" <<CONF || return 1
+# bucket = $bucket
+[r2]
+type = s3
+provider = Cloudflare
+endpoint = https://$account.r2.cloudflarestorage.com
+region = auto
+no_check_bucket = true
+access_key_id = $key
+secret_access_key = $secret
+CONF
+    "$RCLONE" --config "$temp" lsf "r2:$bucket" --max-depth 1 --retries 3 --retries-sleep 2s > /dev/null 2>&1 ||
+        die "Could not verify access to $bucket."
+    mv -f "$temp" "$config" || return 1
+    trap - EXIT
+    ok "Backups will also upload to $bucket/plusemu. Keep the account token named $bucket."
+)
+
+upload_backup() (
+    local target=$1 config=${STATE_FILE%/*}/r2.conf bucket archive
+    [ -f "$config" ] || return 0
+    bucket=$(sed -n '1s/^# bucket = //p' "$config")
+    [[ $bucket =~ ^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$ ]] || { echo "Invalid R2 bucket name."; return 1; }
+    local free_mb size_mb
+    free_mb=$(df -Pm "$NIGHTLY_ROOT" | awk 'NR == 2 {print $4}')
+    size_mb=$(du -sm "$target" | cut -f1)
+    if [ "$free_mb" -lt $((size_mb + 2048)) ]; then
+        echo "$(date) Not enough space to pack the backup for R2."
+        return 1
+    fi
+    archive=$NIGHTLY_ROOT/upload.tar
+    trap 'rm -f "$archive"' EXIT
+    tar -C "$target" -cf "$archive" database.sql.gz hotel.tar.gz settings.tar.gz
+    "$RCLONE" --config "$config" copyto "$archive" "r2:$bucket/plusemu/${target##*/}.tar" --immutable
+    touch "${STATE_FILE%/*}/r2.last"
+    echo "$(date) Uploaded ${target##*/} to R2"
+)
+
 # The plusemu-backup command. It saves what a download cannot bring back: the database,
 # the settings, the website's uploads, the hotel's texts and the owner's plugins and themes.
 nightly_backup() {
@@ -3348,27 +3498,29 @@ nightly_backup() {
     tar -C / -czf "$partial/settings.tar.gz" "${settings[@]}"
     mv "$partial" "$target"
     find "$NIGHTLY_ROOT" -mindepth 1 -maxdepth 1 -type d -name '*.partial' -exec rm -rf {} +
-    find "$NIGHTLY_ROOT" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*' | sort | head -n -"$KEEP_NIGHTLY" | xargs -r -d '\n' rm -rf
+    find "$NIGHTLY_ROOT" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*' -print0 |
+        sort -z | head -z -n -"$KEEP_NIGHTLY" | xargs -0r -I% find % -maxdepth 0 -mtime +6 -exec rm -rf -- {} +
     echo "$(date) Backup saved in $target"
+    upload_backup "$target"
 }
 
 install_backup_command() {
     write_backup_command
-    ok "Nightly backups at 04:00 in $NIGHTLY_ROOT (the newest $KEEP_NIGHTLY are kept)"
+    ok "Backups every six hours in $NIGHTLY_ROOT (kept for at least seven days)"
 }
 
 write_backup_command() {
     mkdir -p "$(dirname "$BACKUP_COMMAND")" "$(dirname "$BACKUP_CRON")"
     {
         echo '#!/usr/bin/env bash'
-        echo '# Installed by the PlusEMU installer. Cron runs it every night at 04:00; run it by hand with: sudo plusemu-backup'
+        echo '# Installed by the PlusEMU installer. Cron runs it every six hours; run it by hand with: sudo plusemu-backup'
         echo 'set -Eeuo pipefail'
-        declare -p HOTEL_ROOT STATE_FILE VERSIONS_FILE SSL_DIR BACKUP_ROOT NIGHTLY_ROOT KEEP_NIGHTLY LOCK_FILE
-        declare -f nightly_backup
+        declare -p HOTEL_ROOT STATE_FILE VERSIONS_FILE SSL_DIR BACKUP_ROOT NIGHTLY_ROOT KEEP_NIGHTLY LOCK_FILE RCLONE
+        declare -f upload_backup nightly_backup
         echo 'nightly_backup'
     } > "$BACKUP_COMMAND"
     chmod 700 "$BACKUP_COMMAND"
-    echo "0 4 * * * root $BACKUP_COMMAND >> $BACKUP_LOG 2>&1" > "$BACKUP_CRON"
+    echo "0 4,10,16,22 * * * root $BACKUP_COMMAND >> $BACKUP_LOG 2>&1" > "$BACKUP_CRON"
 }
 
 # ---------------------------------------------------------------- AIR client
@@ -3876,7 +4028,7 @@ HEALTH_CHECKS=(
     "website|The website|sudo tail -n 50 /var/log/nginx/error.log"
     "database|The database (MariaDB)|sudo systemctl status mariadb"
     "disk|Free disk space|df -h $HOTEL_ROOT"
-    "backup|The nightly backup|sudo tail -n 20 $BACKUP_LOG"
+    "backup|The scheduled backup|sudo tail -n 20 $BACKUP_LOG"
     "certificate|The HTTPS certificate|sudo openssl x509 -in $SSL_DIR/cert.pem -noout -enddate|server"
     "cloudflare|The Cloudflare address refresh|sudo tail -n 20 $CLOUDFLARE_LOG|server"
     "air_launcher|The AIR client settings (air.json)|sudo journalctl -u plusemu -n 100|air"
@@ -3915,12 +4067,16 @@ health_disk() {
 }
 
 health_backup() {
-    local backups
+    local backups state=${STATE_FILE%/*}
+    if [ -f "$state/r2.conf" ] && [ -z "$(find "$state" -maxdepth 1 \( -name r2.conf -o -name r2.last \) -mmin -720)" ]; then
+        echo "No successful R2 upload in the last 12 hours."
+        return 1
+    fi
     backups=$(find "$NIGHTLY_ROOT" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*' ! -name '*.partial' 2> /dev/null || true)
-    if [ -n "$backups" ] && [ -n "$(find "$NIGHTLY_ROOT" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*' ! -name '*.partial' -mmin -2160)" ]; then return 0; fi
-    # A new hotel has no backup before its first night.
-    if [ -z "$backups" ] && [ -n "$(find "$BACKUP_COMMAND" -mmin -2160 2> /dev/null)" ]; then return 0; fi
-    echo "The newest nightly backup in $NIGHTLY_ROOT is older than 36 hours."
+    if [ -n "$backups" ] && [ -n "$(find "$NIGHTLY_ROOT" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*' ! -name '*.partial' -mmin -720)" ]; then return 0; fi
+    # A new hotel has no backup before its first run.
+    if [ -z "$backups" ] && [ -n "$(find "$BACKUP_COMMAND" -mmin -720 2> /dev/null)" ]; then return 0; fi
+    echo "The newest scheduled backup in $NIGHTLY_ROOT is older than 12 hours."
     return 1
 }
 
@@ -4416,6 +4572,7 @@ cloudflare_setup() { # runs every step with CLOUDFLARE_TOKEN; on failure CLOUDFL
         CLOUDFLARE_ERROR="Could not look up $DOMAIN. The token needs the permission Zone / Zone / Read. Cloudflare said: $CF_ERROR"
         return 1
     fi
+    CF_ACCOUNT=$(jq -r '.result[0].account.id // empty' <<< "$CF_BODY")
     CF_ZONE=$(jq -r '.result[0].id // empty' <<< "$CF_BODY")
     if [ -z "$CF_ZONE" ]; then
         CLOUDFLARE_ERROR="Cloudflare has no site $DOMAIN that this token can use. Add the site to Cloudflare and change the nameservers (guide steps 1 and 2). Check that the token's Zone Resources include $DOMAIN."
@@ -4456,6 +4613,8 @@ connect_cloudflare() {
     CLOUDFLARE_ERROR=
     say "  Your setup guide: ${bold}${cyan}http://$SERVER_IP/$GUIDE_TOKEN/${reset}"
     say "  To let the installer set up Cloudflare for you, follow the guide's section \"Connect Cloudflare automatically\"."
+    local use_r2=no
+    if [ "${1:-no}" = yes ]; then choose_backups; fi
     question="Paste your Cloudflare API token, or press Enter to skip and follow the manual steps in the guide"
     if [ "${CLOUDFLARE_SETUP:-}" = "done" ]; then
         say "  Cloudflare is already connected."
@@ -4469,6 +4628,9 @@ connect_cloudflare() {
             if [ "${INSTALL_MANAGER:-no}" = yes ]; then manager_token=$CLOUDFLARE_TOKEN; fi
             CLOUDFLARE_SETUP="done"
             save_state
+            if [ "$use_r2" = yes ] && [ -n "$CF_ACCOUNT" ]; then
+                provision_r2 "$CF_ACCOUNT" || say "  R2 setup failed."
+            fi
             ok "Cloudflare is connected. Reload the setup guide to see what was set up."
             break
         fi
@@ -4483,6 +4645,9 @@ connect_cloudflare() {
         esac
     done
     unset CLOUDFLARE_TOKEN token retry
+    if [ "$use_r2" = yes ] && [ ! -f "${STATE_FILE%/*}/r2.conf" ]; then
+        say "  Backups stay local. Retry with: sudo plusemu-update --setup-backups"
+    fi
     if [ -n "$trace" ]; then set -x; fi
     if [ -n "$CLOUDFLARE_ERROR" ] && [ "${CLOUDFLARE_SETUP:-}" = "done" ]; then
         say "      ${yellow}The earlier Cloudflare setup stays as it was.${reset}"
@@ -4604,7 +4769,7 @@ finish() {
     say "  Retrieve saved passwords: sudo cat $STATE_FILE"
     say "  Update the emulator and the client later with: sudo plusemu-update"
     if [ -n "$(client_theme_ids "$HOTEL_ROOT/client-themes")" ]; then say "  Choose other client themes later with: sudo plusemu-update --themes"; fi
-    say "  Nightly backups of the database and your settings: $NIGHTLY_ROOT"
+    say "  Backups every six hours: $NIGHTLY_ROOT"
     say "  Check the hotel now: sudo plusemu-health (it runs every 5 minutes; log: $HEALTH_LOG)"
     say "  Everything starts by itself when the $(if is_local; then printf PC; else printf server; fi) starts. Start it all again with: $(start_all_command)"
     if [ "${SSH_PASSWORDS:-}" = on ]; then
@@ -5020,6 +5185,7 @@ update_main() {
             --assets) assets_only=1 ;;
             --with-assets) ;; # the hotel files are always updated now; older guides still name this option
             --rollback) rollback=1 ;;
+            --setup-backups) die "Run --setup-backups on its own." ;;
             --rust) switch=1 ;;
             --install-camera)
                 camera_main
@@ -5041,7 +5207,7 @@ update_main() {
                 language_main
                 return
                 ;;
-            *) die "Unknown option: $arg. Usage: plusemu-update [--check] [--yes] [--assets] [--rollback] [--install-camera] [--install-manager] [--with-air] [--language <code>] [--themes] [--rust]" ;;
+            *) die "Unknown option: $arg. Usage: plusemu-update [--check] [--yes] [--assets] [--rollback] [--setup-backups] [--install-camera] [--install-manager] [--with-air] [--language <code>] [--themes] [--rust]" ;;
         esac
     done
     MODE=update
@@ -5298,6 +5464,24 @@ update_main() {
 }
 
 main() {
+    local use_r2=no
+    export -n PLUSEMU_CLOUDFLARE_TOKEN
+    if [ "${1:-}" = update ] && [ "${2:-}" = --setup-backups ]; then shift; fi
+    if [ "${1:-}" = --setup-backups ]; then
+        [ "$#" = 1 ] || die "Run --setup-backups on its own."
+        preflight 1
+        [ -f "$STATE_FILE" ] || die "Install the hotel before running --setup-backups."
+        exec 9> "$LOCK_FILE"
+        flock -n 9 || die "An update or a backup is running. Try again in a few minutes."
+        choose_backups
+        if [ "$use_r2" = yes ]; then
+            provision_r2 || die "Backup settings unchanged. Retry with: sudo plusemu-update --setup-backups"
+        fi
+        sync_manager_r2
+        install_backup_command
+        if [ -f "$HEALTH_COMMAND" ]; then install_health_check; fi
+        return
+    fi
     local option
     for option in "$@"; do
         if [ "$option" = --install-manager ]; then
@@ -5317,7 +5501,7 @@ main() {
         case "$1" in
             --guide-mode)
                 if [ "$#" -lt 2 ] || [ -z "${2:-}" ]; then
-                    die "Usage: install.sh [--local] [--guide-mode simple|advanced] [--remote-database <addresses>|off] [--setup-ssh] [--install-camera] [--install-manager] [--with-air] [--language <code>] [--rust]"
+                    die "Usage: install.sh [--local] [--guide-mode simple|advanced] [--remote-database <addresses>|off] [--setup-ssh] [--setup-backups] [--install-camera] [--install-manager] [--with-air] [--language <code>] [--rust]"
                 fi
                 GUIDE_MODE_OPTION=$2
                 shift 2
@@ -5358,7 +5542,7 @@ main() {
                 REMOTE_DATABASE_OPTION=$2
                 shift 2
                 ;;
-            *) die "Unknown option: $1. Usage: install.sh [--local] [--guide-mode simple|advanced] [--remote-database <addresses>|off] [--setup-ssh] [--install-camera] [--install-manager] [--with-air] [--language <code>] [--rust]" ;;
+            *) die "Unknown option: $1. Usage: install.sh [--local] [--guide-mode simple|advanced] [--remote-database <addresses>|off] [--setup-ssh] [--setup-backups] [--install-camera] [--install-manager] [--with-air] [--language <code>] [--rust]" ;;
         esac
     done
     if [ -n "${REMOTE_DATABASE_OPTION:-}" ] && [ -f "$STATE_FILE" ]; then
@@ -5409,10 +5593,20 @@ main() {
     if rust_on; then install_rust_website; fi
     language_apply 1
     configure_web
+    local offer_r2=no
+    if [ ! -f "$BACKUP_COMMAND" ] && [ ! -f "${STATE_FILE%/*}/r2.conf" ] && [ "${PLUSEMU_YES:-0}" != 1 ]; then offer_r2=yes; fi
     secure_server
     write_guide
     install_update_command
-    if ! is_local; then connect_cloudflare; fi
+    if ! is_local; then
+        connect_cloudflare "$offer_r2"
+    elif [ "$offer_r2" = yes ]; then
+        say "  Your setup guide: http://localhost/$GUIDE_TOKEN/"
+        choose_backups
+        if [ "$use_r2" = yes ]; then
+            provision_r2 || say "  Backups stay local. Retry with: sudo plusemu-update --setup-backups"
+        fi
+    fi
     if air_on; then check_air; fi
     finish
     if [ "$INSTALL_MANAGER" = yes ]; then

@@ -252,19 +252,26 @@ try {
     $script:Certificate = [pscustomobject]@{ NotAfter = (Get-Date).AddYears(10) }
     Assert-Ok
 
-    # The newest backup must be younger than 36 hours; a new hotel waits for its first night.
+    # The newest backup must be younger than 12 hours. A new hotel waits for its first backup.
     $backup = Get-Item (Join-Path $NightlyRoot '20261023-040000-000')
-    $backup.LastWriteTime = (Get-Date).AddHours(-37)
-    Assert-Problem 'The nightly backup: The newest nightly backup'
+    $backup.LastWriteTime = (Get-Date).AddHours(-13)
+    Assert-Problem 'Backups: The newest backup'
     New-Item -ItemType Directory (Join-Path $NightlyRoot '20261024-040000-000.partial') | Out-Null
-    Assert-Problem 'The nightly backup'
+    Assert-Problem 'Backups'
     New-Item -ItemType Directory (Join-Path $NightlyRoot '20261024-040000-001') | Out-Null
     Assert-Ok
     Get-ChildItem $NightlyRoot | Remove-Item -Recurse -Force
     Assert-Ok
-    (Get-Item $BackupScript).LastWriteTime = (Get-Date).AddHours(-37)
-    Assert-Problem 'The nightly backup'
+    (Get-Item $BackupScript).LastWriteTime = (Get-Date).AddHours(-13)
+    Assert-Problem 'Backups'
     New-Item -ItemType Directory (Join-Path $NightlyRoot '20261024-040000-001') | Out-Null
+    Assert-Ok
+
+    $config = New-Item -ItemType File -Path (Join-Path $StateDir 'r2.conf')
+    Assert-Ok
+    $config.LastWriteTime = (Get-Date).AddHours(-13)
+    Assert-Problem 'No successful R2 upload'
+    Set-Content (Join-Path $StateDir 'r2.last') 'ok'
     Assert-Ok
 
     # The last Cloudflare refresh must have worked within 8 days.

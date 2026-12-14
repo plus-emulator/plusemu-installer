@@ -281,19 +281,25 @@ expect_problem 'Only 1500 MB is free'
 rm "$FAKE_DIR/free-mb"
 expect_ok
 
-# The newest backup must be younger than 36 hours; a new hotel waits for its first night.
-touch -d '37 hours ago' "$NIGHTLY_ROOT/20261023-040000-000000000"
-expect_problem 'The nightly backup: The newest nightly backup'
+# The newest backup must be younger than 12 hours. Allow time for the first run.
+touch -d '13 hours ago' "$NIGHTLY_ROOT/20261023-040000-000000000"
+expect_problem 'The scheduled backup: The newest scheduled backup'
 mkdir "$NIGHTLY_ROOT/20261024-040000-000000000.partial"
-expect_problem 'The nightly backup'
+expect_problem 'The scheduled backup'
 mkdir "$NIGHTLY_ROOT/20261024-040000-000000001"
 expect_ok
 rm -r "${NIGHTLY_ROOT:?}"/*
 expect_ok
-touch -d '37 hours ago' "$BACKUP_COMMAND"
-expect_problem 'The nightly backup'
+touch -d '13 hours ago' "$BACKUP_COMMAND"
+expect_problem 'The scheduled backup'
 mkdir "$NIGHTLY_ROOT/20261024-040000-000000001"
 expect_ok
+
+touch -d '13 hours ago' "$TEST_DIR/etc/r2.conf"
+expect_problem 'No successful R2 upload'
+touch "$TEST_DIR/etc/r2.last"
+expect_ok
+rm "$TEST_DIR/etc/r2.conf" "$TEST_DIR/etc/r2.last"
 
 # The certificate must be valid for 30 more days.
 mv "$SSL_DIR/cert.pem" "$SSL_DIR/good.pem"

@@ -34,8 +34,8 @@ try {
     function Invoke-DatabaseDump($File) { Set-Content $File 'CREATE TABLE users (id INT);' }
     function Invoke-Tar([string[]]$Arguments) { & tar @Arguments 2>&1 | Out-Null; return $LASTEXITCODE }
     function New-ScheduledTaskAction { return 'action' }
-    function New-ScheduledTaskTrigger { return 'trigger' }
-    function Register-ScheduledTask { $script:Registered = $args -join ' ' }
+    function New-ScheduledTaskTrigger([switch]$Daily, $At) { if ($Daily) { return $At } }
+    function Register-ScheduledTask([string]$TaskName, $Trigger) { $script:Registered = $TaskName; $script:Times = $Trigger }
 
     foreach ($file in @('emulator/Config/config.json', 'emulator/Plus Emulator.exe', 'emulator/backups/old.sql', 'client/configuration/ui-config.json',
                         'client/assets/index.js', 'cms/.env', 'cms/storage/app/public/avatar.png', 'cms/storage/logs/laravel.log',
@@ -54,9 +54,12 @@ try {
 
     function Get-Nightly { return @(Get-ChildItem $nightly -Directory | Sort-Object Name) }
 
+    $old = New-Item -ItemType Directory -Force -Path (Join-Path $nightly '20200102-000000-000')
+    $old.LastWriteTimeUtc = [datetime]::UtcNow.AddDays(-8)
     for ($i = 0; $i -lt 9; $i++) { Invoke-NightlyBackup; Start-Sleep -Milliseconds 5 }
     $backups = Get-Nightly
-    Assert ($backups.Count -eq 7) "Expected 7 nightly backups, found $($backups.Count)"
+    Assert (-not (Test-Path $old.FullName)) 'Expired backup was kept'
+    Assert ($backups.Count -eq 9) "Expected 9 recent backups, found $($backups.Count)"
     Assert ($backups[-1].Name -match '^\d{8}-\d{6}-\d{3}$') "Unexpected backup name $($backups[-1].Name)"
     $latest = $backups[-1].FullName
     $sql = Join-Path $testDir 'restored.sql'
@@ -80,13 +83,13 @@ try {
     Assert (($settings -contains 'hotel.json') -and ($settings -contains 'versions.json')) 'The settings backup misses the state files'
     Assert (Test-Path (Join-Path $BackupRoot '20260101-000000-000')) 'Pruning removed an update snapshot'
     Remove-OldSnapshots
-    Assert ((Get-Nightly).Count -eq 7) "The update's pruning removed nightly backups"
+    Assert ((Get-Nightly).Count -eq 9) "The update's pruning removed nightly backups"
 
     # An unfinished backup is removed by the next one.
     New-Item -ItemType Directory -Path (Join-Path $nightly '20260102-000000-000.partial') | Out-Null
     Invoke-NightlyBackup
     Assert (-not (Test-Path (Join-Path $nightly '20260102-000000-000.partial'))) 'An unfinished backup was kept'
-    Assert ((Get-Nightly).Count -eq 7) 'Pruning after an unfinished backup failed'
+    Assert ((Get-Nightly).Count -eq 10) 'Pruning after an unfinished backup failed'
 
     # A running update holds the lock: the backup gives up without a new backup.
     $before = (Get-Nightly).Name -join ','
@@ -107,6 +110,114 @@ try {
     }
     Assert ($command.Contains("`$HotelRoot = '$HotelRoot'")) 'The backup command misses the hotel folder'
     Assert ($script:Registered -like '*PlusEMU nightly backup*') 'The backup task was not registered'
+    Assert (($script:Times -join ',') -eq '04:00,10:00,16:00,22:00') 'Expected a backup every six hours'
+
+    $config = Join-Path $StateDir 'r2.conf'
+    $script:Answers = [Collections.Queue]::new()
+    function Read-Host($Prompt, [switch]$AsSecureString) {
+        $answer = $script:Answers.Dequeue()
+        if ($AsSecureString) { return ConvertTo-SecureString $answer -AsPlainText -Force }
+        return $answer
+    }
+    function Install-Rclone { $script:RcloneReady = $true }
+    function Invoke-Rclone($Config, [string[]]$Arguments) {
+        if ($script:FailR2) { throw 'R2 unavailable' }
+        if ($Arguments[0] -eq 'copyto') {
+            $script:Destination = $Arguments[2]
+            Copy-Item $Arguments[1] (Join-Path $testDir 'upload.tar')
+        }
+    }
+    $CloudflareApi = 'https://api.cloudflare.test/client/v4'
+    $accountId = 'a' * 32
+    $groupId = 'b' * 32
+    $keyId = 'c' * 32
+    $secret = '84c2acdf2e712a73fa27215ba2ae8153340fb926c7dedca5a636148d4b71fb50'
+    function Invoke-RestMethod($Method, $Uri, $Headers, $ContentType, $TimeoutSec, $Body) {
+        Assert ($Headers.Authorization -ceq 'Bearer setup-token') 'Cloudflare setup token missing'
+        $path = $Uri.Substring($CloudflareApi.Length)
+        $payload = if ($Body) { $Body | ConvertFrom-Json }
+        switch ("$Method $path") {
+            'GET /accounts?per_page=2' {
+                if ($script:Ambiguous) { return @{ success = $true; result = @(@{ id = $accountId }, @{ id = 'd' * 32 }) } }
+                return @{ success = $true; result = @(@{ id = $accountId }) }
+            }
+            "GET /accounts/$accountId/tokens/permission_groups?name=Workers%20R2%20Storage%20Bucket%20Item%20Write" {
+                return @{ success = $true; result = @(@{ name = 'Workers R2 Storage Bucket Item Write'; id = $groupId }) }
+            }
+            "POST /accounts/$accountId/r2/buckets" {
+                $script:BucketName = $payload.name
+                return @{ success = $true; result = $payload }
+            }
+            "PUT /accounts/$accountId/r2/buckets/$script:BucketName/lock" {
+                if ($script:LockError) { throw 'Bucket lock failed' }
+                $script:Rule = $payload.rules[0]
+                return @{ success = $true }
+            }
+            "POST /accounts/$accountId/tokens" {
+                $script:Policies = $payload.policies
+                return @{ success = $true; result = @{ id = $keyId; value = 'bucket-only-token' } }
+            }
+            "DELETE /accounts/$accountId/r2/buckets/$script:BucketName" {
+                $script:RemovedBucket = $script:BucketName
+                return @{ success = $true }
+            }
+            "DELETE /accounts/$accountId/tokens/$keyId" {
+                $script:Revoked = $true
+                return @{ success = $true }
+            }
+            default { throw "Unexpected Cloudflare request: $Method $path" }
+        }
+    }
+    foreach ($answer in 'yes', 'setup-token') { $script:Answers.Enqueue($answer) }
+    Select-BackupDestination
+    Assert $script:RcloneReady 'The installer did not prepare rclone'
+    Assert ($BucketName -cmatch '^plusemu-backups-[0-9a-f]{12}$') 'Expected a new private bucket'
+    Assert ($Rule.enabled -and $Rule.condition.type -eq 'Age' -and $Rule.condition.maxAgeSeconds -eq 604800 -and $Rule.prefix -ceq 'plusemu/') 'Missing seven-day lock'
+    Assert ($Policies.Count -eq 1 -and $Policies[0].effect -eq 'allow' -and $Policies[0].permission_groups.Count -eq 1 -and $Policies[0].permission_groups[0].id -eq $groupId) 'Unexpected token permissions'
+    $resources = $Policies[0].resources
+    Assert ((@($resources.PSObject.Properties.Name) -join ',') -ceq "com.cloudflare.edge.r2.bucket.${accountId}_default_$BucketName") 'The token can access other buckets'
+    $saved = Get-Content $config -Raw
+    Assert ($saved.Contains("secret_access_key = $secret") -and $saved.Contains("access_key_id = $keyId")) 'Missing derived R2 credentials'
+    Assert (-not $script:CloudflareToken -and "$saved $(Get-Content $BackupLog -Raw)" -notmatch 'setup-token|bucket-only-token') 'Cloudflare token was retained'
+    Write-BackupCommand *> $null
+    Assert (-not ((Get-Content $BackupScript -Raw).Contains($secret))) 'Task leaked R2 credentials'
+    Invoke-NightlyBackup
+    $latest = (Get-Nightly)[-1]
+    Assert ($script:Destination -eq "r2:$BucketName/plusemu/$($latest.Name).tar") 'Wrong R2 destination'
+    $upload = @(& tar -tf (Join-Path $testDir 'upload.tar'))
+    Assert (($upload -join ',') -eq 'database.sql.gz,hotel.tar.gz,settings.tar.gz') 'R2 archive contents are incomplete'
+    Assert (-not ((Get-Content $BackupLog -Raw).Contains($secret))) 'Log leaked R2 credentials'
+    $workingBucket = $BucketName
+    $script:FailR2 = $true
+    $script:Answers.Enqueue('keep')
+    Select-BackupDestination
+    Assert ((Get-Content $config -Raw) -eq $saved) 'The existing R2 settings changed'
+    $script:Ambiguous = $true
+    $script:Answers.Enqueue('new')
+    $env:PLUSEMU_CLOUDFLARE_TOKEN = 'setup-token'
+    $failed = $false
+    try { Select-BackupDestination } catch { $failed = $true }
+    Assert ($failed -and -not $script:Revoked -and -not $env:PLUSEMU_CLOUDFLARE_TOKEN) 'Selected an account without a unique match'
+    $script:Ambiguous = $false
+    $script:LockError = $true
+    foreach ($answer in 'new', 'setup-token') { $script:Answers.Enqueue($answer) }
+    $failed = $false
+    try { Select-BackupDestination } catch { $failed = $true }
+    Assert ($failed -and $script:RemovedBucket -eq $BucketName -and $BucketName -ne $workingBucket -and -not $script:Revoked) 'Lock failure must roll back only the new bucket'
+    $script:LockError = $false
+    foreach ($answer in 'new', 'setup-token') { $script:Answers.Enqueue($answer) }
+    $failed = $false
+    try { Select-BackupDestination } catch { $failed = $true }
+    Assert ($failed -and $script:Revoked -and $script:RemovedBucket -eq $BucketName -and $BucketName -ne $workingBucket -and (Get-Content $config -Raw) -eq $saved) 'Failed setup changed the R2 destination'
+    $failed = $false
+    try { Invoke-NightlyBackup } catch { $failed = $true }
+    Assert ($failed -and (Get-Nightly).Count -eq 12) 'Failed upload must report failure and keep the local backup'
+    Assert (-not (Get-ChildItem $nightly -File)) 'Upload left temporary files'
+    $script:Answers.Enqueue('local')
+    Select-BackupDestination
+    Assert (-not (Test-Path $config)) 'Local storage still uses R2'
+    Assert ((Get-Content $BackupLog -Raw).Contains("Revoke the previous $workingBucket")) 'Missing previous token reminder'
+    Invoke-NightlyBackup
     Write-Host 'PowerShell hardening checks passed'
 } finally {
     Remove-Item $testDir -Recurse -Force

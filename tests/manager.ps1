@@ -93,6 +93,21 @@ try {
     Save-State
     Invoke-InstallManager
     Assert ($urls[1] -eq 'http://127.0.0.1:8000' -and $sites -eq 1 -and $dns -eq 1) 'Local setup touched IIS or DNS'
+    New-Item -ItemType Directory -Force "$StateDir/manager" | Out-Null
+    New-Item -ItemType File -Path "$StateDir/manager/.plusemu-installer", "$StateDir/rclone.exe" | Out-Null
+    Set-Content "$StateDir/r2.conf" '# bucket = private-bucket'
+    function Ask($Question, $Default) { if ($script:Link) { return 'yes' }; return $Default }
+    Sync-ManagerR2
+    Assert (-not (Test-Path "$StateDir/manager/r2.conf")) 'Linked without consent'
+    $script:Link = $true
+    Sync-ManagerR2
+    $script:Link = $false
+    Sync-ManagerR2
+    Assert ((Get-Content "$StateDir/manager/r2.conf") -eq '# bucket = private-bucket') 'Missing R2 link'
+    Assert (Test-Path "$StateDir/manager/rclone.exe") 'Missing Manager rclone'
+    Remove-Item "$StateDir/r2.conf"
+    Sync-ManagerR2
+    Assert (-not (Test-Path "$StateDir/manager/r2.conf")) 'Old R2 link retained'
     Write-Host 'Manager checks passed'
 } finally {
     Remove-Item $testDir -Recurse -Force

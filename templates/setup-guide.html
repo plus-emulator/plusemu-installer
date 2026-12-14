@@ -101,18 +101,15 @@
     <div class="num">3</div>
     <div>
         <h2>Connect Cloudflare automatically</h2>
-        <p>The installer can set up Cloudflare for you: the DNS records, the origin certificate, Full (strict) and extra protection. You give it an <b>API token</b>: a key that lets it change only the settings of <code>{{DOMAIN}}</code>. This takes about 5 minutes. If you skip it, follow steps 4 to 6 by hand.</p>
+        <p>Paste one temporary API token into the installer to connect <code>{{DOMAIN}}</code>. If you choose R2 backups, the same token also sets up storage. Press Enter to skip automatic setup and follow steps 4 to 6 by hand.</p>
 
         <h3>A. Before you start</h3>
         <p>Do steps 1 and 2 first: add <code>{{DOMAIN}}</code> to Cloudflare on the <b>Free</b> plan and change the nameservers where you bought the domain. Wait until Cloudflare shows <b>Active</b> next to your domain on the <b>Account home</b> page. Cloudflare also sends you an email.</p>
 
         <h3>B. Create the token</h3>
         <ol>
-            <li>In the <a href="https://dash.cloudflare.com" target="_blank" rel="noopener">Cloudflare dashboard</a>, click the <b>profile icon</b> at the top right, then <b>My Profile</b>.</li>
-            <li>On the left, click <b>API Tokens</b>. Click <b>Create Token</b>.</li>
-            <li>At the bottom, next to <b>Create Custom Token</b>, click <b>Get started</b>.</li>
-            <li>Under <b>Token name</b>, type <code>PlusEMU installer</code>.</li>
-            <li>Under <b>Permissions</b>, add these 6 rows. Choose the three menus of each row from left to right. Click <b>+ Add more</b> for the next row.
+            <li>Open <a href="https://dash.cloudflare.com/profile/api-tokens" target="_blank" rel="noopener">My Profile → API Tokens</a>. Choose <b>Create Token</b>, then <b>Start from scratch</b> or <b>Create Custom Token</b>.</li>
+            <li>Name it <code>PlusEMU installer</code>. Add a <b>Zone</b> policy for <b>{{DOMAIN}}</b> only. Include these six permissions.
                 <table>
                     <tr><th>First menu</th><th>Second menu</th><th>Third menu</th></tr>
                     <tr><td>Zone</td><td>Zone</td><td>Read</td></tr>
@@ -123,14 +120,21 @@
                     <tr><td>Zone</td><td>Bot Management</td><td>Edit</td></tr>
                 </table>
             </li>
-            <li>Under <b>Zone Resources</b>, choose <b>Include</b>, then <b>Specific zone</b>, then <code>{{DOMAIN}}</code>.</li>
-            <li>Leave <b>Client IP Address Filtering</b> and <b>TTL</b> as they are. Click <b>Continue to summary</b>, then <b>Create Token</b>.</li>
+            <li><b>Only if you chose R2 backups</b>, open <b>Storage &amp; databases → R2 → Overview</b> and enable R2 if needed. Add an <b>Account</b> policy to the same token. Select only the account that owns <code>{{DOMAIN}}</code>.
+                <table>
+                    <tr><th>Scope</th><th>Permission</th><th>Access</th></tr>
+                    <tr><td>Account</td><td>Workers R2 Storage</td><td>Edit</td></tr>
+                    <tr><td>Account</td><td>Account API Tokens</td><td>Edit</td></tr>
+                </table>
+                These permissions let the installer manage storage and create tokens in that account. The installer creates a private bucket, locks backups for seven days and saves a separate key limited to that bucket.
+            </li>
+            <li>Choose a short expiry for the setup token. Review its permissions and click <b>Create Token</b>.</li>
             <li>Click <b>Copy</b> next to the token. Cloudflare shows it only once. Keep that page open until the installer has accepted the token.</li>
         </ol>
 
         <h3>C. Paste it into the installer</h3>
         <p>Go back to the installer window. It asks: <i>Paste your Cloudflare API token, or press Enter to skip and follow the manual steps in the guide.</i> Paste the token and press <b>Enter</b>. On Linux, paste with a right-click or <b>Ctrl+Shift+V</b>; in PowerShell, with a right-click. Nothing appears while you paste. This is normal: the token stays hidden.</p>
-        <p>The installer uses the token only while it runs. It never saves the token in a file, a log or this guide. When the installer says that Cloudflare is connected, you can delete the token: on the <b>API Tokens</b> page, click <b>⋯</b> next to <code>PlusEMU installer</code>, then <b>Delete</b>.</p>
+        <p>After setup finishes, delete <code>PlusEMU installer</code> from your profile. The installer never saves this token. Keep the <code>plusemu-backups-...</code> account token if you enabled R2. Scheduled backups need it.</p>
         <p>Did the installer already finish? Run it again with the same command. It keeps your hotel and asks for the token again.</p>
 
         <h3>D. What the installer does with the token</h3>
@@ -200,6 +204,13 @@
     </div>
 </div>
 {{MANUAL_END}}
+
+<div class="card">
+    <h2>Backups</h2>
+    <p>Every six hours the server saves a local copy. If you enabled R2, it also uploads a private copy. Check the installer window for the bucket name.</p>
+    <p>To set up R2 later or retry, run <code>sudo plusemu-update --setup-backups</code> on Linux or <code>plusemu-update -SetupBackups</code> in Administrator PowerShell. Use only the two Account permissions in step 3 for this command.</p>
+    <p>If you also install Plus Manager, choose <b>yes</b> at the separate connection prompt only if you trust the panel with saved passwords and player data. Open <b>Server → R2 backups</b> to see backups and recovery steps.</p>
+</div>
 
 <div class="card step">
     <div class="num">7</div>

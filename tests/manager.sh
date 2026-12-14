@@ -301,4 +301,30 @@ select_manager
     . "$STATE_FILE"
     [ "$INSTALL_MANAGER" = no ]
 )
+(
+    MANAGER_DIR=$tmp/link
+    STATE_FILE=$tmp/backup/hotel.env
+    RCLONE=$tmp/lib/rclone
+    mkdir -p "$MANAGER_DIR" "$tmp/backup" "$tmp/lib"
+    touch "$MANAGER_DIR/.plusemu-installer"
+    ARCH=x64
+    curl() { touch "${!#}"; }
+    sha256sum() { cat >/dev/null; }
+    unzip() { echo '#!/usr/bin/env bash'; }
+    install_rclone
+    [ "$(stat -c %a "$RCLONE")" = 755 ]
+    echo '# bucket = private-bucket' >"$tmp/backup/r2.conf"
+    chgrp() { [ "$1" = plus-manager ]; }
+    unset PLUSEMU_YES
+    ask() { printf -v "$1" '%s' "${LINK:-$3}"; }
+    sync_manager_r2
+    [ ! -e "$tmp/lib/manager-r2.conf" ]
+    LINK=yes sync_manager_r2
+    sync_manager_r2
+    cmp "$tmp/backup/r2.conf" "$tmp/lib/manager-r2.conf"
+    [ "$(stat -c %a "$tmp/lib/manager-r2.conf")" = 640 ]
+    rm "$tmp/backup/r2.conf"
+    sync_manager_r2
+    [ ! -e "$tmp/lib/manager-r2.conf" ]
+)
 echo 'Manager installation passed' >&4

@@ -24,6 +24,7 @@
 # -WithAssets is accepted for older instructions and ignored: the hotel files are always part of an update.
 # To add Plus Manager later: plusemu-update -InstallManager
 # PLUSEMU_MANAGER=1 installs it during hotel setup. Use 0 to skip it.
+# Choose local or Cloudflare R2 backups on an installed hotel: plusemu-update -SetupBackups
 # Set up the camera on a hotel that is already installed: plusemu-update -InstallCamera
 # -WithAir (or PLUSEMU_AIR=1) sets up the Habbo AIR client for players who use HabboCustomLauncher. Updates keep it on.
 # Turn it on for a hotel that is already installed: plusemu-update -WithAir
@@ -35,7 +36,7 @@
 # -Rust (or PLUSEMU_BACKEND=rust) makes the website with Atom Nuxt and atom-rust instead of Atom CMS. Atom CMS stays
 # for housekeeping only. Switch an installed hotel with: plusemu-update -Rust. There is no way back to PHP.
 
-param([string]$GuideMode, [switch]$Local, [switch]$Update, [switch]$Check, [switch]$Yes, [switch]$Rollback, [switch]$Assets, [switch]$WithAssets, [switch]$InstallManager, [switch]$InstallCamera, [switch]$WithAir, [string]$Language, [switch]$Themes, [switch]$Rust)
+param([string]$GuideMode, [switch]$Local, [switch]$Update, [switch]$Check, [switch]$Yes, [switch]$Rollback, [switch]$Assets, [switch]$WithAssets, [switch]$InstallManager, [switch]$InstallCamera, [switch]$WithAir, [string]$Language, [switch]$Themes, [switch]$Rust, [switch]$SetupBackups)
 
 function Get-Setting($Name, $Default) {
     $value = [Environment]::GetEnvironmentVariable($Name)
@@ -649,6 +650,7 @@ function Write-UpdateCommand {
 # Switch the hotel's language: plusemu-update -Language <code>
 # Choose the client themes: plusemu-update -Themes
 # Add Plus Manager: plusemu-update -InstallManager
+# Choose local or Cloudflare R2 backups: plusemu-update -SetupBackups
 # Switch the website to Atom Nuxt and atom-rust: plusemu-update -Rust
 # When this file is missing, run the update once from the installer itself (Administrator PowerShell):
 #   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/plus-emulator/plusemu-installer/main/install.ps1))) -Update
@@ -2109,6 +2111,148 @@ foreach (`$pattern in '$HotelRoot\emulator\service\*.log', '$HotelRoot\atom-serv
     Ok 'Logs older than 14 days are removed every day at 03:30 (task: PlusEMU log cleanup)'
 }
 
+function Install-Rclone {
+    $package = 'rclone-v1.76.1-windows-amd64'
+    $zip = Join-Path $StateDir 'rclone.zip'
+    $folder = Join-Path $StateDir $package
+    try {
+        Download "https://downloads.rclone.org/v1.76.1/$package.zip" $zip
+        if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne 'dd427474e0cdb8bf1461c742340c893f153ec7bede92e5c1c80659248ec1dfa8') {
+            throw 'The rclone download failed its checksum.'
+        }
+        Expand-Archive $zip $StateDir -Force
+        Move-Item (Join-Path $folder 'rclone.exe') $StateDir -Force
+    } finally {
+        Remove-Item $zip, $folder -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Invoke-Rclone($Config, [string[]]$Arguments) {
+    $exe = Join-Path $StateDir 'rclone.exe'
+    if (-not (Test-Path $exe -PathType Leaf)) { throw 'Missing rclone. Run plusemu-update -SetupBackups.' }
+    $previous = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        & $exe --config $Config @Arguments *> $null
+        if ($LASTEXITCODE -ne 0) { throw 'R2 request failed. Check the bucket and the keys.' }
+    } finally { $ErrorActionPreference = $previous }
+}
+
+function Confirm-R2Backup {
+    Say '  Backups run every six hours and contain passwords. R2 adds a private off-site copy locked for seven days.'
+    return (Ask 'Set up Cloudflare R2 backups automatically? (yes/no)' 'no') -in 'y', 'yes'
+}
+
+function Read-SetupToken {
+    if ($env:PLUSEMU_CLOUDFLARE_TOKEN) {
+        try { ConvertTo-SecureString $env:PLUSEMU_CLOUDFLARE_TOKEN -AsPlainText -Force }
+        finally { Remove-Item Env:\PLUSEMU_CLOUDFLARE_TOKEN -ErrorAction SilentlyContinue }
+    }
+}
+
+function Select-BackupDestination($Token = (Read-SetupToken)) {
+    $config = Join-Path $StateDir 'r2.conf'
+    $previous = $null
+    if (Test-Path $config) {
+        $choice = Ask 'Keep R2, switch to local only, or create a new bucket? (keep/local/new)' 'keep'
+        if ($choice -eq 'keep') { return }
+        if ($choice -notin 'local', 'new') { throw 'Choose keep, local or new.' }
+        $previous = if ((Get-Content $config -TotalCount 1) -cmatch '^# bucket = ([a-z0-9-]{3,63})$') { $Matches[1] } else { 'backup' }
+        if ($choice -eq 'local') {
+            Remove-Item $config
+            Say "  Revoke the previous $previous account token in Cloudflare. Existing backups stay in R2."
+            return
+        }
+    } elseif (-not (Confirm-R2Backup)) { return }
+
+    Say '  Enable R2 first. For one account, give the setup token Workers R2 Storage and Account API Tokens edit permissions.'
+    try {
+        $script:CloudflareToken = if ($Token) { $Token } else { Read-Secret 'Paste the temporary Cloudflare API token' }
+        if (-not $script:CloudflareToken.Length) { throw 'A Cloudflare API token is required.' }
+        $accounts = (Invoke-Cloudflare GET '/accounts?per_page=2').result
+        if ($accounts.Count -ne 1) { throw 'Limit the setup token to one Cloudflare account.' }
+        Enable-R2Backup $accounts[0].id
+        if ($previous) { Say "  Revoke the previous $previous account token in Cloudflare. Existing backups stay in R2." }
+    } finally { $script:CloudflareToken = $null }
+}
+
+function Enable-R2Backup($Account) {
+    if ($Account -notmatch '^[a-f0-9]{32}\z') { throw 'Could not identify your Cloudflare account.' }
+    $base = "/accounts/$Account"
+    $groups = (Invoke-Cloudflare GET "$base/tokens/permission_groups?name=Workers%20R2%20Storage%20Bucket%20Item%20Write").result
+    $group = $groups | Where-Object { $_.name -ceq 'Workers R2 Storage Bucket Item Write' }
+    if (@($group).Count -ne 1 -or $group.id -notmatch '^[a-f0-9]{32}\z') { throw 'Could not find the R2 bucket write permission.' }
+    Install-Rclone
+    $bucket = 'plusemu-backups-' + [guid]::NewGuid().ToString('N').Substring(0, 12)
+    $created = (Invoke-Cloudflare POST "$base/r2/buckets" @{ name = $bucket }).result
+    if ($created.name -cne $bucket) { throw 'Could not confirm R2 bucket creation.' }
+    $config = Join-Path $StateDir 'r2.conf'
+    $temp = "$config.new"
+    $key = $null
+    try {
+        Say "  Created private R2 bucket $bucket."
+        $rule = @{ id = 'PlusEMU backups'; enabled = $true; prefix = 'plusemu/'; condition = @{ type = 'Age'; maxAgeSeconds = 604800 } }
+        $null = Invoke-Cloudflare PUT "$base/r2/buckets/$bucket/lock" @{ rules = @($rule) }
+        $policy = @{
+            effect = 'allow'
+            resources = @{ "com.cloudflare.edge.r2.bucket.${Account}_default_$bucket" = '*' }
+            permission_groups = @(@{ id = $group.id })
+        }
+        $token = (Invoke-Cloudflare POST "$base/tokens" @{ name = $bucket; policies = @($policy) }).result
+        if ($token.id -notmatch '^[a-f0-9]{32}\z') { throw "Check the $bucket token in Cloudflare. No key ID was returned." }
+        $key = $token.id
+        if (-not $token.value) { throw 'Cloudflare did not return the bucket token.' }
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try { $secret = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($token.value))).Replace('-', '').ToLowerInvariant() }
+        finally { $sha.Dispose() }
+        Write-Utf8 $temp @"
+# bucket = $bucket
+[r2]
+type = s3
+provider = Cloudflare
+endpoint = https://$Account.r2.cloudflarestorage.com
+region = auto
+no_check_bucket = true
+access_key_id = $key
+secret_access_key = $secret
+"@
+        Invoke-Rclone $temp @('lsf', "r2:$bucket", '--max-depth', '1', '--retries', '3', '--retries-sleep', '2s')
+        Move-Item $temp $config -Force
+    } catch {
+        if ($key) {
+            try { $null = Invoke-Cloudflare DELETE "$base/tokens/$key" }
+            catch { Say "  Delete the unused $bucket API token in Cloudflare." 'Yellow' }
+        }
+        try { $null = Invoke-Cloudflare DELETE "$base/r2/buckets/$bucket" }
+        catch { Say "  Could not remove $bucket. Check it in Cloudflare." 'Yellow' }
+        throw
+    } finally { Remove-Item $temp -ErrorAction SilentlyContinue }
+    Ok "Backups will upload to $bucket/plusemu. Delete the temporary setup token in Cloudflare. Keep the $bucket token."
+}
+
+function Send-BackupToR2($Target) {
+    $config = Join-Path $StateDir 'r2.conf'
+    if (-not (Test-Path $config)) { return }
+    if ((Get-Content $config -TotalCount 1) -cnotmatch '^# bucket = ([a-z0-9][a-z0-9-]{1,61}[a-z0-9])$') {
+        throw 'Invalid R2 bucket name.'
+    }
+    $bucket = $Matches[1]
+    $archive = Join-Path $NightlyRoot 'upload.tar'
+    $id = Split-Path $Target -Leaf
+    $size = (Get-ChildItem $Target -File | Measure-Object Length -Sum).Sum
+    if ((New-Object IO.DriveInfo $NightlyRoot).AvailableFreeSpace -lt $size + 2GB) {
+        throw 'Not enough free space to pack the backup for R2.'
+    }
+    try {
+        if ((Invoke-Tar @('-C', $Target, '-cf', $archive, 'database.sql.gz', 'hotel.tar.gz', 'settings.tar.gz')) -ne 0) {
+            throw 'Could not pack the backup for R2.'
+        }
+        Invoke-Rclone $config @('copyto', $archive, "r2:$bucket/plusemu/$id.tar", '--immutable')
+        Set-Content (Join-Path $StateDir 'r2.last') $id
+        Write-Log "$(Get-Date -Format s) Uploaded $id to R2"
+    } finally { Remove-Item $archive -ErrorAction SilentlyContinue }
+}
+
 # Saves what a download cannot bring back: the database, the settings, the website's uploads and the hotel's texts.
 function Invoke-NightlyBackup {
     $nightly = $NightlyRoot
@@ -2147,35 +2291,34 @@ function Invoke-NightlyBackup {
         if ((Invoke-Tar (@('-C', $StateDir, '-czf', (Join-Path $partial 'settings.tar.gz')) + $settings)) -ne 0) { throw 'Backing up the settings failed.' }
         Move-Item $partial $target
         Get-ChildItem $nightly -Directory -Filter '*.partial' | Remove-Item -Recurse -Force
-        $backups = @(Get-ChildItem $nightly -Directory | Where-Object { $_.Name -match '^\d{8}-\d{6}-\d{3}$' } | Sort-Object Name)
-        if ($backups.Count -gt [int]$KeepNightly) { $backups[0..($backups.Count - [int]$KeepNightly - 1)] | Remove-Item -Recurse -Force }
+        $backups = @(Get-ChildItem $nightly -Directory | Where-Object { $_.Name -match '^\d{8}-\d{6}-\d{3}$' })
+        $limit = [datetime]::UtcNow.AddDays(-7)
+        $backups | Sort-Object Name -Descending | Select-Object -Skip $KeepNightly |
+            Where-Object { $_.LastWriteTimeUtc -le $limit } | Remove-Item -Recurse -Force
         Write-Log "$(Get-Date -Format s) Backup saved in $target"
+        Send-BackupToR2 $target
     } finally {
         $lock.Dispose()
     }
 }
 
-# Writes plusemu-backup.ps1 from the installer's own functions and runs it every night at 04:00.
+# Writes plusemu-backup.ps1 from the installer's own functions and runs it every six hours.
 function Write-BackupCommand {
-    Write-BackupScript
-    $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$BackupScript`""
-    $trigger = New-ScheduledTaskTrigger -Daily -At '04:00'
-    Register-ScheduledTask -TaskName 'PlusEMU nightly backup' -Action $action -Trigger $trigger -User 'SYSTEM' -RunLevel Highest -Force | Out-Null
-    Ok "Nightly backups at 04:00 in $NightlyRoot (the newest $KeepNightly are kept)"
-}
-
-function Write-BackupScript {
-    $text = "# Installed by the PlusEMU installer. The `"PlusEMU nightly backup`" task runs this every night at 04:00.`r`n"
+    $text = "# Installed by the PlusEMU installer. The `"PlusEMU nightly backup`" task runs this every six hours.`r`n"
     $text += "`$ErrorActionPreference = 'Stop'`r`n"
     foreach ($name in 'HotelRoot', 'StateDir', 'StateFile', 'NightlyRoot', 'LockFile', 'KeepNightly', 'BackupLockWait') {
         $text += "`$$name = '$((Get-Variable $name).Value)'`r`n"
     }
     $text += "`$script:Log = '$BackupLog'`r`n"
-    foreach ($name in 'Write-Log', 'Find-MariaDb', 'Get-MariaDb', 'Sql', 'Invoke-DatabaseDump', 'Invoke-Tar', 'Invoke-NightlyBackup') {
+    foreach ($name in 'Write-Log', 'Find-MariaDb', 'Get-MariaDb', 'Sql', 'Invoke-DatabaseDump', 'Invoke-Tar', 'Invoke-Rclone', 'Send-BackupToR2', 'Invoke-NightlyBackup') {
         $text += "function $name {$((Get-Item "function:$name").Definition)}`r`n"
     }
     $text += "try { Invoke-NightlyBackup } catch { Write-Log `"`$(Get-Date -Format s) Backup failed: `$_`"; exit 1 }`r`n"
     Write-Utf8 $BackupScript $text
+    $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$BackupScript`""
+    $trigger = foreach ($time in '04:00', '10:00', '16:00', '22:00') { New-ScheduledTaskTrigger -Daily -At $time }
+    Register-ScheduledTask -TaskName 'PlusEMU nightly backup' -Action $action -Trigger $trigger -User 'SYSTEM' -RunLevel Highest -Force | Out-Null
+    Ok "Backups every six hours in $NightlyRoot (kept for at least seven days)"
 }
 
 function Protect-Server {
@@ -2867,7 +3010,7 @@ function Get-HealthChecks {
         @{ Name = 'Website'; Label = 'The website'; Look = "Get-ChildItem $env:SystemDrive\inetpub\logs\LogFiles -Recurse | Sort-Object LastWriteTime | Select-Object -Last 1 | Get-Content -Tail 50" }
         @{ Name = 'Database'; Label = 'The database (MariaDB)'; Look = 'Get-Service MariaDB' }
         @{ Name = 'Disk'; Label = 'Free disk space'; Look = 'Get-PSDrive C' }
-        @{ Name = 'Backup'; Label = 'The nightly backup'; Look = "Get-Content $BackupLog -Tail 20" }
+        @{ Name = 'Backup'; Label = 'Backups'; Look = "Get-Content $BackupLog -Tail 20" }
         @{ Name = 'Certificate'; Label = 'The HTTPS certificate'; Look = "Get-ChildItem Cert:\LocalMachine\My | Select-Object Subject, NotAfter"; Server = $true }
         @{ Name = 'Cloudflare'; Label = 'The Cloudflare address refresh'; Look = "Get-Content $CloudflareLog -Tail 20"; Server = $true }
         @{ Name = 'AirLauncher'; Label = 'The AIR client settings (air.json)'; Look = "Get-Content $HotelRoot\emulator\service\shawl_for_PlusEMU_rCURRENT.log -Tail 100"; Air = $true }
@@ -2921,11 +3064,16 @@ function Test-HealthDisk {
 
 function Test-HealthBackup {
     $backups = @(Get-ChildItem $NightlyRoot -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^\d{8}-\d{6}-\d{3}$' })
-    $limit = (Get-Date).AddHours(-36)
+    $limit = (Get-Date).AddHours(-12)
+    $dir = Split-Path $StateFile
+    $config = Join-Path $dir 'r2.conf'
+    if ((Test-Path $config) -and (Get-Item $config).LastWriteTime -le $limit -and
+        (Get-Item (Join-Path $dir 'r2.last') -ErrorAction SilentlyContinue).LastWriteTime -le $limit) {
+        return 'No successful R2 upload in the last 12 hours.'
+    }
     if ($backups | Where-Object { $_.LastWriteTime -gt $limit }) { return }
-    # A new hotel has no backup before its first night.
     if (-not $backups -and (Test-Path $BackupScript) -and (Get-Item $BackupScript).LastWriteTime -gt $limit) { return }
-    return "The newest nightly backup in $NightlyRoot is older than 36 hours."
+    return "The newest backup in $NightlyRoot is older than 12 hours."
 }
 
 function Test-HealthCertificate {
@@ -3083,10 +3231,12 @@ function Invoke-Cloudflare($Method, $Path, $Body = $null) {
         $message = try { (@(($_.ErrorDetails.Message | ConvertFrom-Json).errors) | ForEach-Object { $_.message }) -join ' ' } catch { '' }
         if (-not $message) { $message = $_.Exception.Message }
         Write-Log "Cloudflare: $Method $Path -> $script:CloudflareStatus"
+        if ($Path -like '/accounts*') { throw "Cloudflare request failed (HTTP $script:CloudflareStatus). Check R2 and both account permissions." }
         throw $message
     }
     $script:CloudflareStatus = 200
     Write-Log "Cloudflare: $Method $Path -> 200"
+    if (-not $response.success -and $Path -like '/accounts*') { throw 'Cloudflare rejected the R2 setup request.' }
     if (-not $response.success) { throw ((@($response.errors) | ForEach-Object { $_.message }) -join ' ') }
     return $response
 }
@@ -3347,6 +3497,7 @@ function Invoke-CloudflareSetup {
         return $false
     }
     $script:CloudflareZone = $zones[0].id
+    $script:CloudflareAccount = $zones[0].account.id
     if ($zones[0].status -ne 'active') {
         Say "      Cloudflare still waits for the nameserver change of $domain. The settings work as soon as Cloudflare shows the site as Active." 'Yellow'
     }
@@ -3370,11 +3521,9 @@ function Invoke-CloudflareSetup {
 # A hidden answer from the console, as a SecureString.
 function Read-Secret($Question) { return Read-Host "  $Question" -AsSecureString }
 
-function Connect-Cloudflare {
+function Connect-Cloudflare([switch]$OfferR2, $Token = (Read-SetupToken)) {
     Step 'Connecting your hotel to Cloudflare'
     $interactive = (Get-Setting 'PLUSEMU_YES' '0') -ne '1'
-    $token = if ($env:PLUSEMU_CLOUDFLARE_TOKEN) { ConvertTo-SecureString $env:PLUSEMU_CLOUDFLARE_TOKEN -AsPlainText -Force }
-    Remove-Item Env:\PLUSEMU_CLOUDFLARE_TOKEN -ErrorAction SilentlyContinue
     $script:CloudflareError = ''
     if ($interactive) {
         try { Start-Process (Join-Path (Join-Path $HotelRoot 'setup-guide') 'index.html') } catch { Write-Log "$_" }
@@ -3383,33 +3532,41 @@ function Connect-Cloudflare {
         Say "  Your setup guide: $HotelRoot\setup-guide\index.html (also on your desktop: `"Hotel setup guide`")."
     }
     Say '  To let the installer set up Cloudflare for you, follow the guide''s section "Connect Cloudflare automatically".'
+    $useR2 = $OfferR2 -and $interactive -and (Confirm-R2Backup)
+    if ($useR2) { Say '  Include the optional R2 permissions in the same setup token. See the setup guide.' }
     $question = 'Paste your Cloudflare API token, or press Enter to skip and follow the manual steps in the guide'
     if ($state.CloudflareSetup -eq 'done') {
         Say '  Cloudflare is already connected.'
         $question = 'Press Enter to keep it, or paste a token to run it again'
     }
-    while ($true) {
-        if (-not $token -and $interactive) { $token = Read-Secret $question }
-        if (-not $token -or $token.Length -eq 0) { break }
-        $script:CloudflareToken = $token
-        $script:CloudflareError = ''
-        if (Invoke-CloudflareSetup) {
-            $state | Add-Member -MemberType NoteProperty -Name CloudflareSetup -Value 'done' -Force
-            $state | Add-Member -MemberType NoteProperty -Name CloudflareCertExpires -Value $script:CloudflareCertExpires -Force
-            $state | ConvertTo-Json | Set-Content $StateFile -Encoding UTF8
-            Ok 'Cloudflare is connected. Reload the setup guide to see what was set up.'
-            break
+    try {
+        while ($true) {
+            if (-not $token -and $interactive) { $token = Read-Secret $question }
+            if (-not $token -or $token.Length -eq 0) { break }
+            $script:CloudflareToken = $token
+            $script:CloudflareError = ''
+            if (Invoke-CloudflareSetup) {
+                $state | Add-Member -MemberType NoteProperty -Name CloudflareSetup -Value 'done' -Force
+                $state | Add-Member -MemberType NoteProperty -Name CloudflareCertExpires -Value $script:CloudflareCertExpires -Force
+                $state | ConvertTo-Json | Set-Content $StateFile -Encoding UTF8
+                if ($useR2) {
+                    try { Enable-R2Backup $script:CloudflareAccount }
+                    catch { Say "  R2 setup failed. $_" 'Yellow' }
+                }
+                Ok 'Cloudflare is connected. Reload the setup guide to see what was set up.'
+                break
+            }
+            Say "      $script:CloudflareError" 'Yellow'
+            if (-not $interactive) { break }
+            $retry = Read-Secret 'Fix it and press Enter to try again, paste a new token, or type skip'
+            if ($retry.Length -eq 0) { continue }
+            if ([Net.NetworkCredential]::new('', $retry).Password.Trim() -eq 'skip') { break }
+            $token = $retry
         }
-        Say "      $script:CloudflareError" 'Yellow'
-        if (-not $interactive) { break }
-        $retry = Read-Secret 'Fix it and press Enter to try again, paste a new token, or type skip'
-        if ($retry.Length -eq 0) { continue }
-        if ([Net.NetworkCredential]::new('', $retry).Password.Trim() -eq 'skip') { break }
-        $token = $retry
+    } finally { if (-not $state.Manager -or $script:CloudflareError) { $script:CloudflareToken = $null } }
+    if ($useR2 -and -not (Test-Path (Join-Path $StateDir 'r2.conf'))) {
+        Say '  Backups stay local. Run plusemu-update -SetupBackups to try again.' 'Yellow'
     }
-    if (-not $state.Manager -or $script:CloudflareError) { $script:CloudflareToken = $null }
-    $token = $null
-    $retry = $null
     if ($script:CloudflareError -and $state.CloudflareSetup -eq 'done') {
         Say '      The earlier Cloudflare setup stays as it was.' 'Yellow'
     } elseif ($script:CloudflareError) {
@@ -3544,7 +3701,7 @@ function Complete-Install {
         Write-Host '  Add or repair Plus Manager later (Administrator PowerShell): plusemu-update -InstallManager'
     }
     if (@(Get-ClientThemeIds (Join-Path $HotelRoot 'client-themes')).Count) { Write-Host '  Choose other client themes later: plusemu-update -Themes' }
-    Write-Host "  Nightly backups of the database and your settings: $NightlyRoot"
+    Write-Host "  Backups every six hours: $NightlyRoot"
     Write-Host "  Check the hotel now (Administrator PowerShell): & '$HealthScript' (it runs every 5 minutes; log: $HealthLog)"
     Write-Host "  Everything starts by itself when the $(if ($state.Local) { 'PC' } else { 'server' }) starts. Start it all again (Administrator PowerShell): $(Get-StartAllCommand)"
     if ($state.Local) { Write-Host '  This hotel works on this PC only. For a public hotel, run the installer without -Local on a server.' }
@@ -3970,7 +4127,7 @@ function Update-Hotel([switch]$Check) {
         Say ''
         if (-not $Check) {
             Use-CurrentHabbicons (Join-Path $HotelRoot 'client')
-            if (Test-Path $BackupScript) { Write-BackupScript }
+            if (Test-Path $BackupScript) { Write-BackupCommand }
             if (Select-ClientThemes $shipped) {
                 Install-ClientThemes $shipped (Join-Path $HotelRoot 'client')
                 Save-State
@@ -4133,7 +4290,7 @@ function Update-Hotel([switch]$Check) {
     if (Test-RustBackend) { Get-WebsiteSource }
     Remove-OldSnapshots
     Write-UpdateCommand
-    if (Test-Path $BackupScript) { Write-BackupScript }
+    if (Test-Path $BackupScript) { Write-BackupCommand }
 
     Say ''
     Say 'Your hotel is up to date.' 'Green'
@@ -4207,7 +4364,7 @@ function Switch-ToRust {
     Set-LogCleanup
     Write-HealthCommand
     Write-UpdateCommand
-    if (Test-Path $BackupScript) { Write-BackupScript }
+    if (Test-Path $BackupScript) { Write-BackupCommand }
     Get-InstallerFiles
     Get-Derived
     Write-GuideFile
@@ -4221,7 +4378,7 @@ function Switch-ToRust {
     Say ''
 }
 
-function Invoke-Update([switch]$Check, [switch]$Yes, [switch]$Rollback, [switch]$Assets, [switch]$Rust) {
+function Invoke-Update([switch]$Check, [switch]$Yes, [switch]$Rollback, [switch]$Assets, [switch]$Rust, [switch]$SetupBackups) {
     Assert-Administrator
     if (-not (Test-Path $StateFile) -or -not (Test-Path (Join-Path (Join-Path $HotelRoot 'emulator') 'Plus Emulator.exe'))) {
         throw 'No hotel from the PlusEMU installer was found on this server. Install one first.'
@@ -4234,6 +4391,13 @@ function Invoke-Update([switch]$Check, [switch]$Yes, [switch]$Rollback, [switch]
         Set-Content -Path $script:Log -Value "PlusEMU update log $(Get-Date -Format s)" -Encoding UTF8
         $script:AssumeYes = [bool]$Yes
         $script:state = Get-Content $StateFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($SetupBackups) {
+            Select-BackupDestination
+            Sync-ManagerR2
+            Write-BackupCommand
+            Write-HealthCommand
+            return
+        }
         Read-Versions
         $script:RestoreFrom = $null
         $script:RestoreDatabase = $false
@@ -4371,7 +4535,7 @@ function Test-ManagerLogin($Url) {
 
 function Initialize-Manager($Dir, $Url) {
     $asset = 'plus-manager-windows-x86_64.zip'
-    $version = 'v0.8.0'
+    $version = 'v0.9.0'
     $zip = Join-Path $Dir $asset
     if (-not (Get-CheckedDownload "https://github.com/plus-emulator/plus-manager/releases/download/$version" $asset $zip -RequireHash)) {
         throw "Could not download Plus Manager $version."
@@ -4438,6 +4602,24 @@ GRANT SELECT, UPDATE ON plus.server_settings TO $account;
     Write-Utf8 "$Dir/.plusemu-installer" $version
 }
 
+function Sync-ManagerR2 {
+    $dir = Join-Path $StateDir 'manager'
+    if (-not (Test-Path "$dir/.plusemu-installer")) { return }
+    if (-not (Test-Path "$StateDir/r2.conf")) {
+        if (Test-Path "$dir/r2.conf") { Remove-Item "$dir/r2.conf" }
+        return
+    }
+    if (Test-Path "$dir/r2.conf") {
+        if ((Get-FileHash "$dir/r2.conf").Hash -eq (Get-FileHash "$StateDir/r2.conf").Hash) { return }
+        Remove-Item "$dir/r2.conf"
+    }
+    Say '  Linking lets the Plus Manager service read all backups, including passwords, and delete unlocked copies.'
+    if ((Ask 'Connect Plus Manager to this R2 bucket? (yes/no)' 'no') -notin 'yes', 'y') { return }
+    Copy-Item "$StateDir/rclone.exe" "$dir/rclone.exe" -Force
+    Copy-Item "$StateDir/r2.conf" "$dir/r2.new" -Force
+    Move-Item "$dir/r2.new" "$dir/r2.conf" -Force
+}
+
 function Install-ManagerService($Url) {
     $dir = Join-Path $StateDir 'manager'
     $login = Join-Path $StateDir 'manager-login.txt'
@@ -4478,6 +4660,7 @@ function Install-ManagerService($Url) {
     foreach ($folder in 'hotel-files','client') {
         Run icacls.exe (Join-Path $HotelRoot $folder) /grant:r "${identity}:(OI)(CI)RX" /Q
     }
+    Sync-ManagerR2
     Start-Service PlusManager
     for ($i = 0; $i -lt 30; $i++) {
         if (Test-PortAnswers 8000) { break }
@@ -4574,7 +4757,7 @@ function Invoke-InstallCamera {
     }
 }
 
-function Install-Hotel {
+function Install-Hotel($SetupToken = (Read-SetupToken)) {
     Get-InstallerFiles
     $first = -not (Test-Path $StateFile)
     Read-Answers
@@ -4611,10 +4794,17 @@ function Install-Hotel {
     if (Test-RustBackend) { Install-RustWebsite }
     Set-HotelLanguage -Restart
     Set-IisSite
+    $offerR2 = (Get-Setting 'PLUSEMU_YES' '0') -ne '1' -and -not (Test-Path $BackupScript) -and -not (Test-Path (Join-Path $StateDir 'r2.conf'))
     Protect-Server
     Write-Guide
     Write-UpdateCommand
-    if ($state.Local) { Open-LocalGuide } else { Connect-Cloudflare }
+    if ($state.Local) {
+        Open-LocalGuide
+        if ($offerR2) {
+            try { Select-BackupDestination -Token $SetupToken }
+            catch { Say "  R2 setup failed. Backups stay local. Run plusemu-update -SetupBackups to try again. $_" 'Yellow' }
+        }
+    } else { Connect-Cloudflare -OfferR2:$offerR2 -Token $SetupToken }
     if ($state.Manager) {
         try { Install-Manager }
         catch { Say "  Manager setup did not finish. $_ Retry with plusemu-update -InstallManager." 'Yellow' }
@@ -4624,7 +4814,12 @@ function Install-Hotel {
 }
 
 try {
-    if ($InstallManager) {
+    if ($SetupBackups) {
+        if ($InstallManager -or $Check -or $Rollback -or $Assets -or $InstallCamera -or $WithAir -or $Themes -or $Language -or $Rust) {
+            throw 'Run -SetupBackups separately.'
+        }
+        Invoke-Update -SetupBackups
+    } elseif ($InstallManager) {
         if ($Check -or $Rollback -or $WithAir -or $Themes -or $Language -or $Rust -or $Assets -or $InstallCamera) {
             throw 'Run plusemu-update -InstallManager on its own.'
         }
@@ -4640,11 +4835,12 @@ try {
     } elseif ($Update) {
         Invoke-Update -Check:$Check -Yes:$Yes -Rollback:$Rollback -Assets:$Assets -Rust:$Rust
     } else {
+        $setupToken = Read-SetupToken
         Test-Prerequisites
         # Updates, backups and the health check wait for the installer.
         try { $script:InstallLock = [IO.File]::Open($LockFile, 'OpenOrCreate', 'ReadWrite', 'None') }
         catch { throw 'An update or a backup is running. Try again in a few minutes.' }
-        Install-Hotel
+        Install-Hotel -SetupToken $setupToken
     }
 } catch {
     Write-Log "ERROR: $_`n$($_.ScriptStackTrace)"
@@ -4668,6 +4864,7 @@ try {
     }
 } finally {
     $script:CloudflareToken = $null
+    $setupToken = $null
     if ($script:InstallLock) { $script:InstallLock.Dispose() }
     # irm | iex runs in the owner's own window, which keeps the PC's own Node.js afterwards.
     if ($script:LocalNode) { $env:Path = $env:Path.Replace("$script:LocalNode;", ''); $script:LocalNode = $null }

@@ -49,6 +49,9 @@ $script:Calls = [Collections.Generic.List[string]]::new()
 
 # External programs and Windows-only steps are replaced; everything else is the real installer code.
 function Assert-Administrator { }
+function New-ScheduledTaskAction { return 'action' }
+function New-ScheduledTaskTrigger { return 'trigger' }
+function Register-ScheduledTask { $Calls.Add("task $args") }
 function Run($Exe, $Argument) {
     if ((Split-Path $Exe -Leaf) -ne 'Plus Emulator.exe' -or $Argument -ne '--check-runtime') { throw "Unexpected program: $Exe $Argument" }
     if ($script:RuntimeFails) { throw 'Runtime startup failed' }
@@ -627,6 +630,7 @@ try {
     Assert ((@($ui.'theme.choices') -join ',') -eq 'demo,liquid-glass,neon') "The list of themes that players can pick was lost: $(Get-Content $uiFile -Raw)"
     Assert ((Get-Json $rendererFile).'base.locale' -eq 'en-GB') 'The update replaced a client language set by hand'
     # The update brings the newest backup command, which holds the plugins and themes. -Check leaves it alone.
+    Assert ($Calls | Where-Object { $_ -like 'task *PlusEMU nightly backup*' }) 'The update did not refresh the schedule'
     Assert ((Get-Content $BackupScript -Raw).Contains('client/themes')) 'The update did not bring the newest backup command'
     Set-Content $BackupScript 'old backup command'
     Invoke-TestUpdate -Check

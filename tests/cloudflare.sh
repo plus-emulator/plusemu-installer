@@ -65,7 +65,7 @@ if [ -f "$FAKE_DIR/deny" ] && [[ "$method $path" == $(< "$FAKE_DIR/deny") ]]; th
 case "$method $path" in
     'GET /user/tokens/verify') ok '{"status": "active"}' ;;
     'GET /zones?name=example.com')
-        if [ -f "$FAKE_DIR/zone" ]; then ok '[{"id": "zone1", "name": "example.com", "status": "active"}]'; fi
+        if [ -f "$FAKE_DIR/zone" ]; then ok '[{"id": "zone1", "account":{"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, "name": "example.com", "status": "active"}]'; fi
         # The owner adds the site while the installer waits.
         if [ -f "$FAKE_DIR/zone-later" ]; then rm "$FAKE_DIR/zone-later"; touch "$FAKE_DIR/zone"; fi
         ok '[]'
@@ -209,6 +209,15 @@ run ''
 expect_calls ''
 expect_terminal 'Paste your Cloudflare API token, or press Enter to skip and follow the manual steps in the guide'
 
+(
+    : > "$TEST_DIR/terminal"
+    exec 5< <(printf 'yes\n\n')
+    TTY=/dev/fd/5
+    connect_cloudflare yes
+    expect_terminal 'Set up Cloudflare R2 backups automatically?'
+    expect_terminal 'Backups stay local'
+)
+
 # ---------------------------------------------------------------- the site is missing
 
 # The site is not in Cloudflare yet: the owner is told, chooses to skip, and nothing changes.
@@ -285,6 +294,22 @@ token_nowhere
 grep -q 'connect_cloudflare' "$TEST_DIR/trace"
 if grep -qF -- "$TOKEN" "$TEST_DIR/trace"; then echo 'a trace printed the token'; exit 1; fi
 [ -z "${CLOUDFLARE_TOKEN:-}" ]
+
+# One hidden token covers the hotel and the optional backup setup.
+(
+    provision_r2() {
+        [ "$CLOUDFLARE_TOKEN" = "$TOKEN" ] && [ "$1" = aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ] || exit 1
+        touch "$TEST_DIR/r2-request"
+        return 1
+    }
+    exec 5< <(printf 'yes\n%s\n' "$TOKEN")
+    TTY=/dev/fd/5
+    connect_cloudflare yes
+    [ -f "$TEST_DIR/r2-request" ]
+    expect_terminal 'sudo plusemu-update --setup-backups'
+    expect_guide 'class="card connected"'
+    token_nowhere
+)
 
 # The final summary says Cloudflare is connected.
 systemctl() { :; }

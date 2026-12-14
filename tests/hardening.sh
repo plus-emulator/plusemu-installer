@@ -136,6 +136,7 @@ NIGHTLY_ROOT=$BACKUP_ROOT/nightly
 BACKUP_COMMAND=$TEST_DIR/sbin/plusemu-backup
 BACKUP_CRON=$TEST_DIR/cron.d/plusemu-backup
 BACKUP_LOG=$TEST_DIR/plusemu-backup.log
+HEALTH_COMMAND=$TEST_DIR/sbin/plusemu-health
 LOCK_FILE=$TEST_DIR/update.lock
 KEEP_BACKUPS=3
 mkdir -p "$HOTEL_ROOT"/{emulator/Config,emulator/backups,client/configuration,client/assets,cms/storage/app/public,cms/storage/logs,hotel-files/gamedata,hotel-files/assets} \
@@ -169,6 +170,7 @@ cat > "$TEST_DIR/fakebin/mariadb" <<'FAKE'
 #!/usr/bin/env bash
 echo 1
 FAKE
+printf '#!/usr/bin/env bash\necho header\necho fs 50000 100 49900\n' > "$TEST_DIR/fakebin/df"
 chmod +x "$TEST_DIR/fakebin/"*
 export PATH=$TEST_DIR/fakebin:$PATH
 
@@ -177,9 +179,11 @@ backups() { find "$NIGHTLY_ROOT" -mindepth 1 -maxdepth 1 -type d | sort; }
 # The installed command runs on its own, as cron runs it.
 install_backup_command
 [ -x "$BACKUP_COMMAND" ]
-grep -Fq "0 4 * * * root $BACKUP_COMMAND" "$BACKUP_CRON"
+grep -Fq "0 4,10,16,22 * * * root $BACKUP_COMMAND" "$BACKUP_CRON"
+mkdir -p "$NIGHTLY_ROOT/20200101-040000-000000000"
+touch -d '8 days ago' "$NIGHTLY_ROOT/20200101-040000-000000000"
 for ((i = 0; i < 9; i++)); do "$BACKUP_COMMAND" >> "$BACKUP_LOG" 2>&1; done
-[ "$(backups | wc -l)" = 7 ]
+[ "$(backups | wc -l)" = 9 ]
 latest=$(backups | tail -1)
 [[ ${latest##*/} =~ ^[0-9]{8}-[0-9]{6}-[0-9]+$ ]]
 [ "$(gunzip -c "$latest/database.sql.gz")" = 'CREATE TABLE users (id INT);' ]
@@ -202,13 +206,108 @@ done
 # Pruning keeps the update's snapshots, and the update's pruning keeps the nightly backups.
 [ -d "$BACKUP_ROOT/20260101-000000-000000000" ] && [ -d "$BACKUP_ROOT/gamedata-abc" ]
 prune_snapshots
-[ "$(backups | wc -l)" = 7 ]
+[ "$(backups | wc -l)" = 9 ]
 
 # An unfinished backup is removed by the next one.
 mkdir "$NIGHTLY_ROOT/20260102-000000-000000000.partial"
 "$BACKUP_COMMAND" >> "$BACKUP_LOG" 2>&1
 [ ! -e "$NIGHTLY_ROOT/20260102-000000-000000000.partial" ]
-[ "$(backups | wc -l)" = 7 ]
+[ "$(backups | wc -l)" = 10 ]
+
+# Configure R2 on the installed hotel without running the rest of the installer.
+export UPLOAD_DIR=$TEST_DIR/upload
+mkdir "$UPLOAD_DIR"
+cat > "$TEST_DIR/fakebin/rclone" <<'FAKE'
+#!/usr/bin/env bash
+set -eu
+echo "$*" >> "$UPLOAD_DIR/calls"
+[ "$1" = --config ] && [ "$(stat -c %a "$2")" = 600 ] || exit 1
+[ ! -e "$UPLOAD_DIR/fail" ] || exit 1
+case "$3" in
+    lsf) exit 0 ;;
+    copyto) cp "$4" "$UPLOAD_DIR/archive.tar" ;;
+    *) exit 1 ;;
+esac
+FAKE
+chmod +x "$TEST_DIR/fakebin/rclone"
+RCLONE=$TEST_DIR/sbin/rclone
+install_rclone() { cp "$TEST_DIR/fakebin/rclone" "$RCLONE"; }
+preflight() { :; }
+FAKE_ACCOUNT=0123456789abcdef0123456789abcdef
+FAKE_KEY=1123456789abcdef0123456789abcdef
+FAKE_GROUP=2123456789abcdef0123456789abcdef
+cf_api() {
+    [ "$CLOUDFLARE_TOKEN" = temporary-setup-token ] || return 1
+    echo "$1 $2" >> "$UPLOAD_DIR/api"
+    case "$1 $2" in
+        'GET /accounts?per_page=2')
+            CF_BODY=$(jq -nc --arg id "$FAKE_ACCOUNT" '{result:[{id:$id}]}')
+            if [ -e "$UPLOAD_DIR/many" ]; then CF_BODY='{"result":[{},{}]}'; fi ;;
+        "GET /accounts/$FAKE_ACCOUNT/tokens/permission_groups?name=Workers%20R2%20Storage%20Bucket%20Item%20Write")
+            CF_BODY=$(jq -nc --arg id "$FAKE_GROUP" '{result:[{name:"Workers R2 Storage Bucket Item Write",id:$id}]}') ;;
+        "POST /accounts/$FAKE_ACCOUNT/r2/buckets")
+            jq -er '.name | select(test("^plusemu-backups-[0-9a-f]{12}$"))' <<< "$3" > "$UPLOAD_DIR/bucket" || return 1
+            CF_BODY="{\"result\":$3}" ;;
+        "PUT /accounts/$FAKE_ACCOUNT/r2/buckets/"*/lock)
+            [ "$2" = "/accounts/$FAKE_ACCOUNT/r2/buckets/$(cat "$UPLOAD_DIR/bucket")/lock" ] || return 1
+            jq -e '.rules[0] | .enabled and .prefix == "plusemu/" and .condition == {type:"Age",maxAgeSeconds:604800}' <<< "$3" > /dev/null || return 1
+            [ ! -e "$UPLOAD_DIR/deny-lock" ] || return 1
+            touch "$UPLOAD_DIR/locked" ;;
+        "POST /accounts/$FAKE_ACCOUNT/tokens")
+            [ -e "$UPLOAD_DIR/locked" ] || return 1
+            jq -e --arg resource "com.cloudflare.edge.r2.bucket.${FAKE_ACCOUNT}_default_$(cat "$UPLOAD_DIR/bucket")" --arg group "$FAKE_GROUP" \
+                '.policies == [{effect:"allow",resources:{($resource):"*"},permission_groups:[{id:$group}]}]' <<< "$3" > /dev/null || return 1
+            CF_BODY=$(jq -nc --arg id "$FAKE_KEY" '{result:{id:$id,value:"backup-only-token"}}') ;;
+        "DELETE /accounts/$FAKE_ACCOUNT/r2/buckets/"*)
+            [ "$2" = "/accounts/$FAKE_ACCOUNT/r2/buckets/$(cat "$UPLOAD_DIR/bucket")" ] || return 1
+            touch "$UPLOAD_DIR/removed" ;;
+        "DELETE /accounts/$FAKE_ACCOUNT/tokens/$FAKE_KEY") touch "$UPLOAD_DIR/revoked" ;;
+        *) return 1 ;;
+    esac
+}
+ask() { printf -v "$1" '%s' "${CHOICE:-yes}"; }
+unset PLUSEMU_YES
+export PLUSEMU_CLOUDFLARE_TOKEN=temporary-setup-token
+config=$(dirname "$STATE_FILE")/r2.conf
+touch "$UPLOAD_DIR/many"
+(main --setup-backups) || true
+[ ! -e "$UPLOAD_DIR/bucket" ] && [ ! -e "$config" ] || exit 1
+rm "$UPLOAD_DIR/many"
+touch "$UPLOAD_DIR/deny-lock"
+(main --setup-backups) || true
+[ ! -e "$config" ] || exit 1
+if grep -q "POST /accounts/$FAKE_ACCOUNT/tokens" "$UPLOAD_DIR/api"; then exit 1; fi
+[ -f "$UPLOAD_DIR/removed" ]
+rm "$UPLOAD_DIR/deny-lock" "$UPLOAD_DIR/removed"
+(set -x; main update --setup-backups) 2>> "$TEST_DIR/trace"
+[ -x "$RCLONE" ]
+grep -qx "endpoint = https://$FAKE_ACCOUNT.r2.cloudflarestorage.com" "$config"
+grep -qx "access_key_id = $FAKE_KEY" "$config"
+hash=$(printf %s backup-only-token | sha256sum | cut -d' ' -f1)
+grep -qx "secret_access_key = $hash" "$config"
+saved=$(sha256sum "$config")
+(CHOICE=keep; main --setup-backups)
+[ "$(sha256sum "$config")" = "$saved" ]
+"$BACKUP_COMMAND" >> "$BACKUP_LOG" 2>&1
+grep -Fq "r2:$(cat "$UPLOAD_DIR/bucket")/plusemu/$(basename "$(backups | tail -1)").tar" "$UPLOAD_DIR/calls"
+if grep -Eq "temporary-setup-token|backup-only-token|$hash" "$UPLOAD_DIR/calls" "$BACKUP_COMMAND" "$BACKUP_LOG" "$TEST_DIR/terminal" "$TEST_DIR/trace" "$STATE_FILE"; then
+    echo 'R2 secret exposed'
+    exit 1
+fi
+tar -xOf "$UPLOAD_DIR/archive.tar" database.sql.gz | gzip -dc | grep -q 'CREATE TABLE'
+touch "$UPLOAD_DIR/fail"
+if "$BACKUP_COMMAND" >> "$BACKUP_LOG" 2>&1; then echo 'upload failure ignored'; exit 1; fi
+[ "$(backups | wc -l)" = 12 ]
+[ -s "$(backups | tail -1)/database.sql.gz" ]
+(CHOICE=new; main --setup-backups) || true
+[ -f "$UPLOAD_DIR/revoked" ]
+[ -f "$UPLOAD_DIR/removed" ]
+[ "$(sha256sum "$config")" = "$saved" ]
+CHOICE=local
+(main --setup-backups)
+[ ! -e "$config" ]
+grep -qi 'revoke' "$TEST_DIR/terminal"
+"$BACKUP_COMMAND" >> "$BACKUP_LOG" 2>&1
 
 # A failed database dump keeps the previous backups and reports the failure.
 printf '#!/usr/bin/env bash\nexit 2\n' > "$TEST_DIR/fakebin/mariadb-dump"

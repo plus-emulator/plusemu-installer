@@ -91,9 +91,15 @@ try {
         if ($Headers.Authorization -cne "Bearer $($Cf.Token)") { Fail 401 'Invalid API Token' }
         if ($Cf.Deny -and "$Method $path" -like $Cf.Deny) { Fail 403 'Authentication error' }
         switch -Wildcard ("$Method $path") {
+            'GET /accounts/*/tokens/permission_groups*' {
+                return Reply @(@{ id = 'b' * 32; name = 'Workers R2 Storage Bucket Item Write' })
+            }
+            'POST /accounts/*/r2/buckets' { return Reply $data }
+            'PUT /accounts/*/r2/buckets/*/lock' { return Reply @{} }
+            'POST /accounts/*/tokens' { return Reply @{ id = 'c' * 32; value = 'r2-token-value' } }
             'GET /user/tokens/verify' { return Reply @{ status = 'active' } }
             'GET /zones?name=example.com' {
-                if ($Cf.Zone) { return Reply @(@{ id = 'zone1'; name = 'example.com'; status = 'active' }) }
+                if ($Cf.Zone) { return Reply @(@{ id = 'zone1'; name = 'example.com'; status = 'active'; account = @{ id = 'a' * 32 } }) }
                 # The owner adds the site while the installer waits.
                 if ($Cf.ZoneLater) { $Cf.Zone = $true }
                 return Reply @()
@@ -170,6 +176,7 @@ try {
     function Copy-Item { }
     $script:Answers = [Collections.Queue]@()
     function Read-Host($Prompt, [switch]$AsSecureString) {
+        if (-not $AsSecureString -and $Prompt -like '*Cloudflare R2*') { return $script:Answers.Dequeue() }
         Assert $AsSecureString "The question is not hidden: $Prompt"
         $script:Prompts += "$Prompt`n"
         $answer = if ($script:Answers.Count) { $script:Answers.Dequeue() } else { throw "No answer for: $Prompt" }
@@ -178,13 +185,13 @@ try {
         return $secure
     }
 
-    function Invoke-Step([string[]]$Answers = @(), [hashtable]$Environment = @{}) { # one Cloudflare step, as the installer runs it
+    function Invoke-Step([string[]]$Answers = @(), [hashtable]$Environment = @{}, [switch]$OfferR2) { # one Cloudflare step, as the installer runs it
         $Cf.Calls.Clear(); $Cf.Bodies.Clear()
         $script:Answers = New-Object Collections.Queue
         foreach ($answer in $Answers) { $script:Answers.Enqueue($answer) }
         $script:Prompts = ''
         foreach ($name in $Environment.Keys) { [Environment]::SetEnvironmentVariable($name, $Environment[$name]) }
-        try { $script:Output = Connect-Cloudflare 6>&1 | Out-String }
+        try { $script:Output = Connect-Cloudflare -OfferR2:$OfferR2 6>&1 | Out-String }
         finally { foreach ($name in $Environment.Keys) { [Environment]::SetEnvironmentVariable($name, $null) } }
         $script:state = Get-Content $StateFile -Raw | ConvertFrom-Json
     }
@@ -420,6 +427,27 @@ PATCH /zones/zone1/rulesets/rs-http_request_firewall_custom/rules/rule1
     Invoke-Step -Environment @{ PLUSEMU_YES = '1'; PLUSEMU_CLOUDFLARE_TOKEN = $Token }
     Assert-Calls ''
     Assert-Output 'The game connection uses another domain (game.example.net)'
+    Assert-TokenNowhere
+    New-State
+    New-Cloudflare
+    $Cf.Deny = 'GET /accounts/*/tokens/permission_groups*'
+    Invoke-Step -OfferR2 -Answers @('yes', $Token)
+    Assert ($state.CloudflareSetup -eq 'done') 'R2 failure broke website setup'
+    Assert ($Cf.Calls -like "GET /accounts/$('a' * 32)/tokens/permission_groups*") 'Did not reuse the domain account and token for R2'
+    Assert-Output 'plusemu-update -SetupBackups'
+    Assert-TokenNowhere
+    New-State
+    New-Cloudflare
+    Invoke-Step -OfferR2 -Answers @('yes', '')
+    Assert-Calls ''
+    Assert-Output 'plusemu-update -SetupBackups'
+
+    function Install-Rclone {}
+    function Invoke-Rclone {}
+    Invoke-Step -OfferR2 -Answers @('yes', $Token)
+    Assert ($state.CloudflareSetup -eq 'done' -and (Test-Path (Join-Path $StateDir 'r2.conf'))) 'A single token should set up both services'
+    Assert ($Output.IndexOf('Created private R2 bucket') -lt $Output.IndexOf('Cloudflare is connected.')) 'Reported success before R2 was ready'
+    Assert-Guide 'r2-token-value' -Not
     Assert-TokenNowhere
     Write-Host 'PowerShell Cloudflare checks passed'
 } finally {

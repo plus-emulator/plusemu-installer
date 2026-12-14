@@ -76,8 +76,15 @@
 
 <div class="card">
     <h2>Backups</h2>
-    <p>Every night at 04:00, when this PC is on, the installer backs up the database and your settings to <code>{{BACKUP_DIR}}</code>. It keeps the newest 7 backups. Make a backup now with <code>{{BACKUP_RUN}}</code>.</p>
-    <p>The backups are on this PC. Copy them to another place if your hotel matters to you.</p>
+    <p>Every six hours, when this PC is on, the installer backs up the database and your settings to <code>{{BACKUP_DIR}}</code>. It keeps them for at least seven days. Make a backup now with <code>{{BACKUP_RUN}}</code>.</p>
+    <p>For an off-site copy, choose <b>yes</b> when the installer offers R2. To set it up later, run <code>sudo plusemu-update --setup-backups</code> on Linux or <code>plusemu-update -SetupBackups</code> in Administrator PowerShell.</p>
+    <ol>
+        <li>In Cloudflare, enable <b>Storage &amp; databases → R2 → Overview</b>.</li>
+        <li>Open <a href="https://dash.cloudflare.com/profile/api-tokens" target="_blank" rel="noopener">My Profile → API Tokens</a>. Create a temporary custom token named <code>PlusEMU installer</code>. Select one account and grant <b>Workers R2 Storage → Edit</b> and <b>Account API Tokens → Edit</b>.</li>
+        <li>Paste the token into the installer. It creates a private bucket, locks backups for seven days and saves a separate key for that bucket.</li>
+        <li>Delete the temporary setup token. Keep the <code>plusemu-backups-...</code> account token.</li>
+    </ol>
+    <p>If you also install Plus Manager, choose <b>yes</b> at the separate connection prompt only if you trust the panel with saved passwords and player data. Open <b>Server → R2 backups</b> to see backups and recovery steps.</p>
 </div>
 
 <div class="card">
@@ -87,7 +94,7 @@
 
 <div class="card">
     <h2>What this local hotel does not do</h2>
-    <div class="warn">This hotel is for this PC only. Other computers and phones cannot open it. It has no HTTPS, no Cloudflare and no protection for a public hotel. Do not use it as your public hotel.</div>
+    <div class="warn">This hotel is for this PC only. Other computers and phones cannot open it. It has no HTTPS, no Cloudflare proxy and no protection for a public hotel. Do not use it as your public hotel.</div>
     <p>The installer did not change your firewall, SSH, system updates or network settings.</p>
 </div>
 

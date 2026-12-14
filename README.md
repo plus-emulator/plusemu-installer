@@ -90,13 +90,13 @@ What a local install sets up:
 - nginx (Linux) listens on `127.0.0.1` and `[::1]` port 80 only. The IIS site (Windows) is bound to `127.0.0.1` and `[::1]` with the name `localhost` only, and your other IIS sites stay.
 - On Windows 10 and 11, IIS comes from the optional Windows features.
 - The emulator, the website and MariaDB, which start with the PC.
-- Log rotation for the hotel's own logs, the [nightly backup](#nightly-backups) at 04:00 (it runs when the PC is on) and the [health check](#health-check-and-discord-alerts) every 5 minutes, without Discord, the certificate check and the Cloudflare check.
+- Log rotation for the hotel's own logs, the [scheduled backup](#scheduled-backups) every six hours (it runs when the PC is on) and the [health check](#health-check-and-discord-alerts) every 5 minutes, without Discord, the certificate check and the Cloudflare check.
 - `plusemu-update`, which works the same as on a server.
 - A short guide for this PC instead of the Cloudflare guide. Linux prints its address, `http://localhost/<token>/`. Windows opens it in your browser and saves *Hotel setup guide* on your desktop. The guide explains how to log in, open housekeeping, start, stop and update the hotel, see the logs and find the backups, and how to move to a server.
 
 What a local install does not do, so your PC stays as it is:
 
-- No HTTPS, no HSTS and no Cloudflare: no certificate, no Cloudflare API token step and no Cloudflare address list. HSTS on `localhost` would make the browser use HTTPS for every other project on your PC.
+- No HTTPS, HSTS or Cloudflare proxy. You can still choose [R2 backups](#cloudflare-r2). HSTS on `localhost` would make the browser use HTTPS for every other project on your PC.
 - No firewall changes. Linux does not install or turn on `ufw`. Windows adds no firewall rules.
 - On Linux: no SSH changes, no fail2ban, no automatic security updates or restarts, no network (`sysctl`) settings, no system journal limits and no CrowdSec.
 - On Windows: no account lockout policy, no Windows Update policy and no change to the header timeout of Windows' web stack.
@@ -107,7 +107,7 @@ What it does install: nginx, MariaDB and PHP 8.5 on Linux (PHP 8.5 becomes the d
 
 The choice is saved with your settings, so reruns and `plusemu-update` keep it. The installer does not turn a local install into a server install, or a server install into a local one. It says so and changes nothing.
 
-**Move to a server later:** run the normal [install](#install) on your server, without `--local` or `-Local`. This makes a new hotel. To keep your users, rooms and furniture, copy `database.sql.gz` from a [nightly backup](#nightly-backups) on your PC to the server. On a Linux server, run this in the folder with the file:
+**Move to a server later:** run the normal [install](#install) on your server, without `--local` or `-Local`. This makes a new hotel. To keep your users, rooms and furniture, copy `database.sql.gz` from a [scheduled backup](#scheduled-backups) on your PC to the server. On a Linux server, run this in the folder with the file:
 
 ```bash
 sudo systemctl stop plusemu
@@ -164,7 +164,9 @@ The guide walks you through:
 
 The last step of the installer, *Connecting your hotel to Cloudflare*, shows the guide first and points you to its section *Connect Cloudflare automatically*. Then it asks: *Paste your Cloudflare API token, or press Enter to skip and follow the manual steps in the guide.* Your domain must already be in Cloudflare with Cloudflare's nameservers (guide steps 1 and 2).
 
-Create the token in Cloudflare under **My Profile → API Tokens → Create Token → Create Custom Token**. Give it these permissions, for your hotel's zone only (**Zone Resources: Include → Specific zone → your domain**):
+Create a temporary user token named `PlusEMU installer` under [My Profile → API Tokens](https://dash.cloudflare.com/profile/api-tokens). Select **Create Token → Start from scratch** or **Create Custom Token**. Add a Zone policy for your hotel's domain only. If you chose [R2 backups](#cloudflare-r2), add the two Account permissions below to this same token.
+
+The Zone policy needs these permissions.
 
 | | | |
 |---|---|---|
@@ -174,6 +176,8 @@ Create the token in Cloudflare under **My Profile → API Tokens → Create Toke
 | Zone | Zone Settings | Edit |
 | Zone | Zone WAF | Edit |
 | Zone | Bot Management | Edit |
+
+**Only for R2 backups**, enable R2 and add **Workers R2 Storage → Edit** and **Account API Tokens → Edit** for the account that owns the domain. These permissions allow account-wide storage and token changes. Choose a short expiry and delete the temporary token after setup.
 
 The installer hides the token while you paste it. It uses the token only while it runs and never writes it to a file, the log or the guide. You can delete the token in Cloudflare afterwards. With the token, the installer:
 
@@ -218,7 +222,7 @@ Every step is logged. If a step fails, the installer shows the last lines of the
     - Security updates from Debian or Ubuntu install every day at 05:00 server time with `unattended-upgrades`. The server restarts right after, but only when an update needs it. Unused packages are removed. The emulator, the client, the website and PHP are not touched: update them with `plusemu-update` and the PHP script below.
     - Network settings in `/etc/sysctl.d/90-plusemu.conf` turn on SYN cookies and raise the queues for new connections, so a flood of connections does not stop the server.
     - Installer, update, backup and Cloudflare address logs and the website log rotate daily and are kept for 14 days. The emulator logs to the system journal, which keeps 14 days and at most 1 GB.
-    - A nightly backup runs at 04:00 (see [Nightly backups](#nightly-backups)).
+    - A [scheduled backup](#scheduled-backups) runs every six hours.
     - A health check runs every 5 minutes (see [Health check and Discord alerts](#health-check-and-discord-alerts)).
     - SSH lets root log in with a key only. SSH password login goes off only when your login uses an SSH key (this session, or the account that ran `sudo` has a key in `~/.ssh/authorized_keys`). Otherwise password login stays on, and the installer says so. To add your key and turn password login off, use [`--setup-ssh`](#ssh-key-login-only-linux-server). The settings are in `/etc/ssh/sshd_config.d/10-plusemu.conf`.
 11. Writes your setup guide.
@@ -233,7 +237,7 @@ Every step is logged. If a step fails, the installer shows the last lines of the
 - Windows Firewall rules for the website: HTTP and HTTPS are accepted only from Cloudflare's addresses, so nobody can go around Cloudflare to reach the hotel. Windows needs no open HTTP port, because the setup guide is a file on the desktop. The *PlusEMU Cloudflare addresses* task updates the addresses every Sunday at 03:00. When a download fails, it changes nothing. If the download fails during a new install, the website stays open to every address until the next successful run, and the installer says so. The installer turns off the *World Wide Web Services* rules that IIS adds, because they let every address in. A rule that you add yourself for ports 80 or 443 also lets every address in.
 - An account lockout policy: an account locks for 10 minutes after 10 wrong passwords in 10 minutes, the default of new Windows versions. A lower limit would let an attacker keep the built-in Administrator locked out. RDP and SSH are not opened or changed.
 - The *PlusEMU log cleanup* task removes emulator, website and IIS logs older than 14 days, every day at 03:30. Windows has SYN flood protection built in and has no settings for it, so the installer changes nothing there.
-- The *PlusEMU nightly backup* task makes the nightly backup at 04:00 (see [Nightly backups](#nightly-backups)).
+- The *PlusEMU nightly backup* task makes a [backup](#scheduled-backups) every six hours.
 - The *PlusEMU health check* task checks the hotel every 5 minutes (see [Health check and Discord alerts](#health-check-and-discord-alerts)).
 - No CrowdSec: the Windows installer does not install it (see [CrowdSec](#crowdsec-advanced-guide-linux)).
 - Windows Update installs updates every day at 05:00 and restarts the server only when an update needs it. Windows has no security-only updates, so all quality updates install. Driver updates are left out. The installer sets these Windows Update policies under `HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU`: `NoAutoUpdate=0`, `AUOptions=4`, `ScheduledInstallDay=0`, `ScheduledInstallTime=5`, `AlwaysAutoRebootAtScheduledTime=1` and `AlwaysAutoRebootAtScheduledTimeMinutes=15`, plus `ExcludeWUDriversInQualityUpdate=1` one level up. A domain Group Policy can replace them.
@@ -253,7 +257,7 @@ The pages the installer generates, such as the setup guide and the client config
 | Installed versions | `/etc/plusemu/versions.env` | `C:\ProgramData\PlusEMU\versions.json` |
 | Update log | `/var/log/plusemu-update.log` | `C:\ProgramData\PlusEMU\update.log` |
 | Update backups | `/var/backups/plusemu` | `C:\ProgramData\PlusEMU\backups` |
-| Nightly backups | `/var/backups/plusemu/nightly` | `C:\ProgramData\PlusEMU\backups\nightly` |
+| Scheduled backups | `/var/backups/plusemu/nightly` | `C:\ProgramData\PlusEMU\backups\nightly` |
 | Backup log | `/var/log/plusemu-backup.log` | `C:\ProgramData\PlusEMU\backup.log` |
 | Make a backup now | `sudo plusemu-backup` | `Start-ScheduledTask 'PlusEMU nightly backup'` |
 | Health check log | `/var/log/plusemu-health.log` | `C:\ProgramData\PlusEMU\health.log` |
@@ -335,9 +339,28 @@ Then the installer turns password login off and asks you to log in with your key
 
 An unattended run takes the key from `PLUSEMU_SSH_KEY`. With `PLUSEMU_YES=1` it cannot ask you to test the key, so check the key before you use it. A local install has no `--setup-ssh`: it leaves the SSH settings of your PC alone.
 
-## Nightly backups
+## Scheduled backups
 
-Every night at 04:00 server time, the installer's backup saves what a download cannot bring back. It keeps the newest 7 backups, each in its own folder named by its time (UTC):
+The installer asks whether to upload backups to Cloudflare R2. Choose **no** for local backups only. Unattended installs default to local storage. Both options run at 04:00, 10:00, 16:00 and 22:00 server time.
+
+On an existing hotel, run `sudo plusemu-update --setup-backups` on Linux or `plusemu-update -SetupBackups` in Administrator PowerShell. With the installer files on disk, use `sudo bash install.sh --setup-backups` or `.\install.ps1 -SetupBackups`. These commands change the backup settings and schedule without updating the hotel.
+
+### Cloudflare R2
+
+1. [Enable R2](https://developers.cloudflare.com/r2/get-started/) in Cloudflare. The account must allow you to [create account tokens](https://developers.cloudflare.com/fundamentals/api/get-started/account-owned-tokens/).
+2. Choose **yes** when the installer offers R2. On a new server, use the [same temporary token](#connect-cloudflare-automatically) as the website. For a local install or the backup setup command, create a [temporary user token](https://dash.cloudflare.com/profile/api-tokens) with only **Account → Workers R2 Storage → Edit** and **Account → Account API Tokens → Edit**. Select one account.
+3. Paste the token once. The installer creates a private bucket named `plusemu-backups-...`, [locks](https://developers.cloudflare.com/r2/buckets/bucket-locks/) the `plusemu/` prefix for seven days and checks a new key limited to that bucket. **Delete the temporary setup token. Keep the account token named after the bucket.**
+4. To check the first upload now, run `sudo plusemu-backup` on Linux or `Start-ScheduledTask 'PlusEMU nightly backup'` on Windows. Look for `plusemu/<time>.tar` in the bucket. Unpack it in a private folder before restoring.
+
+When the installer offers to connect Plus Manager, choose **yes** only if you trust the Manager service with every backup. The bucket key can read passwords and player data, write backups and delete unlocked copies. The default is **no**. To connect later, run backup setup again, select **keep** and approve the connection. In Plus Manager 0.9.0 or later, open **Server > R2 backups**. Choose **Recovery steps** to retrieve a copy on the server. You can delete archives after seven days. Switching to local storage removes this connection.
+
+Backups include passwords and player data. Keep the generated credentials in `/etc/plusemu/r2.conf` or `C:\ProgramData\PlusEMU\r2.conf` private. Only new backups upload. If setup fails, check the installer message and retry with the backup setup command. Local backups continue. A failed setup may leave an empty bucket.
+
+Run backup setup again to **keep** the current configuration, switch to **local** only or create a **new** bucket. Switching leaves the previous bucket and its contents intact. Revoke its account token when you no longer need it. Objects stay in R2 until you delete them or a lifecycle rule expires them.
+
+### Local files and recovery
+
+Both options keep local backups for at least seven days and always keep the newest seven. Allow space for at least 28 scheduled copies, manual backups and one temporary archive for R2. Each folder uses its UTC creation time as its name and contains these files.
 
 - `database.sql.gz`: the whole `plus` database.
 - `hotel.tar.gz`: the emulator's `Config` folder, the client's `configuration` folder, your [plugins and themes](#plugins-and-themes) (`emulator/plugins` without the emulator's staged copies in `.staging`, `client/plugins` and `client/themes`), the website's `.env` file and uploads (`cms/storage/app`), the hotel's texts (`hotel-files/gamedata`) and the camera photos (`camera`).
@@ -345,7 +368,7 @@ Every night at 04:00 server time, the installer's backup saves what a download c
 
 The backup leaves out what the installer or `plusemu-update` downloads again: the emulator and client programs and the stock hotel files. Furniture, clothes or badges that you added to `hotel-files` yourself are not in the backup, so keep your own copy of them. When an update is running, the backup waits for it. When the disk has less than 2 GB free plus the size of the database, it makes no backup and writes the reason in the backup log. The update backups (newest 3) stay separate.
 
-These backups are on the same server, so they cannot recover a lost server. Copy them to another place now and then.
+If you use local storage only, copy important backups to another machine so you can recover from a server failure.
 
 To restore the database of a backup on Linux (the hotel loses every change made since then):
 
@@ -377,7 +400,7 @@ Players get the restored client plugins and themes when they load the hotel page
 
 ## Plugins and themes
 
-Three folders belong to you. The installer creates them, an update never changes your own files in them, and the [nightly backup](#nightly-backups) holds them:
+Three folders belong to you. The installer creates them, an update never changes your own files in them, and the [scheduled backup](#scheduled-backups) holds them:
 
 | Folder | What goes in it |
 |---|---|
@@ -446,11 +469,11 @@ Every 5 minutes, the health check looks at your hotel (Linux: cron runs `/usr/lo
 - The web server (nginx or IIS) runs, and the website answers on this server.
 - MariaDB answers.
 - The disk with the hotel has more than 2 GB free.
-- The newest nightly backup is younger than 36 hours. A new hotel has no backup before its first night, so this check waits for it.
+- The newest local backup is less than 12 hours old. If you enabled R2, the health check also reports when no upload has succeeded for 12 hours.
 - The HTTPS certificate is valid for more than 30 more days (Linux: `/etc/ssl/plusemu/cert.pem`; Windows: the hotel's HTTPS binding). Not on a [local install](#local-install).
 - The last Cloudflare address refresh worked and is younger than 8 days. Not on a local install.
 
-Each run writes its result to the health log (see [Files and everyday commands](#files-and-everyday-commands)). Run it by hand at any time with `sudo plusemu-health` on Linux, or `& C:\ProgramData\PlusEMU\plusemu-health.ps1` in Administrator PowerShell on Windows. The installer also runs it once at the end. While an update, a nightly backup or the installer runs, the check skips its run, because they stop or restart services on purpose.
+Each run writes its result to the health log (see [Files and everyday commands](#files-and-everyday-commands)). Run it by hand at any time with `sudo plusemu-health` on Linux, or `& C:\ProgramData\PlusEMU\plusemu-health.ps1` in Administrator PowerShell on Windows. The installer also runs it once at the end. While an update, a scheduled backup or the installer runs, the check skips its run, because they stop or restart services on purpose.
 
 A local install has no Discord alerts; the result is in the health log only. With a Discord webhook, you get one message when a check starts failing and one when it works again. The message says what failed in plain words and gives the command to look at it. You get no message while nothing changes. When Discord does not take a message, the next run tries again. Messages contain no passwords or tokens. To make a webhook in Discord, open your server's **Server Settings → Integrations → Webhooks → New Webhook**, choose the channel and click **Copy Webhook URL**. When you add a webhook, the installer sends one message so you see that alerts work. If that message fails, the installer says why and goes on.
 
@@ -650,7 +673,7 @@ It makes a backup first. If a step fails, the hotel goes back to the PHP website
 - Atom CMS in headless mode: it builds only the housekeeping, not the website themes. Its scheduler keeps running, so atom-rust runs no scheduler of its own.
 - nginx keeps every hotel route (client, hotel files, camera, avatars, AIR, the game connection, the emulator's `/api/` paths). After them: Atom CMS static files and `/housekeeping` and Livewire go to PHP, `/api/` and `/install` go to atom-rust, `/_nuxt/` comes from disk with a cache of one year, and every other page comes from Atom Nuxt.
 - `plusemu-update` also installs new atom-rust and Atom Nuxt releases, keeps atom-rust's `.env` and sessions, and runs its database migrations.
-- The health check also checks both services, and the nightly backup also saves atom-rust's `.env`.
+- The health check also checks both services, and the scheduled backup also saves atom-rust's `.env`.
 - Your own copy of the source code of both, at the installed releases, in `/var/www/hotel/source/atom-rust` and `/var/www/hotel/source/atom-nuxt`. It belongs to the account that ran `sudo`. See [Change the Rust website](#change-the-rust-website).
 
 Windows uses `C:\Hotel\atom-rust`, `C:\Hotel\atom-nuxt` and `C:\Hotel\source` with the `AtomRust` and `AtomNuxt` services.
@@ -727,7 +750,7 @@ plusemu-update
 - Keeps your `Config/` and `configuration/` files and anything you added. New settings are added, your own values stay.
 - Keeps your [plugins and themes](#plugins-and-themes) as they are: `emulator/plugins`, `client/plugins` and your own folders in `client/themes`. A release never brings files into the plugin folders.
 - Asks which [client looks](#client-themes) players can pick, with your last choice already set, and installs the new version of each picked theme. New themes start on.
-- Sets the web server rules and the nightly backup command to the newest version, also when nothing needs an update.
+- Sets the web server rules and the scheduled backup command to the newest version, also when nothing needs an update.
 - Sets up the camera when the new emulator release has it (see [Camera on an installed hotel](#camera-on-an-installed-hotel)).
 - With the [AIR client](#habbo-air-client) on: installs the newest AIR texts and client version, and keeps the handshake key.
 - With a [hotel language](#hotel-language) other than English: installs the newest language pack and keeps the hotel in that language.
