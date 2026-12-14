@@ -19,6 +19,7 @@ UPDATE_LOG=$tmp/update.log
 TTY=$tmp/answers
 mkdir -p "$UNIT_DIR" "$HOTEL_ROOT"/{emulator,hotel-files,client}
 preflight() { :; }
+require_free_space() { :; }
 port_listener() { :; }
 port_answers() { return 1; }
 id() { echo 123; }
@@ -123,6 +124,149 @@ select_manager
     INSTALL_MANAGER=no
     ask_questions
     if [ "$INSTALL_MANAGER" != yes ]; then echo 'Manager choice lost on retry' >&4; exit 1; fi
+)
+(
+    cp "$tmp/grants" "$tmp/pre-upgrade-grants"
+    cp "$tmp/builds" "$tmp/pre-upgrade-builds"
+    NGINX_DIR=$tmp/nginx
+    SSL_DIR=$tmp/ssl
+    REAL_IP_CONF=$NGINX_DIR/conf.d/cloudflare-real-ip.conf
+    TTY=$tmp/token
+    mkdir -p "$SSL_DIR" "$NGINX_DIR/conf.d" "$NGINX_DIR/sites-enabled"
+    openssl req -x509 -newkey rsa:2048 -nodes -days 90 -keyout "$SSL_DIR/key.pem" -out "$SSL_DIR/cert.pem" \
+        -subj '/CN=example.com' -addext 'subjectAltName=DNS:example.com,DNS:*.example.com' 2>/dev/null
+    real_ip_conf '192.0.2.0/24' >"$REAL_IP_CONF"
+    request_limits
+    nginx() { [ ! -e "$tmp/reject" ]; }
+    getent() { [ "$2" = manager.example.com ] && [ -f "$tmp/resolves" ]; }
+    curl() {
+        case "$*" in
+            *ipify.org*) echo 192.0.2.10 ;;
+            *127.0.0.1:8000/login*) return 0 ;;
+            *https://manager.example.com/login*)
+                [ ! -e "$tmp/offline" ] || return 6
+                if [[ $* == *http_code* ]]; then echo 200; else echo '<title>Plus Manager</title>'; fi ;;
+            *https://manager.example.com/*) echo '302 https://manager.example.com/login' ;;
+            *) return 1 ;;
+        esac
+    }
+    cf_api() {
+        [ "$CLOUDFLARE_TOKEN" = hidden-token ] || return 1
+        case "$1 $2" in
+            'GET /zones?name=example.com') CF_BODY='{"result":[{"id":"zone","name":"example.com","status":"active"}]}' ;;
+            'GET /zones/zone/dns_records?name=manager.example.com&per_page=100') CF_BODY=$(jq -c '{result:.}' "$tmp/dns") ;;
+            'POST /zones/zone/dns_records')
+                jq -e '(.type == "A") and (.name == "manager.example.com") and (.content == "192.0.2.10") and .proxied' <<< "$3" || return 1
+                jq '[. + {id:"manager"}]' <<< "$3" >"$tmp/dns"
+                echo post >>"$tmp/writes" ;;
+            'PATCH /zones/zone/dns_records/manager')
+                jq -e '.proxied' <<< "$3" || return 1
+                jq '.[0].proxied=true' "$tmp/dns" >"$tmp/proxied"
+                mv "$tmp/proxied" "$tmp/dns"
+                echo patch >>"$tmp/writes" ;;
+            *) echo "Unexpected Cloudflare operation $1 $2" >&4; exit 1 ;;
+        esac
+    }
+    printf "DOMAIN='example.com'\nWS_URL='wss://example.com/ws'\nLOCAL='no'\nCLOUDFLARE_SETUP='done'\n" >>"$STATE_FILE"
+    echo hidden-token >"$TTY"
+    echo '[]' >"$tmp/dns"
+    echo 'CUSTOM=unchanged' >>"$env_file"
+    echo 'TRUSTED_PROXIES=10.10.10.10' >>"$env_file"
+    (main update --install-manager)
+    if ! grep -q 'https://manager.example.com/login' "$tmp/terminal"; then
+        echo 'Missing Manager HTTPS login on a local-only upgrade' >&4
+        exit 1
+    fi
+    [ "$(cat "$tmp/writes")" = post ]
+    site=$NGINX_DIR/conf.d/plusemu-manager.conf
+    grep -Fq 'server_name manager.example.com;' "$site"
+    grep -Fq 'proxy_pass http://127.0.0.1:8000;' "$site"
+    grep -Fq 'proxy_set_header X-Forwarded-Proto https;' "$site"
+    grep -Fq 'proxy_set_header X-Forwarded-For $remote_addr;' "$site"
+    grep -Fq 'plusemu_from_cloudflare' "$site"
+    grep -Fq 'plusemu_login' "$site"
+    grep -Fq 'ssl_certificate ' "$site"
+    grep -q 'reload nginx' "$tmp/services"
+    grep -q 'restart plus-manager' "$tmp/services"
+    if ! grep -qx 'APP_URL=https://manager.example.com' "$env_file"; then
+        echo 'A proxy setting on the last line lost the public Manager URL' >&4
+        exit 1
+    fi
+    grep -qx 'TRUSTED_PROXIES=127.0.0.1' "$env_file"
+    grep -qx 'CUSTOM=unchanged' "$env_file"
+    grep -qx 'APP_KEY=test-key' "$env_file"
+    [ "$(stat -c %a "$env_file")" = 600 ]
+    cp "$env_file" "$tmp/public-env"
+    cp "$site" "$tmp/public-site"
+    touch "$tmp/offline"
+    if (main --install-manager); then echo "Manager ignored failed public login check" >&4; exit 1; fi
+    unlink "$tmp/offline"
+    (PLUSEMU_CLOUDFLARE_TOKEN=hidden-token main --install-manager)
+    cmp "$tmp/public-env" "$env_file"
+    cmp "$tmp/public-site" "$site"
+    cmp "$tmp/pre-upgrade-grants" "$tmp/grants"
+    grep -qx player-data "$MANAGER_DIR/storage/app/manager.sqlite"
+    grep -q one-time-secret "$MANAGER_CREDENTIALS"
+    cmp "$tmp/pre-upgrade-builds" "$tmp/builds"
+    [ "$(wc -l <"$tmp/writes")" = 1 ]
+    [ "$(grep -c 'restart plus-manager' "$tmp/services")" = 1 ]
+    sed -i 's/true/false/' "$tmp/dns"
+    (main --install-manager)
+    [ "$(tail -1 "$tmp/writes")" = patch ]
+    for conflict in '[{"type":"A","content":"192.0.2.20"}]' '[{"type":"CNAME"}]' '[{"type":"AAAA"}]'; do
+        echo "$conflict" >"$tmp/dns"
+        if (main --install-manager); then echo 'Manager ignored a DNS conflict' >&4; exit 1; fi
+        [ "$(cat "$tmp/dns")" = "$conflict" ]
+    done
+    echo '[]' >"$tmp/dns"
+    rm "$site"
+    touch "$tmp/reject"
+    if (main --install-manager); then echo 'Manager ignored nginx failure' >&4; exit 1; fi
+    [ ! -e "$site" ]
+    [ "$(cat "$tmp/dns")" = '[]' ]
+    rm "$tmp/reject"
+    real_ip_conf '192.0.2.0/24' unchecked >"$REAL_IP_CONF"
+    if (main --install-manager); then echo 'Manager ignored unchecked Cloudflare IPs' >&4; exit 1; fi
+    [ "$(cat "$tmp/dns")" = '[]' ]
+    real_ip_conf '192.0.2.0/24' >"$REAL_IP_CONF"
+    : >"$TTY"
+    if (main --install-manager); then echo 'Manager reported success without DNS' >&4; exit 1; fi
+    grep -q 'plusemu-update --install-manager' "$tmp/terminal"
+    touch "$tmp/resolves"
+    cp "$tmp/config" "$env_file"
+    if (systemctl() { [ "$*" != 'reload nginx' ]; }; main --install-manager); then
+        echo 'Manager ignored a failed nginx reload' >&4
+        exit 1
+    fi
+    cmp "$tmp/config" "$env_file"
+    [ ! -e "$site" ]
+    (main --install-manager)
+    grep -qx 'APP_URL=https://manager.example.com' "$env_file"
+    cmp "$tmp/public-site" "$site"
+    [ "$(cat "$tmp/dns")" = '[]' ]
+    rm "$site"
+    echo '[]' >"$tmp/dns"
+    : >"$tmp/writes"
+    rm -f "$unit"
+    export PLUSEMU_YES=1 PLUSEMU_BACKEND=php PLUSEMU_THEME=dusk PLUSEMU_MANAGER=1 PLUSEMU_CLOUDFLARE_TOKEN=hidden-token
+    export PLUSEMU_DOMAIN=example.com PLUSEMU_WS_URL=wss://example.com/ws PLUSEMU_HOTEL_NAME=Example
+    export PLUSEMU_ADMIN_USER=admin PLUSEMU_ADMIN_EMAIL=admin@example.com
+    STATE_FILE=$tmp/fresh-server/hotel.env
+    MANAGER_DIR=$tmp/new-manager
+    MANAGER_CREDENTIALS=$tmp/fresh-server/manager-login
+    for step in select_guide_mode require_processor load_installer_files choose_options choose_ssh_key \
+        install_packages install_toolchains download_releases setup_database download_hotel_files \
+        start_emulator write_client_config apply_client_themes install_camera install_cms language_apply \
+        configure_web secure_server write_guide render_guide install_update_command finish; do
+        eval "$step() { :; }"
+    done
+    SETUP_SSH=no HEALTH_ALERTS=off GUIDE_MODE=simple
+    cloudflare_setup() { CF_ZONE=zone; }
+    (main)
+    [ "$(cat "$tmp/writes")" = post ]
+    grep -qx 'APP_URL=https://manager.example.com' "$MANAGER_DIR/.env"
+    cmp "$tmp/public-site" "$site"
+    if grep -Fq hidden-token "$tmp"/{terminal,output} "$tmp"/*.log "$LOG" "$site" "$STATE_FILE" "$MANAGER_DIR/.env"; then exit 1; fi
 )
 (
     rm "$unit"
