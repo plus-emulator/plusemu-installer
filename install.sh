@@ -3486,7 +3486,9 @@ upload_backup() (
     fi
     archive=$NIGHTLY_ROOT/upload.tar
     trap 'rm -f "$archive"' EXIT
-    tar -C "$target" -cf "$archive" database.sql.gz hotel.tar.gz settings.tar.gz
+    local files=(database.sql.gz hotel.tar.gz settings.tar.gz)
+    if [ -f "$target/manager-assets.zip" ]; then files+=(manager-assets.zip); fi
+    tar -C "$target" -cf "$archive" "${files[@]}"
     "$RCLONE" --config "$config" copyto "$archive" "r2:$bucket/plusemu/${target##*/}.tar" --immutable
     touch "${STATE_FILE%/*}/r2.last"
     echo "$(date) Uploaded ${target##*/} to R2"
@@ -3495,13 +3497,18 @@ upload_backup() (
 # The plusemu-backup command. It saves what a download cannot bring back: the database,
 # the settings, the website's uploads, the hotel's texts and the owner's plugins and themes.
 nightly_backup() {
-    local target partial free_mb database_mb path saved=() settings=()
+    local target partial free_mb database_mb path saved=() settings=() assets=''
     exec 9> "$LOCK_FILE"
     if ! flock -w "${BACKUP_LOCK_WAIT:-3600}" 9; then
         echo "$(date) An update is still running; no backup was made."
         return 1
     fi
     install -d -m 700 "$BACKUP_ROOT" "$NIGHTLY_ROOT"
+    if (( $# )); then
+        [[ $# == 2 && $1 == --manager-assets && $2 =~ ^manager-[a-zA-Z0-9_-]+$ ]] || return 1
+        assets=$BACKUP_ROOT/$2/manager-assets.zip
+        [[ ! -L $BACKUP_ROOT/$2 && -f $assets && ! -L $assets && -O $assets && -s $assets ]] || return 1
+    fi
     database_mb=$(mariadb --protocol=socket -uroot -N -e "SELECT COALESCE(ROUND(SUM(data_length + index_length) / 1048576), 0) FROM information_schema.tables WHERE table_schema = 'plus'")
     free_mb=$(df -Pm "$NIGHTLY_ROOT" | awk 'NR == 2 {print $4}')
     if [ "$free_mb" -lt $((database_mb + 2048)) ]; then
@@ -3521,6 +3528,7 @@ nightly_backup() {
         if [ -e "$path" ]; then settings+=("${path#/}"); fi
     done
     tar -C / -czf "$partial/settings.tar.gz" "${settings[@]}"
+    if [ -n "$assets" ]; then mv "$assets" "$partial/manager-assets.zip"; fi
     mv "$partial" "$target"
     find "$NIGHTLY_ROOT" -mindepth 1 -maxdepth 1 -type d -name '*.partial' -exec rm -rf {} +
     find "$NIGHTLY_ROOT" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*' -print0 |
@@ -3542,7 +3550,7 @@ write_backup_command() {
         echo 'set -Eeuo pipefail'
         declare -p HOTEL_ROOT STATE_FILE VERSIONS_FILE SSL_DIR BACKUP_ROOT NIGHTLY_ROOT KEEP_NIGHTLY LOCK_FILE RCLONE
         declare -f upload_backup nightly_backup
-        echo 'nightly_backup'
+        echo 'nightly_backup "$@"'
     } > "$BACKUP_COMMAND"
     chmod 700 "$BACKUP_COMMAND"
     echo "0 4,10,16,22 * * * root $BACKUP_COMMAND >> $BACKUP_LOG 2>&1" > "$BACKUP_CRON"
