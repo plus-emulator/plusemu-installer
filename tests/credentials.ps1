@@ -41,6 +41,8 @@ try {
 
     # Run the real CMS flow with external commands mocked. Stop before OS setup.
     New-Item -ItemType Directory "$HotelRoot/cms" -Force | Out-Null
+    New-Item -ItemType Directory -Force -Path "$HotelRoot/cms/resources/themes/dusk" | Out-Null
+    Set-Content "$HotelRoot/cms/package.json" '{"scripts":{"build:dusk":"vite build"}}'
     Set-Content "$HotelRoot/cms/.env" ''
     # Windows paths need normalization only for running these stubs on Linux.
     $script:SetEnvValueImpl = ${function:Set-EnvValue}

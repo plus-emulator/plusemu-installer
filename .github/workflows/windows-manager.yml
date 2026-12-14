@@ -1,0 +1,24 @@
+name: Windows Manager
+on:
+  pull_request:
+    paths:
+      - install.ps1
+      - tests/manager*.ps1
+      - .github/workflows/windows-manager.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    runs-on: windows-2025
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check prompts and DNS
+        shell: powershell
+        run: ./tests/manager.ps1
+      - name: Install Manager twice on an IIS hotel
+        shell: powershell
+        run: ./tests/manager-windows.ps1 -DisposableRunner
