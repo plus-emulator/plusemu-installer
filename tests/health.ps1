@@ -93,7 +93,8 @@ try {
     # In a console, a wrong answer asks again; a state file from before the question asks it once.
     Remove-Item Env:\PLUSEMU_YES
     Remove-Item $StateFile
-    Invoke-Answers -Answers @('not a webhook', $Webhook, 'y')
+    Invoke-Answers -Answers @('1', 'not a webhook', $Webhook, '2', 'yes', 'y')
+    Assert ($state.Manager -and $Prompts.Contains('Install Plus Manager')) 'Manager was not offered before confirmation'
     Assert ($state.DiscordWebhook -eq $Webhook) 'The second answer was not saved'
     Assert ($Prompts.Contains('Discord webhook URL for alerts when something is wrong with your hotel (optional, press Enter to skip)')) "Asked: $Prompts"
     Assert ($Output.Contains('That is not a Discord webhook URL')) "Output: $Output"

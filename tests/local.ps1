@@ -258,6 +258,8 @@ try {
 
     $cms = Join-Path $HotelRoot 'cms'
     New-Item -ItemType Directory -Force -Path $cms | Out-Null
+    New-Item -ItemType Directory -Force -Path "$HotelRoot/cms/resources/themes/dusk" | Out-Null
+    Set-Content "$HotelRoot/cms/package.json" '{"scripts":{"build:dusk":"vite build"}}'
     Set-Content (Join-Path $cms '.env') 'APP_URL=http://example.test'
     $script:Queries = [Collections.Generic.List[string]]::new()
     function Sql([string]$Query, [string]$Database = '') { $script:Queries.Add($Query); return '1' }
