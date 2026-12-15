@@ -73,14 +73,56 @@ try {
     Assert-Throws { Set-ManagerDns } 'manager.example.com'
     Assert ($requests.Count -eq 2) 'Changed unrelated DNS'
 
+    function Start-Sleep { $script:waits++ }
+    function Resolve-HotelAddress { return '203.0.113.7' }
+    function Get-ProbeResult([string[]]$Arguments) {
+        $line = $Arguments -join ' '
+        if ($script:offline) {
+            if ($line -like '*-w %{http_code} *') { return @{ Code = 22; Output = '530' } }
+            return @{ Code = 22; Output = '' }
+        }
+        if ($line -notlike '*--resolve manager.example.com:443:203.0.113.7*') {
+            if ($script:staleDns) { return @{ Code = 6; Output = '' } }
+        } elseif ($script:notReady -gt 0) {
+            $script:notReady--
+            return @{ Code = 22; Output = '' }
+        }
+        if ($line -like '*/login') { return @{ Code = 0; Output = '<title>Plus Manager</title>' } }
+        return @{ Code = 0; Output = '302 https://manager.example.com/login' }
+    }
+    $script:waits = 0
+    $script:offline = $false
+    $script:staleDns = $true
+    $script:notReady = 2
+    $shown = Confirm-ManagerLogin 'https://manager.example.com' *>&1 | Out-String
+    Assert ($notReady -eq 0 -and $waits -eq 2) 'Did not wait for Cloudflare to serve the new record'
+    Assert ($shown -like '*30 minutes*') 'Missing the note about slow DNS'
+    Assert (([regex]::Matches($shown, 'Waiting for Cloudflare')).Count -eq 1) 'Must say one time that it waits for Cloudflare'
+    $script:staleDns = $false
+    $shown = Confirm-ManagerLogin 'https://manager.example.com' *>&1 | Out-String
+    Assert ($shown -notlike '*30 minutes*') 'Warned about slow DNS although the server resolved the name'
+    $script:offline = $true
+    $script:waits = 0
+    Assert-Throws { Confirm-ManagerLogin 'https://manager.example.com' } 'Cloudflare answered with HTTP 530'
+    Assert ($waits -ge 2 -and $waits -le 20) 'Must wait a limited time for the public login'
+    $script:offline = $false
+    $state.Local = $true
+    $script:waits = 0
+    function Resolve-HotelAddress { throw 'A local hotel must not look up a domain' }
+    function Get-ProbeResult([string[]]$Arguments) { return @{ Code = 7; Output = '' } }
+    Assert-Throws { Confirm-ManagerLogin 'http://127.0.0.1:8000' } 'http://127.0.0.1:8000/login'
+    Assert ($waits -eq 0) 'A local hotel waited for Cloudflare'
+    $state.Local = $false
+
     function Assert-Administrator {}
     function Get-Derived { $script:WsHost = $state.Domain }
     function Install-ManagerService($Url) { $script:urls += $Url }
     function Set-ManagerSite { $script:sites++ }
-    function Test-ManagerLogin($Url) { return $true }
+    function Confirm-ManagerLogin($Url) { $script:confirmed += $Url }
     function Update-Hotel { throw 'Unexpected update' }
     function Set-ManagerDns { $script:dns++ }
     $script:urls = @()
+    $script:confirmed = @()
     $script:sites = $script:dns = 0
     Assert-Throws { Invoke-InstallManager } 'No hotel'
     New-Item -ItemType File -Path "$HotelRoot/emulator/service/shawl.exe","$HotelRoot/emulator/Plus Emulator.exe" | Out-Null
@@ -93,6 +135,7 @@ try {
     Save-State
     Invoke-InstallManager
     Assert ($urls[1] -eq 'http://127.0.0.1:8000' -and $sites -eq 1 -and $dns -eq 1) 'Local setup touched IIS or DNS'
+    Assert (($confirmed -join ' ') -eq 'https://manager.example.com http://127.0.0.1:8000') 'Setup skipped the login check'
     New-Item -ItemType Directory -Force "$StateDir/manager" | Out-Null
     New-Item -ItemType File -Path "$StateDir/manager/.plusemu-installer", "$StateDir/rclone.exe" | Out-Null
     Set-Content "$StateDir/r2.conf" '# bucket = private-bucket'
