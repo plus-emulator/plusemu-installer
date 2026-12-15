@@ -151,6 +151,77 @@ try {
     Remove-Item "$StateDir/r2.conf"
     Sync-ManagerR2
     Assert (-not (Test-Path "$StateDir/manager/r2.conf")) 'Old R2 link retained'
+
+    Assert ($ast.ParamBlock.Parameters.Name.VariablePath.UserPath -contains 'UpdateManager') 'Missing UpdateManager switch'
+    $manager = "$StateDir/manager"
+    Remove-Item $manager -Recurse -Force
+    function Get-ManagerVersion { return $script:latest }
+    function Get-ManagerPackage($Dir, $Version) {
+        $script:packages += $Version
+        New-Item -ItemType Directory -Force "$Dir/public" | Out-Null
+        Set-Content "$Dir/plus-manager.exe" $Version
+        Set-Content "$Dir/public/version" $Version
+        Set-Content "$Dir/.env.example" 'APP_KEY='
+    }
+    function Stop-Service($Name) { $script:calls += "stop $Name" }
+    function Start-Service($Name) { $script:calls += "start $Name" }
+    function Run {
+        $script:calls += ($args -join ' ')
+        if ($script:brokenMigrate -and ($args -contains 'migrate')) { throw 'The migration failed.' }
+    }
+    function Sql($Query) { $script:sql += $Query }
+    function Install-ManagerService($Url) { $script:calls += "service $Url" }
+    function Read-Version($File) { return (Get-Content "$manager/$File" -Raw).Trim() }
+    function Assert-NoLeftovers { Assert (-not (Get-ChildItem $StateDir -Directory -Filter 'manager-*')) 'The update left temporary folders' }
+    $script:latest = 'v1.0.0'
+    $script:packages = @()
+    $script:calls = @()
+    $script:sql = @()
+    $script:brokenMigrate = $false
+    Assert-Throws { Invoke-UpdateManager } 'Plus Manager is not installed'
+    Assert ($packages.Count -eq 0) 'Downloaded without an installed Manager'
+
+    New-Item -ItemType Directory -Force "$manager/storage/app", "$manager/public" | Out-Null
+    foreach ($file in '.plusemu-installer', 'plus-manager.exe', 'public/version') { Set-Content "$manager/$file" 'v1.0.0' }
+    Set-Content "$manager/storage/app/manager.sqlite" 'player-data'
+    Set-Content "$manager/.env" 'APP_KEY=secret-key', 'APP_URL=http://127.0.0.1:8000', 'HOTEL_DATABASE_URL=mysql://manager_abc:database-secret@127.0.0.1:3306/plus'
+
+    # The newest version is installed: nothing is downloaded, and missing settings and grants come back.
+    Invoke-UpdateManager
+    Assert ($packages.Count -eq 0) 'Downloaded the version that is already installed'
+    $settings = Get-Content "$manager/.env"
+    Assert ($settings -contains 'EMULATOR_SERVICE=PlusEMU' -and $settings -contains 'SERVICES=PlusEMU=Emulator') 'Missing settings were not added'
+    Assert ($settings -contains 'APP_KEY=secret-key' -and $settings -contains 'APP_URL=http://127.0.0.1:8000') 'Existing settings changed'
+    $granted = $sql -join "`n"
+    Assert ($granted -like "*plus.roles TO 'manager_abc'@'127.0.0.1'*") 'Grants were not renewed'
+    Assert ($granted -notmatch 'CREATE USER|GRANT ALL|DROP |database-secret') 'Unexpected database command'
+    Assert ($calls -contains 'service http://127.0.0.1:8000') 'The service was not set up again'
+
+    # A newer release replaces the program and keeps the settings and the data.
+    $script:latest = 'v1.1.0'
+    $script:calls = @()
+    Invoke-UpdateManager
+    Assert (($packages -join ' ') -eq 'v1.1.0') 'Did not download the new release'
+    foreach ($file in '.plusemu-installer', 'plus-manager.exe', 'public/version') {
+        Assert ((Read-Version $file) -eq 'v1.1.0') "The update kept the old $file"
+    }
+    Assert ((Read-Version 'storage/app/manager.sqlite') -eq 'player-data') 'The update changed the data'
+    Assert ((Get-Content "$manager/.env") -contains 'APP_KEY=secret-key') 'The update changed the settings'
+    Assert ($calls[0] -eq 'stop PlusManager') 'Changed files while Manager was running'
+    Assert ($calls -like '*plus-manager.exe migrate --force') 'The new release did not migrate'
+    Assert ($calls[-1] -eq 'service http://127.0.0.1:8000') 'The update did not start Manager'
+    Assert-NoLeftovers
+
+    # A release that cannot migrate leaves the previous version running with its data.
+    $script:latest = 'v1.2.0'
+    $script:brokenMigrate = $true
+    Assert-Throws { Invoke-UpdateManager } 'The previous version is running again'
+    foreach ($file in '.plusemu-installer', 'plus-manager.exe', 'public/version') {
+        Assert ((Read-Version $file) -eq 'v1.1.0') "A failed update kept the new $file"
+    }
+    Assert ((Read-Version 'storage/app/manager.sqlite') -eq 'player-data') 'A failed update changed the data'
+    Assert ($calls[-1] -eq 'start PlusManager') 'A failed update left Manager stopped'
+    Assert-NoLeftovers
     Write-Host 'Manager checks passed'
 } finally {
     Remove-Item $testDir -Recurse -Force

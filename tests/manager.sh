@@ -45,15 +45,21 @@ manager_answers() { # like the real Manager in production: it serves only the ho
     [ "$asked" = "$served" ]
 }
 curl() { [[ $* == *127.0.0.1:8000/login* ]] && manager_answers "$@"; }
+manager_latest() { echo "${LATEST:-v1.0.0}"; }
 manager_build() {
     echo build >>"$tmp/builds"
-    mkdir -p "$1/storage/app"
+    mkdir -p "$1/storage/app" "$1/public"
+    echo "${2:-}" >"$1/public/version"
     printf 'APP_KEY=\nAPP_ENV=local\nDATABASE_URL=sqlite://storage/app/manager.sqlite\n' >"$1/.env.example"
     cat >"$1/plus-manager" <<'STUB'
 #!/usr/bin/env bash
 case "$*" in
     key:generate*) sed -i 's/^APP_KEY=.*/APP_KEY=test-key/' .env ;;
-    'migrate --force') touch storage/app/manager.sqlite ;;
+    'migrate --force')
+        [ ! -e storage/app/broken ] || exit 1
+        touch storage/app/manager.sqlite
+        cat public/version >>storage/app/migrations
+        ;;
     manager:install) echo 'Password: one-time-secret' ;;
     *) exit 1 ;;
 esac
@@ -387,5 +393,67 @@ select_manager
     rm "$tmp/backup/r2.conf"
     sync_manager_r2
     [ ! -e "$tmp/lib/manager-r2.conf" ]
+)
+(
+    MANAGER_DIR=$tmp/updated
+    MANAGER_CREDENTIALS=$tmp/updated-login
+    STATE_FILE=$tmp/update-state
+    marker=$MANAGER_DIR/.plusemu-installer
+    data=$MANAGER_DIR/storage/app
+    printf 'DB_PASSWORD=hotel-secret\n' >"$STATE_FILE"
+    fail() { echo "$1" >&4; exit 1; }
+    builds() { wc -l <"$tmp/builds"; }
+    before=$(builds)
+    if (main --update-manager); then fail 'Updated a Manager that is not installed'; fi
+    grep -q 'Plus Manager is not installed' "$tmp/terminal"
+    if (main update --check --update-manager); then fail 'Update ran together with another option'; fi
+    [ "$(builds)" = "$before" ] || fail 'Built without an installed Manager'
+
+    (main --install-manager)
+    [ "$(cat "$marker")" = v1.0.0 ] || fail 'The installation does not record its version'
+    echo player-data >"$data/manager.sqlite"
+    account=$(sed -n 's/^HOTEL_DATABASE_URL=mysql:\/\/\([^:]*\):.*/\1/p' "$MANAGER_DIR/.env")
+    database=$(env_value "$MANAGER_DIR/.env" HOTEL_DATABASE_URL)
+    cp "$MANAGER_CREDENTIALS" "$tmp/updated-first-login"
+
+    # The newest version is installed: nothing is built, and missing settings and grants come back.
+    sed -i '/^EMULATOR_SERVICE=/d; /^SERVICES=/d' "$MANAGER_DIR/.env"
+    : >"$tmp/grants"
+    before=$(builds)
+    (main update --update-manager)
+    [ "$(builds)" = "$before" ] || fail 'Built the version that is already installed'
+    grep -q 'already the newest version' "$tmp/terminal"
+    grep -qx 'EMULATOR_SERVICE=plusemu' "$MANAGER_DIR/.env" || fail 'Missing settings were not added'
+    grep -qx 'SERVICES=plusemu=Emulator' "$MANAGER_DIR/.env"
+    grep -q "plus.roles TO '$account'@'127.0.0.1'" "$tmp/grants" || fail 'Grants were not renewed'
+    if grep -Ei 'CREATE USER|GRANT ALL|DROP |hotel-secret' "$tmp/grants"; then exit 1; fi
+
+    # A newer release replaces the program and keeps the settings, the login and the data.
+    LATEST=v1.1.0
+    : >"$tmp/services"
+    (main --update-manager)
+    [ "$(builds)" = $((before + 1)) ] || fail 'Did not build the new release'
+    [ "$(cat "$marker")" = v1.1.0 ] || fail 'The update does not record the new version'
+    [ "$(cat "$MANAGER_DIR/public/version")" = v1.1.0 ]
+    [ "$(tail -n 1 "$data/migrations")" = v1.1.0 ] || fail 'The new release did not migrate'
+    grep -qx player-data "$data/manager.sqlite"
+    [ "$(env_value "$MANAGER_DIR/.env" APP_KEY)" = test-key ]
+    [ "$(env_value "$MANAGER_DIR/.env" HOTEL_DATABASE_URL)" = "$database" ]
+    cmp "$tmp/updated-first-login" "$MANAGER_CREDENTIALS"
+    [ "$(grep -n 'stop plus-manager' "$tmp/services" | head -n 1 | cut -d: -f1)" = 1 ] || fail 'Changed files while Manager was running'
+    if compgen -G "$MANAGER_DIR.*" >/dev/null; then fail 'The update left temporary folders'; fi
+
+    # A release that cannot migrate leaves the previous version running with its data.
+    LATEST=v1.2.0
+    touch "$data/broken"
+    : >"$tmp/services"
+    if (main --update-manager); then fail 'A broken release counted as updated'; fi
+    grep -q 'The previous version is running again' "$tmp/terminal"
+    [ "$(cat "$marker")" = v1.1.0 ] || fail 'A failed update kept the new version number'
+    [ "$(cat "$MANAGER_DIR/public/version")" = v1.1.0 ] || fail 'A failed update kept the new files'
+    grep -qx player-data "$data/manager.sqlite"
+    [ "$(tail -n 1 "$tmp/services")" = 'start plus-manager' ] || fail 'A failed update left Manager stopped'
+    if compgen -G "$MANAGER_DIR.*" >/dev/null; then fail 'A failed update left temporary folders'; fi
+    if grep -E 'one-time-secret|hotel-secret' "$tmp"/{terminal,output}; then exit 1; fi
 )
 echo 'Manager installation passed' >&4
