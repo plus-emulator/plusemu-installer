@@ -31,6 +31,7 @@ New-Item -ItemType Directory -Path "$HotelRoot/client","$HotelRoot/hotel-files",
 New-Item -ItemType File -Path "$HotelRoot/emulator/Plus Emulator.exe" | Out-Null
 Download 'https://github.com/mtkennerly/shawl/releases/download/v1.9.0/shawl-v1.9.0-win64.zip' "$Downloads/shawl.zip"
 Expand-Archive "$Downloads/shawl.zip" "$HotelRoot/emulator/service"
+Run "$HotelRoot/emulator/service/shawl.exe" add --name PlusEMU '--' "$HotelRoot/emulator/Plus Emulator.exe"
 
 $cert = New-SelfSignedCertificate -DnsName 'hotel.test','*.hotel.test' -CertStoreLocation Cert:\LocalMachine\My
 Export-Certificate -Cert $cert -FilePath "$Downloads/hotel.cer" | Out-Null
@@ -66,6 +67,14 @@ try {
     if ((Get-FileHash "$StateDir/manager-login.txt").Hash -ne $first) { throw 'Credentials changed.' }
     if ((Get-CimInstance Win32_Service -Filter "Name='PlusManager'").StartName -ne 'NT SERVICE\PlusManager') { throw 'Wrong service identity.' }
     if (-not (Test-ManagerLogin 'https://manager.hotel.test')) { throw 'Login or redirect failed.' }
+
+    # Three installs leave one grant that lets the Manager account start and stop the emulator service.
+    $sid = ([Security.Principal.NTAccount]'NT SERVICE\PlusManager').Translate([Security.Principal.SecurityIdentifier]).Value
+    $dacl = ((sc.exe sdshow PlusEMU) -join '') -replace 'S:.*$'
+    if ([regex]::Matches($dacl, [regex]::Escape(";;;$sid)")).Count -ne 1) { throw "Expected one emulator service grant for Manager: $dacl" }
+    if ($dacl -notmatch "\(A;;[A-Z]*RP[A-Z]*WP[A-Z]*;;;$sid\)") { throw "Manager cannot start and stop the emulator service: $dacl" }
+    $settings = Get-Content "$StateDir/manager/.env"
+    if ($settings -notcontains 'EMULATOR_SERVICE=PlusEMU' -or $settings -notcontains 'SERVICES=PlusEMU=Emulator') { throw 'Manager does not know the emulator service.' }
     $asset = Get-ProbeResult @('-fsS','https://manager.hotel.test/manager.svg')
     if ($asset.Code -ne 0 -or $asset.Output -notmatch '<svg') { throw 'Static files did not load.' }
 
