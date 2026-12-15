@@ -4570,7 +4570,7 @@ function Confirm-ManagerLogin($Url) {
 
 function Initialize-Manager($Dir, $Url) {
     $asset = 'plus-manager-windows-x86_64.zip'
-    $version = 'v0.10.0'
+    $version = 'v0.11.0'
     $zip = Join-Path $Dir $asset
     if (-not (Get-CheckedDownload "https://github.com/plus-emulator/plus-manager/releases/download/$version" $asset $zip -RequireHash)) {
         throw "Could not download Plus Manager $version."
