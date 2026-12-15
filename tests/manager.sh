@@ -151,7 +151,10 @@ select_manager
             *ipify.org*) echo 192.0.2.10 ;;
             *127.0.0.1:8000/login*) return 0 ;;
             *https://manager.example.com/*)
-                [ ! -e "$tmp/offline" ] || return 6
+                if [ -e "$tmp/offline" ]; then
+                    if [[ $* == *"-w %{http_code} "* ]]; then echo 530; fi
+                    return 22
+                fi
                 if [[ $* != *'--resolve manager.example.com:443:203.0.113.7'* ]]; then
                     [ ! -e "$tmp/stale-dns" ] || return 6
                 elif [ -s "$tmp/edge-not-ready" ]; then
@@ -220,6 +223,14 @@ select_manager
         echo 'Manager must wait a limited time for the public login' >&4
         exit 1
     fi
+    if ! grep -q 'Cloudflare answered with HTTP 530' "$tmp/terminal"; then
+        echo 'Manager did not report what Cloudflare answered' >&4
+        exit 1
+    fi
+    if grep -q '30 minutes' "$tmp/terminal"; then
+        echo 'Manager warned about slow DNS although the server resolved the name' >&4
+        exit 1
+    fi
     unlink "$tmp/offline"
     touch "$tmp/stale-dns"
     printf 'wait\nwait\n' >"$tmp/edge-not-ready"
@@ -234,6 +245,10 @@ select_manager
     fi
     if [ -s "$tmp/edge-not-ready" ]; then
         echo 'Manager did not wait for Cloudflare to serve the new record' >&4
+        exit 1
+    fi
+    if ! grep -q '30 minutes' "$tmp/terminal"; then
+        echo 'Manager did not say that the new name needs time on other networks' >&4
         exit 1
     fi
     unlink "$tmp/stale-dns"
