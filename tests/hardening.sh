@@ -303,6 +303,59 @@ if "$BACKUP_COMMAND" >> "$BACKUP_LOG" 2>&1; then echo 'upload failure ignored'; 
 [ -f "$UPLOAD_DIR/revoked" ]
 [ -f "$UPLOAD_DIR/removed" ]
 [ "$(sha256sum "$config")" = "$saved" ]
+rm "$UPLOAD_DIR/fail"
+stage=$(mktemp -d "$BACKUP_ROOT/manager-XXXXXXXX")
+echo assets > "$stage/manager-assets.zip"
+uploads=$(grep -c ' copyto ' "$UPLOAD_DIR/calls")
+"$BACKUP_COMMAND" --manager-assets "${stage##*/}" >> "$BACKUP_LOG" 2>&1
+if [ "$(tar -xOf "$UPLOAD_DIR/archive.tar" manager-assets.zip)" != assets ]; then
+    echo 'R2 archive missing Manager assets'
+    exit 1
+fi
+[ "$(grep -c ' copyto ' "$UPLOAD_DIR/calls")" = "$((uploads + 1))" ]
+[ "$(cat "$(backups | tail -1)/manager-assets.zip")" = assets ]
+[ ! -e "$stage/manager-assets.zip" ]
+if "$BACKUP_COMMAND" --manager-assets 'manager-../other' 2> "$TEST_DIR/asset-error"; then
+    echo 'Accepted an unsafe Manager asset source'
+    exit 1
+fi
+grep -Fq 'Invalid Manager asset directory' "$TEST_DIR/asset-error" || { echo 'Missing Manager directory diagnostic'; exit 1; }
+if "$BACKUP_COMMAND" --manager-assets "${stage##*/}" 2> "$TEST_DIR/asset-error"; then
+    echo 'Accepted a missing Manager asset archive'
+    exit 1
+fi
+grep -Fq 'Missing or unsafe Manager asset archive' "$TEST_DIR/asset-error"
+
+if ! "$BACKUP_COMMAND" --manager-scope database >> "$BACKUP_LOG" 2>&1; then
+    echo 'Database-only backup failed'
+    exit 1
+fi
+latest=$(backups | tail -1)
+[ -s "$latest/database.sql.gz" ] && [ ! -e "$latest/hotel.tar.gz" ] && [ ! -e "$latest/settings.tar.gz" ] || exit 1
+[ "$(tar -tf "$UPLOAD_DIR/archive.tar")" = database.sql.gz ]
+grep -Fq "/plusemu/${latest##*/}-database.tar" "$UPLOAD_DIR/calls"
+
+echo files > "$stage/manager-assets.zip"
+mkdir "$TEST_DIR/offline"
+for program in mariadb mariadb-dump; do
+    printf '#!/usr/bin/env bash\nexit 1\n' > "$TEST_DIR/offline/$program"
+    chmod +x "$TEST_DIR/offline/$program"
+done
+PATH="$TEST_DIR/offline:$PATH" "$BACKUP_COMMAND" --manager-scope files --manager-assets "${stage##*/}" >> "$BACKUP_LOG" 2>&1
+latest=$(backups | tail -1)
+[ ! -e "$latest/database.sql.gz" ]
+[ "$(tar -tf "$UPLOAD_DIR/archive.tar" | sort)" = $'hotel.tar.gz\nmanager-assets.zip\nsettings.tar.gz' ]
+grep -Fq "/plusemu/${latest##*/}-files.tar" "$UPLOAD_DIR/calls"
+
+touch "$UPLOAD_DIR/fail"
+echo retry-assets > "$stage/manager-assets.zip"
+if "$BACKUP_COMMAND" --manager-assets "${stage##*/}" >> "$BACKUP_LOG" 2>&1; then
+    echo 'Manager upload failure ignored'
+    exit 1
+else
+    [ "$?" = 74 ]
+fi
+[ "$(cat "$(backups | tail -1)/manager-assets.zip")" = retry-assets ]
 CHOICE=local
 (main --setup-backups)
 [ ! -e "$config" ]
