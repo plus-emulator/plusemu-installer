@@ -138,15 +138,30 @@ select_manager
     real_ip_conf '192.0.2.0/24' >"$REAL_IP_CONF"
     request_limits
     nginx() { [ ! -e "$tmp/reject" ]; }
-    getent() { [ "$2" = manager.example.com ] && [ -f "$tmp/resolves" ]; }
+    getent() {
+        case "$1 $2" in
+            'ahostsv4 example.com') echo '203.0.113.7 STREAM example.com' ;;
+            'ahosts manager.example.com') [ -f "$tmp/resolves" ] ;;
+            *) return 2 ;;
+        esac
+    }
+    sleep() { echo "$1" >>"$tmp/waits"; }
     curl() {
         case "$*" in
             *ipify.org*) echo 192.0.2.10 ;;
             *127.0.0.1:8000/login*) return 0 ;;
-            *https://manager.example.com/login*)
+            *https://manager.example.com/*)
                 [ ! -e "$tmp/offline" ] || return 6
-                if [[ $* == *http_code* ]]; then echo 200; else echo '<title>Plus Manager</title>'; fi ;;
-            *https://manager.example.com/*) echo '302 https://manager.example.com/login' ;;
+                if [[ $* != *'--resolve manager.example.com:443:203.0.113.7'* ]]; then
+                    [ ! -e "$tmp/stale-dns" ] || return 6
+                elif [ -s "$tmp/edge-not-ready" ]; then
+                    sed -i 1d "$tmp/edge-not-ready"
+                    return 22
+                fi
+                case "$*" in
+                    *https://manager.example.com/login*) echo '<title>Plus Manager</title>' ;;
+                    *) echo '302 https://manager.example.com/login' ;;
+                esac ;;
             *) return 1 ;;
         esac
     }
@@ -199,8 +214,29 @@ select_manager
     cp "$env_file" "$tmp/public-env"
     cp "$site" "$tmp/public-site"
     touch "$tmp/offline"
+    : >"$tmp/waits"
     if (main --install-manager); then echo "Manager ignored failed public login check" >&4; exit 1; fi
+    if [ "$(wc -l <"$tmp/waits")" -lt 2 ] || [ "$(wc -l <"$tmp/waits")" -gt 20 ]; then
+        echo 'Manager must wait a limited time for the public login' >&4
+        exit 1
+    fi
     unlink "$tmp/offline"
+    touch "$tmp/stale-dns"
+    printf 'wait\nwait\n' >"$tmp/edge-not-ready"
+    : >"$tmp/terminal"
+    if ! (PLUSEMU_CLOUDFLARE_TOKEN=hidden-token main --install-manager); then
+        echo 'Manager failed while this server still remembered the missing DNS name' >&4
+        exit 1
+    fi
+    if ! grep -q 'Sign in to Plus Manager at https://manager.example.com/login' "$tmp/terminal"; then
+        echo 'Manager did not report the login after the Cloudflare check passed' >&4
+        exit 1
+    fi
+    if [ -s "$tmp/edge-not-ready" ]; then
+        echo 'Manager did not wait for Cloudflare to serve the new record' >&4
+        exit 1
+    fi
+    unlink "$tmp/stale-dns"
     (PLUSEMU_CLOUDFLARE_TOKEN=hidden-token main --install-manager)
     cmp "$tmp/public-env" "$env_file"
     cmp "$tmp/public-site" "$site"
