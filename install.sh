@@ -1782,9 +1782,13 @@ manager_publish() (
     manager_public || return 1
 )
 
-manager_wait() {
+manager_wait() { # the Manager runs and answers on this server
+    local host
+    # In production the Manager serves only the host in its APP_URL and answers every other host with 400.
+    host=$(sed -n '/^APP_URL=/{s/^APP_URL="\?https\?:\/\/\([^/"]*\).*/\1/p;q}' "$MANAGER_DIR/.env")
     for _ in {1..30}; do
-        if systemctl is-active --quiet plus-manager && curl -fsS --max-time 2 -o /dev/null http://127.0.0.1:8000/login 2>/dev/null; then
+        if systemctl is-active --quiet plus-manager &&
+            curl -fsS --max-time 2 -o /dev/null -H "Host: ${host:-127.0.0.1:8000}" http://127.0.0.1:8000/login 2> /dev/null; then
             return 0
         fi
         sleep 1
