@@ -785,7 +785,8 @@ If you do not have the update command, run `sudo bash install.sh --install-manag
 1. Paste a Cloudflare token for your hotel domain at the hidden prompt. It needs **Zone Read** and **DNS Edit**. For unattended setup, supply `PLUSEMU_CLOUDFLARE_TOKEN` through the process environment. The installer does not save the token.
 2. The installer creates a proxied A record for `manager` or enables the proxy on a matching record. If you already created the proxied record, press Enter to use it. Keep port `8000` private. nginx serves the login over HTTPS using the hotel's certificate.
 3. On the first install, run `sudo cat /etc/plusemu/manager-login` on the hotel server. Save the password privately. Sign in, change it and remove the initial login file with `sudo rm /etc/plusemu/manager-login`.
-4. If the public check fails, check the DNS record, the certificate for `manager.<your-domain>` and Cloudflare's **Full (strict)** setting. Wait for DNS to update, then rerun the command. It keeps existing accounts, data and the installed Manager version. It leaves manual installations in `/opt/plus-manager` alone.
+4. The installer waits up to one minute for Cloudflare to serve the new record. If the public check still fails, it shows the HTTP status that Cloudflare answered. Check the proxied DNS record, the certificate for `manager.<your-domain>` and Cloudflare's **Full (strict)** setting, then rerun the command. It keeps existing accounts, data and the installed Manager version. It leaves manual installations in `/opt/plus-manager` alone.
+5. A new address can take up to 30 minutes to work on every network. The installer tells you when this applies.
 
 The build needs 6 GB free under `/opt`, 2 GB of available memory including swap and a free port `8000`. A new hotel still installs if these resources are missing. Add Manager later with the command above. A `--local` hotel keeps [the local sign-in page](http://127.0.0.1:8000/login) and skips Cloudflare.
 

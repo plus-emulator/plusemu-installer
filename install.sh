@@ -1671,11 +1671,34 @@ server {
 EOF
 }
 
-manager_login() {
+manager_login() { # manager_login [address]: the public login answers, asked at this Cloudflare address when one is given
     local url=https://manager.$DOMAIN
     local -a probe=(curl -fsS --max-time 8)
+    if [ -n "${1:-}" ]; then probe+=(--resolve "manager.$DOMAIN:443:$1"); fi
     [[ $("${probe[@]}" "$url/login") == *"Plus Manager"* ]] &&
         [ "$("${probe[@]}" -o /dev/null -w '%{http_code} %{redirect_url}' "$url/")" = "302 $url/login" ]
+}
+
+manager_public() { # waits up to a minute until Cloudflare serves the Manager; says what Cloudflare answered if it does not
+    local host=manager.$DOMAIN edge status
+    local -a at=()
+    # A server can remember for 30 minutes that a new name did not exist, so the hotel's own Cloudflare address is asked first.
+    edge=$(getent ahostsv4 "$DOMAIN" | awk 'NR == 1 {print $1}') || true
+    if [ -n "$edge" ]; then
+        at=(--resolve "$host:443:$edge")
+        for _ in {1..12}; do
+            if manager_login "$edge"; then
+                manager_login || say "  The new address can take up to 30 minutes to work on every network."
+                return 0
+            fi
+            sleep 5
+        done
+    fi
+    if manager_login; then return 0; fi
+    status=$(curl -s -o /dev/null -w '%{http_code}' --max-time 8 "${at[@]}" "https://$host/login") || true
+    say "  Could not verify https://$host/login. Cloudflare answered with HTTP ${status:-000} (000 means no answer)."
+    say "  Check the proxied DNS record for $host and Full (strict) TLS in Cloudflare."
+    return 1
 }
 
 manager_proxy() (
@@ -1755,10 +1778,7 @@ manager_publish() (
         return 1
     fi
     manager_proxy || return 1
-    if ! manager_login; then
-        say "  Could not verify https://$host/login yet. Check Cloudflare DNS and Full (strict) TLS, then wait for DNS to update."
-        return 1
-    fi
+    manager_public || return 1
 )
 
 manager_wait() {
