@@ -23,6 +23,7 @@
 #   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/plus-emulator/plusemu-installer/main/install.ps1))) -Update
 # -WithAssets is accepted for older instructions and ignored: the hotel files are always part of an update.
 # To add Plus Manager later: plusemu-update -InstallManager
+# To update Plus Manager to its newest release: plusemu-update -UpdateManager
 # PLUSEMU_MANAGER=1 installs it during hotel setup. Use 0 to skip it.
 # Choose local or Cloudflare R2 backups on an installed hotel: plusemu-update -SetupBackups
 # Set up the camera on a hotel that is already installed: plusemu-update -InstallCamera
@@ -36,7 +37,7 @@
 # -Rust (or PLUSEMU_BACKEND=rust) makes the website with Atom Nuxt and atom-rust instead of Atom CMS. Atom CMS stays
 # for housekeeping only. Switch an installed hotel with: plusemu-update -Rust. There is no way back to PHP.
 
-param([string]$GuideMode, [switch]$Local, [switch]$Update, [switch]$Check, [switch]$Yes, [switch]$Rollback, [switch]$Assets, [switch]$WithAssets, [switch]$InstallManager, [switch]$InstallCamera, [switch]$WithAir, [string]$Language, [switch]$Themes, [switch]$Rust, [switch]$SetupBackups)
+param([string]$GuideMode, [switch]$Local, [switch]$Update, [switch]$Check, [switch]$Yes, [switch]$Rollback, [switch]$Assets, [switch]$WithAssets, [switch]$InstallManager, [switch]$UpdateManager, [switch]$InstallCamera, [switch]$WithAir, [string]$Language, [switch]$Themes, [switch]$Rust, [switch]$SetupBackups)
 
 function Get-Setting($Name, $Default) {
     $value = [Environment]::GetEnvironmentVariable($Name)
@@ -650,6 +651,7 @@ function Write-UpdateCommand {
 # Switch the hotel's language: plusemu-update -Language <code>
 # Choose the client themes: plusemu-update -Themes
 # Add Plus Manager: plusemu-update -InstallManager
+# Update Plus Manager: plusemu-update -UpdateManager
 # Choose local or Cloudflare R2 backups: plusemu-update -SetupBackups
 # Switch the website to Atom Nuxt and atom-rust: plusemu-update -Rust
 # When this file is missing, run the update once from the installer itself (Administrator PowerShell):
@@ -4568,22 +4570,30 @@ function Confirm-ManagerLogin($Url) {
     throw "Cannot verify $Url/login. Cloudflare answered with HTTP $status (000 means no answer). Check the proxied manager A record, HTTPS and Cloudflare Full (strict), then retry."
 }
 
-function Initialize-Manager($Dir, $Url) {
+function Get-ManagerVersion {
+    New-Item -ItemType Directory -Force -Path $Downloads | Out-Null
+    $version = Get-ReleaseVersion 'plus-emulator/plus-manager' ''
+    if ($version -notmatch '^v\d+\.\d+\.\d+$') { throw 'Could not find the latest Plus Manager release.' }
+    return $version
+}
+
+function Get-ManagerPackage($Dir, $Version) {
     $asset = 'plus-manager-windows-x86_64.zip'
-    $version = 'v0.11.0'
     $zip = Join-Path $Dir $asset
-    if (-not (Get-CheckedDownload "https://github.com/plus-emulator/plus-manager/releases/download/$version" $asset $zip -RequireHash)) {
-        throw "Could not download Plus Manager $version."
+    if (-not (Get-CheckedDownload "https://github.com/plus-emulator/plus-manager/releases/download/$Version" $asset $zip -RequireHash)) {
+        throw "Could not download Plus Manager $Version."
     }
     Expand-Archive -Path $zip -DestinationPath $Dir -Force
     Remove-Item $zip
-    New-Item -ItemType Directory -Force -Path "$Dir/storage/app","$Dir/storage/logs" | Out-Null
-    Copy-Item "$HotelRoot/emulator/service/shawl.exe" $Dir
-    $user = 'manager_' + (New-Secret 12)
-    $password = New-Secret 40
+}
+
+function Get-ManagerUrl { if ($state.Local) { return 'http://127.0.0.1:8000' }; return "https://manager.$($state.Domain)" }
+
+# The settings of a new installation, without its database account.
+function Get-ManagerSettings($Url) {
     $hotel = $HotelRoot.Replace('\','/')
     $proxy = if (-not $state.Local) { '127.0.0.1' }
-    Write-Utf8 "$Dir/.env" @"
+    return @"
 APP_NAME="Plus Manager"
 APP_ENV=production
 APP_DEBUG=false
@@ -4594,7 +4604,6 @@ SESSION_ENCRYPT=true
 SESSION_DRIVER=database
 DB_CONNECTION=sqlite
 DATABASE_URL=sqlite://storage/app/manager.sqlite?mode=rwc&journal_mode=wal
-HOTEL_DATABASE_URL=mysql://${user}:$password@127.0.0.1:3306/plus
 HOTEL_FILES_PATH=$hotel/hotel-files
 FIGURE_XML_PATH=$hotel/emulator/Config/figuredata.xml
 CLIENT_PATH=$hotel/client
@@ -4602,7 +4611,37 @@ CLIENT_UI_CONFIG=$hotel/client/configuration/ui-config.json
 EMULATOR_SERVICE=PlusEMU
 SERVICES=PlusEMU=Emulator
 ASSET_ROOTS="Catalogue images=$hotel/hotel-files/c_images/catalogue,Furniture=$hotel/hotel-files/c_images/hof_furni,Badges=$hotel/hotel-files/c_images/album1584,Clothing=$hotel/hotel-files/assets/figure"
+"@ -split "`r?`n"
+}
+
+function Get-ManagerGrants($Account) {
+    return @"
+GRANT SELECT, INSERT, UPDATE ON plus.furniture TO $Account;
+GRANT SELECT, INSERT, UPDATE, DELETE ON plus.catalog_pages TO $Account;
+GRANT SELECT, INSERT, UPDATE ON plus.catalog_offers TO $Account;
+GRANT SELECT, INSERT, UPDATE (page_id, position), DELETE ON plus.catalog_page_offers TO $Account;
+GRANT SELECT, INSERT ON plus.catalog_offer_products TO $Account;
+GRANT SELECT, INSERT, UPDATE (image), DELETE ON plus.catalog_page_images TO $Account;
+GRANT SELECT ON plus.catalog_page_texts TO $Account;
+GRANT SELECT, INSERT, UPDATE (name, description, weight, security_level, badge_code, is_staff, is_hidden), DELETE ON plus.roles TO $Account;
+GRANT SELECT, INSERT, DELETE ON plus.role_permissions TO $Account;
+GRANT SELECT, INSERT, UPDATE (value), DELETE ON plus.role_limits TO $Account;
+GRANT SELECT ON plus.acl_permissions TO $Account;
+GRANT SELECT (role_id) ON plus.user_roles TO $Account;
+GRANT SELECT (required_permission) ON plus.navigator_categories TO $Account;
+GRANT SELECT (required_permission) ON plus.room_models TO $Account;
+GRANT SELECT, UPDATE ON plus.server_settings TO $Account;
 "@
+}
+
+function Initialize-Manager($Dir, $Url) {
+    $version = Get-ManagerVersion
+    Get-ManagerPackage $Dir $version
+    New-Item -ItemType Directory -Force -Path "$Dir/storage/app","$Dir/storage/logs" | Out-Null
+    Copy-Item "$HotelRoot/emulator/service/shawl.exe" $Dir
+    $user = 'manager_' + (New-Secret 12)
+    $password = New-Secret 40
+    Write-Utf8 "$Dir/.env" ((@(Get-ManagerSettings $Url) + "HOTEL_DATABASE_URL=mysql://${user}:$password@127.0.0.1:3306/plus") -join "`r`n")
     Push-Location $Dir
     try {
         $null = & .\plus-manager.exe key:generate
@@ -4614,24 +4653,7 @@ ASSET_ROOTS="Catalogue images=$hotel/hotel-files/c_images/catalogue,Furniture=$h
     } finally { Pop-Location }
 
     $account = "'$user'@'127.0.0.1'"
-    $grants = @"
-CREATE USER $account IDENTIFIED BY '$password';
-GRANT SELECT, INSERT, UPDATE ON plus.furniture TO $account;
-GRANT SELECT, INSERT, UPDATE, DELETE ON plus.catalog_pages TO $account;
-GRANT SELECT, INSERT, UPDATE ON plus.catalog_offers TO $account;
-GRANT SELECT, INSERT, UPDATE (page_id, position), DELETE ON plus.catalog_page_offers TO $account;
-GRANT SELECT, INSERT ON plus.catalog_offer_products TO $account;
-GRANT SELECT, INSERT, UPDATE (image), DELETE ON plus.catalog_page_images TO $account;
-GRANT SELECT ON plus.catalog_page_texts TO $account;
-GRANT SELECT, INSERT, UPDATE (name, description, weight, security_level, badge_code, is_staff, is_hidden), DELETE ON plus.roles TO $account;
-GRANT SELECT, INSERT, DELETE ON plus.role_permissions TO $account;
-GRANT SELECT, INSERT, UPDATE (value), DELETE ON plus.role_limits TO $account;
-GRANT SELECT ON plus.acl_permissions TO $account;
-GRANT SELECT (role_id) ON plus.user_roles TO $account;
-GRANT SELECT (required_permission) ON plus.navigator_categories TO $account;
-GRANT SELECT (required_permission) ON plus.room_models TO $account;
-GRANT SELECT, UPDATE ON plus.server_settings TO $account;
-"@
+    $grants = "CREATE USER $account IDENTIFIED BY '$password';`n" + (Get-ManagerGrants $account)
     $maria = Get-MariaDb
     $env:MYSQL_PWD = $state.DbRootPassword
     try {
@@ -4727,7 +4749,7 @@ function Install-ManagerService($Url) {
 }
 
 function Install-Manager {
-    $url = if ($state.Local) { 'http://127.0.0.1:8000' } else { "https://manager.$($state.Domain)" }
+    $url = Get-ManagerUrl
     try {
         Install-ManagerService $url
         Say "  First Manager login: Get-Content '$StateDir\manager-login.txt' in Administrator PowerShell. Keep it private."
@@ -4764,6 +4786,86 @@ function Invoke-InstallManager {
         $state | Add-Member NoteProperty Manager $true -Force
         Save-State
         Install-Manager
+    } finally { $lock.Dispose() }
+}
+
+# The newest release, with the settings, grants and service rights of a new installation.
+# A failed update puts the old version back.
+function Update-Manager {
+    $dir = Join-Path $StateDir 'manager'
+    $marker = "$dir/.plusemu-installer"
+    foreach ($file in '.plusemu-installer', '.env', 'plus-manager.exe') {
+        if (-not (Test-Path "$dir/$file" -PathType Leaf)) { throw 'Plus Manager is not installed. Add it with plusemu-update -InstallManager.' }
+    }
+    $version = Get-ManagerVersion
+    $url = Get-ManagerUrl
+    $stage = Join-Path $StateDir "manager-$([guid]::NewGuid())"
+    $old = Join-Path $StateDir "manager-$([guid]::NewGuid())"
+    $program = 'plus-manager.exe', '.env.example', 'public', 'resources'
+    $swapped = $false
+    try {
+        if ("$(Get-Content $marker -Raw)".Trim() -eq $version) {
+            Ok "Plus Manager $version is already the newest version."
+        } else {
+            New-Item -ItemType Directory -Path $stage | Out-Null
+            Get-ManagerPackage $stage $version
+        }
+        New-Item -ItemType Directory -Path $old | Out-Null
+        Stop-Service PlusManager
+        Copy-Item "$dir/.env", $marker, "$dir/storage/app/manager.sqlite*" $old
+        $swapped = $true
+        if (Test-Path $stage) {
+            foreach ($item in $program) {
+                if (Test-Path "$dir/$item") { Move-Item "$dir/$item" "$old/$item" }
+                if (Test-Path "$stage/$item") { Move-Item "$stage/$item" "$dir/$item" }
+            }
+            Write-Utf8 $marker $version
+            Push-Location $dir
+            try { Run "$dir\plus-manager.exe" migrate --force } finally { Pop-Location }
+        }
+        $settings = @(Get-Content "$dir/.env")
+        $known = $settings | ForEach-Object { ($_ -split '=', 2)[0] }
+        $missing = @(Get-ManagerSettings $url | Where-Object { ($_ -split '=', 2)[0] -notin $known })
+        if ($missing) { Write-Utf8 "$dir/.env" (($settings + $missing) -join "`r`n") }
+        if (($settings -join "`n") -match '(?m)^HOTEL_DATABASE_URL="?mysql://(manager_[A-Za-z0-9]+):') {
+            $null = Sql (Get-ManagerGrants "'$($Matches[1])'@'127.0.0.1'")
+        } else {
+            Say '  Manager uses a database account that the installer did not create. Its grants were not changed.' 'Yellow'
+        }
+        Install-ManagerService $url
+        $swapped = $false
+        Ok "Plus Manager $version is running."
+    } catch {
+        if (-not $swapped) { throw }
+        Stop-Service PlusManager -ErrorAction SilentlyContinue
+        foreach ($item in $program + '.env', '.plusemu-installer') {
+            if (Test-Path "$old/$item") {
+                if (Test-Path "$dir/$item") { Remove-Item "$dir/$item" -Recurse -Force }
+                Move-Item "$old/$item" "$dir/$item"
+            }
+        }
+        Remove-Item "$dir/storage/app/manager.sqlite*" -Force
+        Copy-Item "$old/manager.sqlite*" "$dir/storage/app"
+        Start-Service PlusManager
+        throw "The update to Plus Manager $version failed. The previous version is running again. $_"
+    } finally {
+        foreach ($folder in $stage, $old) {
+            if (Test-Path $folder) { Remove-Item $folder -Recurse -Force }
+        }
+    }
+}
+
+function Invoke-UpdateManager {
+    Assert-Administrator
+    if (-not (Test-Path $StateFile) -or -not (Test-Path "$HotelRoot/emulator/Plus Emulator.exe")) {
+        throw 'No hotel from the PlusEMU installer was found. Install one first.'
+    }
+    try { $lock = [IO.File]::Open($LockFile, 'OpenOrCreate', 'ReadWrite', 'None') }
+    catch { throw 'An update or a backup is running. Try again in a few minutes.' }
+    try {
+        $script:state = Get-Content $StateFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        Get-Derived
+        Update-Manager
     } finally { $lock.Dispose() }
 }
 
@@ -4866,15 +4968,15 @@ function Install-Hotel($SetupToken = (Read-SetupToken)) {
 
 try {
     if ($SetupBackups) {
-        if ($InstallManager -or $Check -or $Rollback -or $Assets -or $InstallCamera -or $WithAir -or $Themes -or $Language -or $Rust) {
+        if ($InstallManager -or $UpdateManager -or $Check -or $Rollback -or $Assets -or $InstallCamera -or $WithAir -or $Themes -or $Language -or $Rust) {
             throw 'Run -SetupBackups separately.'
         }
         Invoke-Update -SetupBackups
-    } elseif ($InstallManager) {
-        if ($Check -or $Rollback -or $WithAir -or $Themes -or $Language -or $Rust -or $Assets -or $InstallCamera) {
-            throw 'Run plusemu-update -InstallManager on its own.'
+    } elseif ($InstallManager -or $UpdateManager) {
+        if (($InstallManager -and $UpdateManager) -or $Check -or $Rollback -or $WithAir -or $Themes -or $Language -or $Rust -or $Assets -or $InstallCamera) {
+            throw "Run plusemu-update $(if ($UpdateManager) { '-UpdateManager' } else { '-InstallManager' }) on its own."
         }
-        Invoke-InstallManager
+        if ($UpdateManager) { Invoke-UpdateManager } else { Invoke-InstallManager }
     } elseif ($InstallCamera) {
         Invoke-InstallCamera
     } elseif ($Update -and $WithAir) {
@@ -4903,8 +5005,8 @@ try {
     }
     Write-Host ''
     Write-Host "  Full log: $script:Log"
-    if ($InstallManager) {
-        Write-Host '  Fix the problem and run plusemu-update -InstallManager again.'
+    if ($InstallManager -or $UpdateManager) {
+        Write-Host "  Fix the problem and run plusemu-update $(if ($UpdateManager) { '-UpdateManager' } else { '-InstallManager' }) again."
         throw
     } elseif ($Update) {
         Write-Host '  Fix the problem (or ask for help on DevBest with the log), then run plusemu-update again.'
