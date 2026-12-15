@@ -760,6 +760,7 @@ plusemu-update
 - `check`: show available updates, change nothing.
 - `yes`: update without the "Update now?" question.
 - Use `--install-manager` on [Linux](#plus-manager-on-linux) or `-InstallManager` on [Windows](#plus-manager-on-windows) to add Plus Manager to an existing hotel.
+- Use `--update-manager` on Linux or `-UpdateManager` on Windows to [update Plus Manager](#update-plus-manager) to its newest release.
 - `install-camera`: set up the camera only, without updating anything (see [Camera on an installed hotel](#camera-on-an-installed-hotel)).
 - `with-air`: turn on the AIR client, without updating anything. Later updates keep it on (see [Habbo AIR client](#habbo-air-client)).
 - `language <code>`: switch the hotel's language, without updating anything. Later updates keep it (see [Hotel language](#hotel-language)).
@@ -814,6 +815,26 @@ If Windows cannot find the update command, use the online installer directly.
 4. If DNS is still updating, wait and run the same command again. It keeps existing Manager accounts, settings and files. It does not update or restart the hotel.
 
 The `PlusManager` service runs under its own Windows account. Back up `C:\ProgramData\PlusEMU\manager\.env` and `C:\ProgramData\PlusEMU\manager\storage` separately. The installer connects the catalogue, furniture and hotel settings. It gives Manager read access to client and hotel files. It lets Manager start, stop and restart the emulator service, and no other service. See [Manager setup](https://github.com/plus-emulator/plus-manager#connect-your-hotel) for optional imports and database permissions. Service logs, nginx, firewall management and panel backups are unavailable on Windows.
+
+### Update Plus Manager
+
+One command installs the newest Plus Manager release. Run it on its own on the hotel server.
+
+```bash
+sudo plusemu-update --update-manager
+```
+
+On Windows, use **PowerShell as Administrator**.
+
+```powershell
+plusemu-update -UpdateManager
+```
+
+- The update keeps your Manager accounts, your settings and your data. It does not update or restart the hotel.
+- It adds the settings, the database permissions and the service rights that a new installation gets. Settings you already have stay as they are.
+- The panel is offline during the update. On Linux the build takes several minutes and needs 6 GB free under `/opt` and 2 GB of available memory including swap.
+- When the new version does not start, the installer puts the previous version and its data back.
+- When the newest release is already installed, the command only adds the missing settings and permissions.
 
 ### Camera on an installed hotel
 
