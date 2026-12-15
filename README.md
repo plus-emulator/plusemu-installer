@@ -813,7 +813,7 @@ If Windows cannot find the update command, use the online installer directly.
 3. Read the first login in Administrator PowerShell with `Get-Content 'C:\ProgramData\PlusEMU\manager-login.txt'`. Store it privately and change the password after signing in.
 4. If DNS is still updating, wait and run the same command again. It keeps existing Manager accounts, settings and files. It does not update or restart the hotel.
 
-The `PlusManager` service runs under its own Windows account. Back up `C:\ProgramData\PlusEMU\manager\.env` and `C:\ProgramData\PlusEMU\manager\storage` separately. The installer connects the catalogue, furniture and hotel settings. It gives Manager read access to client and hotel files. See [Manager setup](https://github.com/plus-emulator/plus-manager#connect-your-hotel) for optional imports and database permissions. Linux service controls, nginx, firewall management and panel backups are unavailable on Windows.
+The `PlusManager` service runs under its own Windows account. Back up `C:\ProgramData\PlusEMU\manager\.env` and `C:\ProgramData\PlusEMU\manager\storage` separately. The installer connects the catalogue, furniture and hotel settings. It gives Manager read access to client and hotel files. It lets Manager start, stop and restart the emulator service, and no other service. See [Manager setup](https://github.com/plus-emulator/plus-manager#connect-your-hotel) for optional imports and database permissions. Service logs, nginx, firewall management and panel backups are unavailable on Windows.
 
 ### Camera on an installed hotel
 
