@@ -24,6 +24,7 @@
 # --setup-ssh (or PLUSEMU_SETUP_SSH=1) asks for your SSH public key and then turns SSH password login off.
 # PLUSEMU_SSH_KEY gives the public key to an unattended run.
 # PLUSEMU_MANAGER=1 adds Plus Manager. On an installed hotel run sudo plusemu-update --install-manager.
+# Update Plus Manager to its newest release: sudo plusemu-update --update-manager
 # --with-air (or PLUSEMU_AIR=1) sets up the Habbo AIR client for players who use HabboCustomLauncher. Updates keep it on.
 # On an installed hotel, turn it on with: sudo plusemu-update --with-air
 # --language <code> (or PLUSEMU_LANGUAGE) shows the client texts, furniture names and website in that language:
@@ -398,6 +399,7 @@ install_update_command() {
 #!/usr/bin/env bash
 # Installed by the PlusEMU installer. Updates the emulator and the Volt client with the newest installer:
 #   sudo plusemu-update [--check] [--yes] [--assets] [--rollback]
+# Update Plus Manager: sudo plusemu-update --update-manager
 set -euo pipefail
 script=\$(mktemp)
 trap 'rm -f "\$script"' EXIT
@@ -1498,16 +1500,25 @@ select_manager() {
 
 manager_requirements() {
     if port_answers 8000 || [ -n "$(port_listener 8000)" ]; then die "Port 8000 is in use. Free it before installing Plus Manager."; fi
+    manager_build_room
+}
+
+manager_build_room() {
     require_free_space 6 /opt
     if ! awk '/^(MemAvailable|SwapFree):/ {kb += $2} END {exit kb < 2097152}' /proc/meminfo; then
         die "Free at least 2 GB of memory including swap before building Plus Manager."
     fi
 }
 
-manager_build() {
+manager_latest() {
     local tag
     tag=$(release_version plus-emulator/plus-manager '') || die "Could not find the latest Plus Manager release."
     [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "Unexpected Plus Manager release tag."
+    printf '%s' "$tag"
+}
+
+manager_build() { # manager_build <folder> <release tag>
+    local tag=$2
     say "      Building Plus Manager $tag. This can take several minutes."
     DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get update
     DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get install -o DPkg::Lock::Timeout=300 -y --no-install-recommends \
@@ -1556,9 +1567,50 @@ rm -rf .build
 BUILD
 }
 
+manager_settings() { # the settings of a new installation, without its database account
+    cat <<EOF
+APP_NAME="Plus Manager"
+APP_ENV=production
+APP_KEY=
+APP_DEBUG=false
+APP_URL=http://127.0.0.1:8000
+SESSION_ENCRYPT=true
+SESSION_DRIVER=database
+DB_CONNECTION=sqlite
+DATABASE_URL=sqlite://storage/app/manager.sqlite?mode=rwc&journal_mode=wal
+HOTEL_FILES_PATH=$HOTEL_ROOT/hotel-files
+FIGURE_XML_PATH=$HOTEL_ROOT/emulator/Config/figuredata.xml
+CLIENT_PATH=$HOTEL_ROOT/client
+CLIENT_UI_CONFIG=$HOTEL_ROOT/client/configuration/ui-config.json
+EMULATOR_PLUGINS_PATH=$HOTEL_ROOT/emulator/plugins
+ASSET_ROOTS="Furniture=$HOTEL_ROOT/hotel-files/assets/furniture,Icons=$HOTEL_ROOT/hotel-files/c_images/hof_furni/icons,Clothing=$HOTEL_ROOT/hotel-files/assets/figure"
+EMULATOR_SERVICE=plusemu
+SERVICES=plusemu=Emulator
+HAB_CONVERTER=/usr/local/bin/hab-converter
+EOF
+}
+
+manager_grants() { # manager_grants <database account>
+    cat <<EOF
+GRANT SELECT, INSERT, UPDATE ON plus.furniture TO '$1'@'127.0.0.1';
+GRANT SELECT, INSERT, UPDATE ON plus.catalog_pages TO '$1'@'127.0.0.1';
+GRANT SELECT, INSERT, UPDATE ON plus.catalog_offers TO '$1'@'127.0.0.1';
+GRANT SELECT, INSERT ON plus.catalog_page_offers TO '$1'@'127.0.0.1';
+GRANT SELECT, INSERT ON plus.catalog_offer_products TO '$1'@'127.0.0.1';
+GRANT SELECT, UPDATE ON plus.server_settings TO '$1'@'127.0.0.1';
+GRANT SELECT, INSERT, UPDATE (name, description, weight, security_level, badge_code, is_staff, is_hidden), DELETE ON plus.roles TO '$1'@'127.0.0.1';
+GRANT SELECT, INSERT, DELETE ON plus.role_permissions TO '$1'@'127.0.0.1';
+GRANT SELECT, INSERT, UPDATE (value), DELETE ON plus.role_limits TO '$1'@'127.0.0.1';
+GRANT SELECT ON plus.acl_permissions TO '$1'@'127.0.0.1';
+GRANT SELECT (role_id) ON plus.user_roles TO '$1'@'127.0.0.1';
+GRANT SELECT (required_permission) ON plus.navigator_categories TO '$1'@'127.0.0.1';
+GRANT SELECT (required_permission) ON plus.room_models TO '$1'@'127.0.0.1';
+EOF
+}
+
 manager_prepare() (
     set +x
-    local stage credentials db_user password account_created=no
+    local stage credentials db_user password tag account_created=no
     sql <<'EOF' || die "Manager needs the PlusEMU furniture, catalogue and settings tables."
 SELECT 1 FROM plus.furniture, plus.catalog_pages, plus.catalog_offers,
     plus.catalog_page_offers, plus.catalog_offer_products, plus.server_settings LIMIT 0;
@@ -1574,36 +1626,17 @@ EOF
     }
     trap cleanup_manager EXIT
     chown plus-manager:plus-manager "$stage"
-    manager_build "$stage"
+    tag=$(manager_latest) || exit 1
+    manager_build "$stage" "$tag"
 
     db_user=manager_$(random_secret 12)
     password=$(random_secret 40)
     [ "${#password}" = 40 ] || die "Could not generate the Manager database password."
     local -a run=(runuser -u plus-manager -- env -i -C "$stage" HOME="$stage" PATH=/usr/bin:/bin)
     umask 077
-    "${run[@]}" tee .env > /dev/null <<EOF
-APP_NAME="Plus Manager"
-APP_ENV=production
-APP_KEY=
-APP_DEBUG=false
-APP_URL=http://127.0.0.1:8000
-SESSION_ENCRYPT=true
-SESSION_DRIVER=database
-DB_CONNECTION=sqlite
-DATABASE_URL=sqlite://storage/app/manager.sqlite?mode=rwc&journal_mode=wal
-HOTEL_DATABASE_URL=mysql://$db_user:$password@127.0.0.1:3306/plus
-HOTEL_FILES_PATH=$HOTEL_ROOT/hotel-files
-FIGURE_XML_PATH=$HOTEL_ROOT/emulator/Config/figuredata.xml
-CLIENT_PATH=$HOTEL_ROOT/client
-CLIENT_UI_CONFIG=$HOTEL_ROOT/client/configuration/ui-config.json
-EMULATOR_PLUGINS_PATH=$HOTEL_ROOT/emulator/plugins
-ASSET_ROOTS="Furniture=$HOTEL_ROOT/hotel-files/assets/furniture,Icons=$HOTEL_ROOT/hotel-files/c_images/hof_furni/icons,Clothing=$HOTEL_ROOT/hotel-files/assets/figure"
-EMULATOR_SERVICE=plusemu
-SERVICES=plusemu=Emulator
-HAB_CONVERTER=/usr/local/bin/hab-converter
-EOF
+    { manager_settings; echo "HOTEL_DATABASE_URL=mysql://$db_user:$password@127.0.0.1:3306/plus"; } | "${run[@]}" tee .env > /dev/null
     "${run[@]}" chmod 600 .env
-    "${run[@]}" touch .plusemu-installer
+    "${run[@]}" tee .plusemu-installer <<< "$tag" > /dev/null
     "${run[@]}" ./plus-manager key:generate > /dev/null
     "${run[@]}" ./plus-manager migrate --force
     credentials=$(mktemp "$MANAGER_CREDENTIALS.XXXXXXXX")
@@ -1613,21 +1646,7 @@ EOF
 CREATE USER '$db_user'@'127.0.0.1' IDENTIFIED BY '$password';
 EOF
     account_created=yes
-    sql <<EOF || die "Could not grant Manager access to the hotel tables."
-GRANT SELECT, INSERT, UPDATE ON plus.furniture TO '$db_user'@'127.0.0.1';
-GRANT SELECT, INSERT, UPDATE ON plus.catalog_pages TO '$db_user'@'127.0.0.1';
-GRANT SELECT, INSERT, UPDATE ON plus.catalog_offers TO '$db_user'@'127.0.0.1';
-GRANT SELECT, INSERT ON plus.catalog_page_offers TO '$db_user'@'127.0.0.1';
-GRANT SELECT, INSERT ON plus.catalog_offer_products TO '$db_user'@'127.0.0.1';
-GRANT SELECT, UPDATE ON plus.server_settings TO '$db_user'@'127.0.0.1';
-GRANT SELECT, INSERT, UPDATE (name, description, weight, security_level, badge_code, is_staff, is_hidden), DELETE ON plus.roles TO '$db_user'@'127.0.0.1';
-GRANT SELECT, INSERT, DELETE ON plus.role_permissions TO '$db_user'@'127.0.0.1';
-GRANT SELECT, INSERT, UPDATE (value), DELETE ON plus.role_limits TO '$db_user'@'127.0.0.1';
-GRANT SELECT ON plus.acl_permissions TO '$db_user'@'127.0.0.1';
-GRANT SELECT (role_id) ON plus.user_roles TO '$db_user'@'127.0.0.1';
-GRANT SELECT (required_permission) ON plus.navigator_categories TO '$db_user'@'127.0.0.1';
-GRANT SELECT (required_permission) ON plus.room_models TO '$db_user'@'127.0.0.1';
-EOF
+    manager_grants "$db_user" | sql || die "Could not grant Manager access to the hotel tables."
     mv -T "$credentials" "$MANAGER_CREDENTIALS"
     mv -T "$stage" "$MANAGER_DIR"
 )
@@ -1885,7 +1904,69 @@ EOF
     fi
 }
 
-manager_main() {
+update_manager() ( # --update-manager: the newest release, with today's settings and grants. A failed update puts the old version back.
+    set +x
+    local tag stage='' old='' line account item swapped=no settings=$MANAGER_DIR/.env version=$MANAGER_DIR/.plusemu-installer
+    local -a program=(plus-manager .env.example database public resources)
+    local -a run=(runuser -u plus-manager -- env -i -C "$MANAGER_DIR" HOME="$MANAGER_DIR" PATH=/usr/bin:/bin)
+    if [ ! -f "$version" ] || [ ! -f "$settings" ] || [ ! -x "$MANAGER_DIR/plus-manager" ]; then
+        die "Plus Manager is not installed. Add it with: sudo plusemu-update --install-manager"
+    fi
+    tag=$(manager_latest) || exit 1
+    restore_manager() {
+        if [ "$swapped" = yes ]; then
+            systemctl stop plus-manager
+            for item in "${program[@]}" .env .plusemu-installer; do
+                if [ -e "$old/$item" ]; then
+                    rm -rf "${MANAGER_DIR:?}/$item"
+                    mv "$old/$item" "$MANAGER_DIR/$item"
+                fi
+            done
+            rm -f "$MANAGER_DIR"/storage/app/manager.sqlite*
+            cp -a "$old"/manager.sqlite* "$MANAGER_DIR/storage/app/"
+            systemctl start plus-manager
+            say "  The update to Plus Manager $tag failed. The previous version is running again."
+        fi
+        rm -rf "$stage" "$old"
+    }
+    trap restore_manager EXIT
+    if [ "$tag" = "$(cat "$version")" ]; then
+        ok "Plus Manager $tag is already the newest version."
+    else
+        (manager_build_room) || exit 1
+        stage=$(mktemp -d "$MANAGER_DIR.XXXXXXXX")
+        chown plus-manager:plus-manager "$stage"
+        manager_build "$stage" "$tag"
+    fi
+
+    old=$(mktemp -d "$MANAGER_DIR.XXXXXXXX")
+    systemctl stop plus-manager
+    cp -a "$settings" "$version" "$MANAGER_DIR"/storage/app/manager.sqlite* "$old/"
+    swapped=yes
+    if [ -n "$stage" ]; then
+        for item in "${program[@]}"; do
+            if [ -e "$MANAGER_DIR/$item" ]; then mv "$MANAGER_DIR/$item" "$old/$item"; fi
+            if [ -e "$stage/$item" ]; then mv "$stage/$item" "$MANAGER_DIR/$item"; fi
+        done
+        "${run[@]}" tee .plusemu-installer <<< "$tag" > /dev/null
+        "${run[@]}" ./plus-manager migrate --force || exit 1
+    fi
+    while IFS= read -r line; do
+        grep -q "^${line%%=*}=" "$settings" || printf '%s\n' "$line" >> "$settings"
+    done < <(manager_settings)
+    account=$(sed -n 's/^HOTEL_DATABASE_URL="\?mysql:\/\/\([^:@]*\):.*/\1/p' "$settings")
+    if [[ $account =~ ^manager_[A-Za-z0-9]+$ ]]; then
+        manager_grants "$account" | sql || exit 1
+    else
+        say "  Manager uses a database account that the installer did not create. Its grants were not changed."
+    fi
+    systemctl start plus-manager
+    manager_wait || exit 1
+    swapped=no
+    ok "Plus Manager $tag is running."
+)
+
+manager_main() { # manager_main <install_manager|update_manager>
     { set +x; } 2> /dev/null
     local manager_token=${PLUSEMU_CLOUDFLARE_TOKEN:-} DOMAIN='' WS_URL='' LOCAL=no
     unset PLUSEMU_CLOUDFLARE_TOKEN
@@ -1904,7 +1985,7 @@ manager_main() {
     # shellcheck disable=SC1090
     . "$STATE_FILE"
     if ! is_local && [ -n "$DOMAIN" ]; then derive_settings; fi
-    install_manager
+    "$1"
 }
 
 camera_main() { # --install-camera: set up the camera on a hotel that is already installed
@@ -5274,7 +5355,7 @@ update_main() {
                 language_main
                 return
                 ;;
-            *) die "Unknown option: $arg. Usage: plusemu-update [--check] [--yes] [--assets] [--rollback] [--setup-backups] [--install-camera] [--install-manager] [--with-air] [--language <code>] [--themes] [--rust]" ;;
+            *) die "Unknown option: $arg. Usage: plusemu-update [--check] [--yes] [--assets] [--rollback] [--setup-backups] [--install-camera] [--install-manager] [--update-manager] [--with-air] [--language <code>] [--themes] [--rust]" ;;
         esac
     done
     MODE=update
@@ -5551,11 +5632,12 @@ main() {
     fi
     local option
     for option in "$@"; do
-        if [ "$option" = --install-manager ]; then
+        if [ "$option" = --install-manager ] || [ "$option" = --update-manager ]; then
             if [ "$#" != 1 ] && ! { [ "$#" = 2 ] && [ "$1" = update ]; }; then
-                die "Run --install-manager on its own."
+                die "Run $option on its own."
             fi
-            manager_main
+            option=${option#--}
+            manager_main "${option%-manager}_manager"
             return
         fi
     done
@@ -5568,7 +5650,7 @@ main() {
         case "$1" in
             --guide-mode)
                 if [ "$#" -lt 2 ] || [ -z "${2:-}" ]; then
-                    die "Usage: install.sh [--local] [--guide-mode simple|advanced] [--remote-database <addresses>|off] [--setup-ssh] [--setup-backups] [--install-camera] [--install-manager] [--with-air] [--language <code>] [--rust]"
+                    die "Usage: install.sh [--local] [--guide-mode simple|advanced] [--remote-database <addresses>|off] [--setup-ssh] [--setup-backups] [--install-camera] [--install-manager] [--update-manager] [--with-air] [--language <code>] [--rust]"
                 fi
                 GUIDE_MODE_OPTION=$2
                 shift 2
@@ -5609,7 +5691,7 @@ main() {
                 REMOTE_DATABASE_OPTION=$2
                 shift 2
                 ;;
-            *) die "Unknown option: $1. Usage: install.sh [--local] [--guide-mode simple|advanced] [--remote-database <addresses>|off] [--setup-ssh] [--setup-backups] [--install-camera] [--install-manager] [--with-air] [--language <code>] [--rust]" ;;
+            *) die "Unknown option: $1. Usage: install.sh [--local] [--guide-mode simple|advanced] [--remote-database <addresses>|off] [--setup-ssh] [--setup-backups] [--install-camera] [--install-manager] [--update-manager] [--with-air] [--language <code>] [--rust]" ;;
         esac
     done
     if [ -n "${REMOTE_DATABASE_OPTION:-}" ] && [ -f "$STATE_FILE" ]; then
