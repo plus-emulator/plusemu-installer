@@ -4599,6 +4599,8 @@ HOTEL_FILES_PATH=$hotel/hotel-files
 FIGURE_XML_PATH=$hotel/emulator/Config/figuredata.xml
 CLIENT_PATH=$hotel/client
 CLIENT_UI_CONFIG=$hotel/client/configuration/ui-config.json
+EMULATOR_SERVICE=PlusEMU
+SERVICES=PlusEMU=Emulator
 ASSET_ROOTS="Catalogue images=$hotel/hotel-files/c_images/catalogue,Furniture=$hotel/hotel-files/c_images/hof_furni,Badges=$hotel/hotel-files/c_images/album1584,Clothing=$hotel/hotel-files/assets/figure"
 "@
     Push-Location $Dir
@@ -4660,6 +4662,16 @@ function Sync-ManagerR2 {
     Move-Item "$dir/r2.new" "$dir/r2.conf" -Force
 }
 
+# The Manager account may start and stop the emulator service, and no other service.
+function Grant-ManagerEmulatorControl {
+    $sid = ([Security.Principal.NTAccount]'NT SERVICE\PlusManager').Translate([Security.Principal.SecurityIdentifier]).Value
+    $sddl = (& sc.exe sdshow PlusEMU) -join ''
+    if ($sddl.Contains(";;;$sid)")) { return }
+    if ($sddl -notmatch '^D:[A-Z]*(\([^)]*\))+') { throw 'Could not read the permissions of the PlusEMU service.' }
+    $granted = $sddl.Insert($Matches[0].Length, "(A;;CCLCSWRPWPLORC;;;$sid)")
+    Run sc.exe sdset PlusEMU $granted
+}
+
 function Install-ManagerService($Url) {
     $dir = Join-Path $StateDir 'manager'
     $login = Join-Path $StateDir 'manager-login.txt'
@@ -4695,6 +4707,7 @@ function Install-ManagerService($Url) {
         if (-not $service) { Run sc.exe delete PlusManager }
         throw
     }
+    Grant-ManagerEmulatorControl
     Run icacls.exe $dir /grant:r "${identity}:(OI)(CI)RX" /Q
     Run icacls.exe "$dir\storage" /grant:r "${identity}:(OI)(CI)M" /Q
     foreach ($folder in 'hotel-files','client') {
