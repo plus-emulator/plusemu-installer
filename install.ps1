@@ -4525,12 +4525,46 @@ function Set-ManagerSite {
     if ((Get-Website -Name $site).state -ne 'Started') { Start-Website -Name $site }
 }
 
-function Test-ManagerLogin($Url) {
+# The login answers. With an address, curl asks that Cloudflare address and skips the name lookup.
+function Test-ManagerLogin($Url, $Address) {
     $options = @('-fsS', '--max-time', '8')
+    if ($Address) { $options += @('--resolve', "$(([uri]$Url).Host):443:$Address") }
     $page = Get-ProbeResult ($options + "$Url/login")
     if ($page.Code -ne 0 -or $page.Output -notlike '*Plus Manager*') { return $false }
     $redirect = Get-ProbeResult ($options + @('-o','NUL','-w','%{http_code} %{redirect_url}',"$Url/"))
     return $redirect.Code -eq 0 -and $redirect.Output -eq "302 $Url/login"
+}
+
+function Resolve-HotelAddress {
+    try {
+        $address = [Net.Dns]::GetHostAddresses($state.Domain) | Where-Object { $_.AddressFamily -eq 'InterNetwork' } | Select-Object -First 1
+        if ($address) { return $address.IPAddressToString }
+    } catch { }
+}
+
+# Waits up to a minute until Cloudflare serves the Manager. Says what Cloudflare answered if it does not.
+function Confirm-ManagerLogin($Url) {
+    if ($state.Local) {
+        if (Test-ManagerLogin $Url) { return }
+        throw "Cannot verify $Url/login. See $StateDir\manager\storage\logs."
+    }
+    # A server can remember for 30 minutes that a new name did not exist, so the hotel's own Cloudflare address is asked first.
+    $edge = Resolve-HotelAddress
+    $options = @('-s', '-o', 'NUL', '-w', '%{http_code}', '--max-time', '8')
+    if ($edge) {
+        $options += @('--resolve', "$(([uri]$Url).Host):443:$edge")
+        for ($i = 0; $i -lt 12; $i++) {
+            if (Test-ManagerLogin $Url $edge) {
+                if (-not (Test-ManagerLogin $Url)) { Say '  The new address can take up to 30 minutes to work on every network.' 'Yellow' }
+                return
+            }
+            Start-Sleep 5
+        }
+    }
+    if (Test-ManagerLogin $Url) { return }
+    $status = (Get-ProbeResult ($options + "$Url/login")).Output
+    if (-not $status) { $status = '000' }
+    throw "Cannot verify $Url/login. Cloudflare answered with HTTP $status (000 means no answer). Check the proxied manager A record, HTTPS and Cloudflare Full (strict), then retry."
 }
 
 function Initialize-Manager($Dir, $Url) {
@@ -4689,9 +4723,7 @@ function Install-Manager {
             }
             if ($script:CloudflareToken -and $script:CloudflareToken.Length) { Set-ManagerDns }
         }
-        if (-not (Test-ManagerLogin $url)) {
-            throw "Cannot verify $url/login. Check the proxied manager A record, HTTPS and Cloudflare Full (strict), then retry."
-        }
+        Confirm-ManagerLogin $url
         $script:ManagerLoginUrl = "$url/login"
         Ok "Plus Manager: $script:ManagerLoginUrl"
     } finally {
