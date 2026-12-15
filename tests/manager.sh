@@ -38,7 +38,13 @@ sql() {
         fi
     done
 }
-curl() { [[ $* == *127.0.0.1:8000/login* ]]; }
+manager_answers() { # like the real Manager in production: it serves only the host in its APP_URL
+    local served asked=127.0.0.1:8000
+    served=$(sed -n 's/^APP_URL=https\?:\/\///p' "$MANAGER_DIR/.env" | head -n 1)
+    if [[ $* =~ Host:\ ([^ ]+) ]]; then asked=${BASH_REMATCH[1]}; fi
+    [ "$asked" = "$served" ]
+}
+curl() { [[ $* == *127.0.0.1:8000/login* ]] && manager_answers "$@"; }
 manager_build() {
     echo build >>"$tmp/builds"
     mkdir -p "$1/storage/app"
@@ -149,7 +155,7 @@ select_manager
     curl() {
         case "$*" in
             *ipify.org*) echo 192.0.2.10 ;;
-            *127.0.0.1:8000/login*) return 0 ;;
+            *127.0.0.1:8000/login*) manager_answers "$@" ;;
             *https://manager.example.com/*)
                 if [ -e "$tmp/offline" ]; then
                     if [[ $* == *"-w %{http_code} "* ]]; then echo 530; fi
