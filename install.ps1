@@ -4570,7 +4570,7 @@ function Confirm-ManagerLogin($Url) {
 
 function Initialize-Manager($Dir, $Url) {
     $asset = 'plus-manager-windows-x86_64.zip'
-    $version = 'v0.10.0'
+    $version = 'v0.11.0'
     $zip = Join-Path $Dir $asset
     if (-not (Get-CheckedDownload "https://github.com/plus-emulator/plus-manager/releases/download/$version" $asset $zip -RequireHash)) {
         throw "Could not download Plus Manager $version."
@@ -4621,8 +4621,13 @@ GRANT SELECT, INSERT, UPDATE (page_id, position), DELETE ON plus.catalog_page_of
 GRANT SELECT, INSERT ON plus.catalog_offer_products TO $account;
 GRANT SELECT, INSERT, UPDATE (image), DELETE ON plus.catalog_page_images TO $account;
 GRANT SELECT ON plus.catalog_page_texts TO $account;
-GRANT SELECT (id, slug, name, weight) ON plus.roles TO $account;
-GRANT SELECT (role_id, permission_key) ON plus.role_permissions TO $account;
+GRANT SELECT, INSERT, UPDATE (name, description, weight, security_level, badge_code, is_staff, is_hidden), DELETE ON plus.roles TO $account;
+GRANT SELECT, INSERT, DELETE ON plus.role_permissions TO $account;
+GRANT SELECT, INSERT, UPDATE (value), DELETE ON plus.role_limits TO $account;
+GRANT SELECT ON plus.acl_permissions TO $account;
+GRANT SELECT (role_id) ON plus.user_roles TO $account;
+GRANT SELECT (required_permission) ON plus.navigator_categories TO $account;
+GRANT SELECT (required_permission) ON plus.room_models TO $account;
 GRANT SELECT, UPDATE ON plus.server_settings TO $account;
 "@
     $maria = Get-MariaDb

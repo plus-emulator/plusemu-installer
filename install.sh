@@ -1620,6 +1620,13 @@ GRANT SELECT, INSERT, UPDATE ON plus.catalog_offers TO '$db_user'@'127.0.0.1';
 GRANT SELECT, INSERT ON plus.catalog_page_offers TO '$db_user'@'127.0.0.1';
 GRANT SELECT, INSERT ON plus.catalog_offer_products TO '$db_user'@'127.0.0.1';
 GRANT SELECT, UPDATE ON plus.server_settings TO '$db_user'@'127.0.0.1';
+GRANT SELECT, INSERT, UPDATE (name, description, weight, security_level, badge_code, is_staff, is_hidden), DELETE ON plus.roles TO '$db_user'@'127.0.0.1';
+GRANT SELECT, INSERT, DELETE ON plus.role_permissions TO '$db_user'@'127.0.0.1';
+GRANT SELECT, INSERT, UPDATE (value), DELETE ON plus.role_limits TO '$db_user'@'127.0.0.1';
+GRANT SELECT ON plus.acl_permissions TO '$db_user'@'127.0.0.1';
+GRANT SELECT (role_id) ON plus.user_roles TO '$db_user'@'127.0.0.1';
+GRANT SELECT (required_permission) ON plus.navigator_categories TO '$db_user'@'127.0.0.1';
+GRANT SELECT (required_permission) ON plus.room_models TO '$db_user'@'127.0.0.1';
 EOF
     mv -T "$credentials" "$MANAGER_CREDENTIALS"
     mv -T "$stage" "$MANAGER_DIR"
