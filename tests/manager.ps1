@@ -97,6 +97,7 @@ try {
     $shown = Confirm-ManagerLogin 'https://manager.example.com' *>&1 | Out-String
     Assert ($notReady -eq 0 -and $waits -eq 2) 'Did not wait for Cloudflare to serve the new record'
     Assert ($shown -like '*30 minutes*') 'Missing the note about slow DNS'
+    Assert (([regex]::Matches($shown, 'Waiting for Cloudflare')).Count -eq 1) 'Must say one time that it waits for Cloudflare'
     $script:staleDns = $false
     $shown = Confirm-ManagerLogin 'https://manager.example.com' *>&1 | Out-String
     Assert ($shown -notlike '*30 minutes*') 'Warned about slow DNS although the server resolved the name'

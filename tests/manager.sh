@@ -251,6 +251,10 @@ select_manager
         echo 'Manager did not say that the new name needs time on other networks' >&4
         exit 1
     fi
+    if [ "$(grep -c 'Waiting for Cloudflare' "$tmp/terminal")" != 1 ]; then
+        echo 'Manager must say one time that it waits for Cloudflare' >&4
+        exit 1
+    fi
     unlink "$tmp/stale-dns"
     (PLUSEMU_CLOUDFLARE_TOKEN=hidden-token main --install-manager)
     cmp "$tmp/public-env" "$env_file"
