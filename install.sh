@@ -1680,17 +1680,18 @@ manager_login() { # manager_login [address]: the public login answers, asked at 
 }
 
 manager_public() { # waits up to a minute until Cloudflare serves the Manager; says what Cloudflare answered if it does not
-    local host=manager.$DOMAIN edge status
+    local host=manager.$DOMAIN edge status attempt
     local -a at=()
     # A server can remember for 30 minutes that a new name did not exist, so the hotel's own Cloudflare address is asked first.
     edge=$(getent ahostsv4 "$DOMAIN" | awk 'NR == 1 {print $1}') || true
     if [ -n "$edge" ]; then
         at=(--resolve "$host:443:$edge")
-        for _ in {1..12}; do
+        for attempt in {1..12}; do
             if manager_login "$edge"; then
                 manager_login || say "  The new address can take up to 30 minutes to work on every network."
                 return 0
             fi
+            if [ "$attempt" = 1 ]; then say "  Waiting for Cloudflare to serve $host. This can take a minute."; fi
             sleep 5
         done
     fi

@@ -4558,6 +4558,7 @@ function Confirm-ManagerLogin($Url) {
                 if (-not (Test-ManagerLogin $Url)) { Say '  The new address can take up to 30 minutes to work on every network.' 'Yellow' }
                 return
             }
+            if ($i -eq 0) { Say "  Waiting for Cloudflare to serve $(([uri]$Url).Host). This can take a minute." }
             Start-Sleep 5
         }
     }
