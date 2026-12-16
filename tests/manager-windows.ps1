@@ -31,6 +31,7 @@ New-Item -ItemType Directory -Path "$HotelRoot/client","$HotelRoot/hotel-files",
 New-Item -ItemType File -Path "$HotelRoot/emulator/Plus Emulator.exe" | Out-Null
 Download 'https://github.com/mtkennerly/shawl/releases/download/v1.9.0/shawl-v1.9.0-win64.zip' "$Downloads/shawl.zip"
 Expand-Archive "$Downloads/shawl.zip" "$HotelRoot/emulator/service"
+New-Service -Name PlusEMU -BinaryPathName "`"$env:windir\System32\cmd.exe`" /c exit 0" -StartupType Manual | Out-Null
 
 $cert = New-SelfSignedCertificate -DnsName 'hotel.test','*.hotel.test' -CertStoreLocation Cert:\LocalMachine\My
 Export-Certificate -Cert $cert -FilePath "$Downloads/hotel.cer" | Out-Null
@@ -64,6 +65,24 @@ try {
     if ((Install-Again) -like '*30 minutes*') { throw 'A name that resolves needs no notice.' }
 
     if ((Get-FileHash "$StateDir/manager-login.txt").Hash -ne $first) { throw 'Credentials changed.' }
+    $sid = ([Security.Principal.NTAccount]'NT SERVICE\PlusManager').Translate([Security.Principal.SecurityIdentifier]).Value
+    foreach ($name in 'PlusEMU', 'W3SVC', 'MariaDB') {
+        $sddl = (& sc.exe sdshow $name) -join ''
+        if (([regex]::Matches($sddl, [regex]::Escape("(A;;CCLCSWRPWPLORC;;;$sid)"))).Count -ne 1) {
+            throw "PlusManager cannot query, start and stop ${name}: $sddl"
+        }
+    }
+    $config = Get-Content "$StateDir/manager/.env" -Raw
+    if ($config -notmatch '(?m)^BROWSER_DATABASE_URL=mysql://(plus_browser):([^@\s]+)@127\.0\.0\.1:3306/plus\r?$') {
+        throw 'The Manager settings have no database browser account.'
+    }
+    $env:MYSQL_PWD = $Matches[2]
+    $ErrorActionPreference = 'Continue'
+    $rows = & (Get-MariaDb) --protocol=TCP -h 127.0.0.1 -P 3306 -u $Matches[1] --skip-ssl -N -e 'SELECT 1 FROM plus.users LIMIT 1; SELECT COUNT(*) FROM plus_manager_guard.row_tables;' 2>&1
+    $code = $LASTEXITCODE
+    $ErrorActionPreference = 'Stop'
+    Remove-Item Env:MYSQL_PWD
+    if ($code) { throw "The database browser account cannot read the hotel: $rows" }
     if ((Get-CimInstance Win32_Service -Filter "Name='PlusManager'").StartName -ne 'NT SERVICE\PlusManager') { throw 'Wrong service identity.' }
     if (-not (Test-ManagerLogin 'https://manager.hotel.test')) { throw 'Login or redirect failed.' }
     $asset = Get-ProbeResult @('-fsS','https://manager.hotel.test/manager.svg')
