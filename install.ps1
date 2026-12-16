@@ -23,6 +23,7 @@
 #   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/plus-emulator/plusemu-installer/main/install.ps1))) -Update
 # -WithAssets is accepted for older instructions and ignored: the hotel files are always part of an update.
 # To add Plus Manager later: plusemu-update -InstallManager
+# Update Plus Manager to its newest release: plusemu-update -UpdateManager
 # PLUSEMU_MANAGER=1 installs it during hotel setup. Use 0 to skip it.
 # Choose local or Cloudflare R2 backups on an installed hotel: plusemu-update -SetupBackups
 # Set up the camera on a hotel that is already installed: plusemu-update -InstallCamera
@@ -36,7 +37,7 @@
 # -Rust (or PLUSEMU_BACKEND=rust) makes the website with Atom Nuxt and atom-rust instead of Atom CMS. Atom CMS stays
 # for housekeeping only. Switch an installed hotel with: plusemu-update -Rust. There is no way back to PHP.
 
-param([string]$GuideMode, [switch]$Local, [switch]$Update, [switch]$Check, [switch]$Yes, [switch]$Rollback, [switch]$Assets, [switch]$WithAssets, [switch]$InstallManager, [switch]$InstallCamera, [switch]$WithAir, [string]$Language, [switch]$Themes, [switch]$Rust, [switch]$SetupBackups)
+param([string]$GuideMode, [switch]$Local, [switch]$Update, [switch]$Check, [switch]$Yes, [switch]$Rollback, [switch]$Assets, [switch]$WithAssets, [switch]$InstallManager, [switch]$UpdateManager, [switch]$InstallCamera, [switch]$WithAir, [string]$Language, [switch]$Themes, [switch]$Rust, [switch]$SetupBackups)
 
 function Get-Setting($Name, $Default) {
     $value = [Environment]::GetEnvironmentVariable($Name)
@@ -58,6 +59,7 @@ $InstallerRepo   = Get-Setting 'INSTALLER_REPO' 'plus-emulator/plusemu-installer
 $InstallerRef    = Get-Setting 'INSTALLER_REF' 'main'
 $AssetPackUrl    = Get-Setting 'ASSET_PACK_URL' 'https://github.com/plus-emulator/plusemu-installer/releases/download/hotel-files/hotel-files.tar.gz'
 $EmulatorRepo    = 'plus-emulator/PlusEMU'
+$ManagerRepo     = 'plus-emulator/plus-manager'
 $ClientRepo      = 'plus-emulator/Volt'
 $AtomRustRepo    = 'atom-projects/atom-rust'
 $AtomNuxtRepo    = 'atom-projects/atom-nuxt'
@@ -115,6 +117,85 @@ $ProgressPreference = 'SilentlyContinue'   # Invoke-WebRequest is very slow with
 
 # ---------------------------------------------------------------- output
 
+# While a step runs, a line under it shows a spinner and the time the step takes, so a long step never looks frozen.
+# It runs only in a console window, and pauses for questions and download progress bars.
+$script:Activity = $null
+
+# Starts the line, or shows it again, counting from now. Prompts use -IfStarted so that questions before the first step stay plain.
+function Resume-Activity([switch]$IfStarted) {
+    if (-not $script:Activity) {
+        if ($IfStarted) { return }
+        try { if ($Host.Name -ne 'ConsoleHost' -or [Console]::IsOutputRedirected) { return } } catch { return }
+        $shared = [hashtable]::Synchronized(@{ Start = [DateTime]::UtcNow; Paused = $false; Running = $true; Drawn = $false; LineOpen = $false; Lock = New-Object Object })
+        $shell = [powershell]::Create()
+        $null = $shell.AddScript({
+            param($shared)
+            $frames = '|', '/', '-', '\'
+            $i = 0
+            while ($shared.Running) {
+                [Threading.Monitor]::Enter($shared.Lock)
+                try {
+                    # Never draw inside a line that the installer is still writing.
+                    if (-not $shared.Paused -and -not $shared.LineOpen) {
+                        $elapsed = [DateTime]::UtcNow - $shared.Start
+                        $hint = if ($elapsed.TotalSeconds -ge 60) { ' Still working. This step can take a few minutes.' } else { '' }
+                        $text = '      {0} {1}m {2:00}s{3}' -f $frames[$i % 4], [int][Math]::Floor($elapsed.TotalMinutes), $elapsed.Seconds, $hint
+                        $width = [Math]::Max(20, [Math]::Min(78, [Console]::BufferWidth - 1))
+                        [Console]::Write("`r" + $text.PadRight($width).Substring(0, $width))
+                        $shared.Drawn = $true
+                    }
+                } catch {
+                } finally { [Threading.Monitor]::Exit($shared.Lock) }
+                $i++
+                Start-Sleep -Milliseconds 200
+            }
+        }).AddArgument($shared)
+        $script:Activity = @{ Shared = $shared; Shell = $shell; Handle = $shell.BeginInvoke() }
+    }
+    $script:Activity.Shared.Start = [DateTime]::UtcNow
+    $script:Activity.Shared.Paused = $false
+}
+
+# Removes the line. The caller holds the lock.
+function Hide-ActivityLine($Shared) {
+    if (-not $Shared.Drawn) { return }
+    $width = [Math]::Max(20, [Math]::Min(78, [Console]::BufferWidth - 1))
+    [Console]::Write("`r" + (' ' * $width) + "`r")
+    $Shared.Drawn = $false
+}
+
+function Suspend-Activity {
+    if (-not $script:Activity) { return }
+    $shared = $script:Activity.Shared
+    [Threading.Monitor]::Enter($shared.Lock)
+    try {
+        $shared.Paused = $true
+        Hide-ActivityLine $shared
+    } finally { [Threading.Monitor]::Exit($shared.Lock) }
+}
+
+function Stop-Activity {
+    if (-not $script:Activity) { return }
+    $activity = $script:Activity
+    $script:Activity = $null
+    $activity.Shared.Running = $false
+    $null = $activity.Handle.AsyncWaitHandle.WaitOne(2000)
+    Hide-ActivityLine $activity.Shared
+    $activity.Shell.Dispose()
+}
+
+# Every message first removes the live line, so the two never mix.
+function Write-Host {
+    $activity = $script:Activity
+    if (-not $activity) { Microsoft.PowerShell.Utility\Write-Host @args; return }
+    [Threading.Monitor]::Enter($activity.Shared.Lock)
+    try {
+        Hide-ActivityLine $activity.Shared
+        Microsoft.PowerShell.Utility\Write-Host @args
+        $activity.Shared.LineOpen = $args -contains '-NoNewline'
+    } finally { [Threading.Monitor]::Exit($activity.Shared.Lock) }
+}
+
 function Write-Log($Text) { Add-Content -Path $script:Log -Value $Text -Encoding UTF8 }
 function Say($Text, $Color = 'Gray') { Write-Host $Text -ForegroundColor $Color; Write-Log $Text }
 function Step($Text) {
@@ -123,6 +204,7 @@ function Step($Text) {
     Write-Host "[$script:Step/$script:TotalSteps] " -ForegroundColor Cyan -NoNewline
     Write-Host $Text -ForegroundColor White
     Write-Log "`n[$script:Step/$script:TotalSteps] $Text"
+    Resume-Activity
 }
 function Ok($Text) { Say "      + $Text" 'Green' }
 
@@ -133,7 +215,8 @@ function Ask($Question, $Default) {
     }
     $prompt = "  $Question"
     if ($Default) { $prompt += " [$Default]" }
-    $answer = Read-Host $prompt
+    Suspend-Activity
+    try { $answer = Read-Host $prompt } finally { Resume-Activity -IfStarted }
     if ($answer) { return $answer.Trim() } else { return $Default }
 }
 
@@ -171,8 +254,15 @@ function Invoke-Tar([string[]]$Arguments) {
     return $code
 }
 
+# Runs curl.exe for a download. In a console window it shows curl's progress bar instead of the live line.
+function Invoke-Download([string[]]$Arguments) {
+    if (-not $script:Activity) { return Invoke-Curl (@('-fsSL') + $Arguments) }
+    Suspend-Activity
+    try { return Invoke-Curl (@('-fL', '--progress-bar') + $Arguments) } finally { Resume-Activity -IfStarted }
+}
+
 function Download($Url, $File) {
-    if ((Invoke-Curl @('-fsSL', '--retry', '3', '-o', $File, $Url)).Code -ne 0) { throw "Download failed: $Url" }
+    if ((Invoke-Download @('--retry', '3', '-o', $File, $Url)).Code -ne 0) { throw "Download failed: $Url" }
 }
 
 function Install-Msi($File, [string[]]$Properties = @()) {
@@ -331,9 +421,7 @@ function Get-PublishedHash($SumsFile, $Asset) {
 # Downloads $Base/$Asset and checks it against the SHA256SUMS next to it, when there is one.
 # Returns $false when the asset is not there, and stops on a wrong checksum.
 function Get-CheckedDownload($Base, $Asset, $File, [switch]$RequireHash) {
-    $options = @('-fsSL', '--retry', '3')
-    if ($Asset -eq (Get-PackLocation).Name) { $options = @('-fL', '--retry', '3', '--progress-bar') }
-    if ((Invoke-Curl ($options + @('-o', $File, "$Base/$Asset"))).Code -ne 0) { return $false }
+    if ((Invoke-Download @('--retry', '3', '-o', $File, "$Base/$Asset")).Code -ne 0) { return $false }
     $sums = "$File.sums"
     $status = (Invoke-Curl @('-sSL', '--retry', '3', '-o', $sums, '-w', '%{http_code}', "$Base/SHA256SUMS")).Output
     $expected = $null
@@ -551,7 +639,10 @@ function Select-ClientThemes($Dir) {
         Say '  Client themes change how the game windows look. Players pick one in the client settings.' 'White'
         Say '  Standard is the built-in look. At least one look must stay on.'
         Say '  Every update replaces the folders of these themes. To change a theme, copy its folder to a new name.'
-        if (Test-ChecklistConsole) { $picked = Read-ClientThemeChecklist $Dir $ids } else { $picked = Read-ClientThemeNumbers $Dir $ids }
+        if (Test-ChecklistConsole) {
+            Suspend-Activity
+            try { $picked = Read-ClientThemeChecklist $Dir $ids } finally { Resume-Activity -IfStarted }
+        } else { $picked = Read-ClientThemeNumbers $Dir $ids }
     }
     Set-ClientThemesOff $ids $picked
     Ok "Client looks: $(@($picked | ForEach-Object { Get-ClientThemeName (Join-Path $Dir $_) }) -join ', ')"
@@ -650,6 +741,7 @@ function Write-UpdateCommand {
 # Switch the hotel's language: plusemu-update -Language <code>
 # Choose the client themes: plusemu-update -Themes
 # Add Plus Manager: plusemu-update -InstallManager
+# Update Plus Manager: plusemu-update -UpdateManager
 # Choose local or Cloudflare R2 backups: plusemu-update -SetupBackups
 # Switch the website to Atom Nuxt and atom-rust: plusemu-update -Rust
 # When this file is missing, run the update once from the installer itself (Administrator PowerShell):
@@ -707,7 +799,9 @@ function Select-DiscordWebhook($Saved, [bool]$Asked) {
     $unattended = (Get-Setting 'PLUSEMU_YES' '0') -eq '1'
     while ($true) {
         if (-not $url -and -not $unattended) {
-            $url = "$(Read-Host '  Discord webhook URL for alerts when something is wrong with your hotel (optional, press Enter to skip)')" -replace '\s', ''
+            Suspend-Activity
+            try { $url = "$(Read-Host '  Discord webhook URL for alerts when something is wrong with your hotel (optional, press Enter to skip)')" -replace '\s', '' }
+            finally { Resume-Activity -IfStarted }
         }
         if (-not $url -or (Test-DiscordWebhook $url)) { return "$url" }
         Write-Host '  That is not a Discord webhook URL. It starts with https://discord.com/api/webhooks/' -ForegroundColor Yellow
@@ -3519,7 +3613,10 @@ function Invoke-CloudflareSetup {
 }
 
 # A hidden answer from the console, as a SecureString.
-function Read-Secret($Question) { return Read-Host "  $Question" -AsSecureString }
+function Read-Secret($Question) {
+    Suspend-Activity
+    try { return Read-Host "  $Question" -AsSecureString } finally { Resume-Activity -IfStarted }
+}
 
 function Connect-Cloudflare([switch]$OfferR2, $Token = (Read-SetupToken)) {
     Step 'Connecting your hotel to Cloudflare'
@@ -4123,6 +4220,7 @@ function Update-Hotel([switch]$Check) {
         if ($updateNuxt) { Say "  Atom Nuxt:          $($installed.AtomNuxt) -> $latestNuxt" }
         else { Say "  Atom Nuxt:          $($installed.AtomNuxt) (up to date)" }
     }
+    Show-ManagerUpdate
     if (-not $updateEmulator -and -not $updateClient -and -not $updateAssets -and -not $updateRust -and -not $updateNuxt) {
         Say ''
         if (-not $Check) {
@@ -4568,21 +4666,77 @@ function Confirm-ManagerLogin($Url) {
     throw "Cannot verify $Url/login. Cloudflare answered with HTTP $status (000 means no answer). Check the proxied manager A record, HTTPS and Cloudflare Full (strict), then retry."
 }
 
-function Initialize-Manager($Dir, $Url) {
+# The tag of the newest Plus Manager release, or $null when it cannot be read.
+function Get-LatestManager {
+    $tag = Get-ReleaseVersion $ManagerRepo
+    if ($tag -match '^v\d+\.\d+\.\d+$') { return $tag }
+    return $null
+}
+
+# The Plus Manager tag the installer put in $Dir. Empty for installs that did not save it.
+function Get-ManagerVersion($Dir) {
+    $file = Join-Path $Dir '.plusemu-installer'
+    if (-not (Test-Path $file)) { return '' }
+    $version = "$(Get-Content $file -Raw)".Trim()
+    if ($version -match '^v\d+\.\d+\.\d+$') { return $version }
+    return ''
+}
+
+# Downloads the Windows package of that release, with a progress bar, and unpacks it into $Dir.
+function Expand-ManagerPackage($Version, $Dir) {
     $asset = 'plus-manager-windows-x86_64.zip'
-    $version = 'v0.11.0'
     $zip = Join-Path $Dir $asset
-    if (-not (Get-CheckedDownload "https://github.com/plus-emulator/plus-manager/releases/download/$version" $asset $zip -RequireHash)) {
-        throw "Could not download Plus Manager $version."
+    Say "      Downloading Plus Manager $Version."
+    if (-not (Get-CheckedDownload "https://github.com/$ManagerRepo/releases/download/$Version" $asset $zip -RequireHash)) {
+        throw "Could not download Plus Manager $Version. Nothing was changed. Try again later."
     }
     Expand-Archive -Path $zip -DestinationPath $Dir -Force
     Remove-Item $zip
+}
+
+# The hotel paths Manager reads. An update adds the ones an older install lacks.
+function Get-ManagerSettings {
+    $hotel = $HotelRoot.Replace('\','/')
+    return @(
+        "HOTEL_FILES_PATH=$hotel/hotel-files"
+        "FIGURE_XML_PATH=$hotel/emulator/Config/figuredata.xml"
+        "CLIENT_PATH=$hotel/client"
+        "CLIENT_UI_CONFIG=$hotel/client/configuration/ui-config.json"
+        "ASSET_ROOTS=`"Catalogue images=$hotel/hotel-files/c_images/catalogue,Furniture=$hotel/hotel-files/c_images/hof_furni,Badges=$hotel/hotel-files/c_images/album1584,Clothing=$hotel/hotel-files/assets/figure`""
+    )
+}
+
+# The hotel tables Manager may use. Granting again is safe.
+function Get-ManagerGrants($Account) {
+    return @"
+GRANT SELECT, INSERT, UPDATE ON plus.furniture TO $Account;
+GRANT SELECT, INSERT, UPDATE, DELETE ON plus.catalog_pages TO $Account;
+GRANT SELECT, INSERT, UPDATE ON plus.catalog_offers TO $Account;
+GRANT SELECT, INSERT, UPDATE (page_id, position), DELETE ON plus.catalog_page_offers TO $Account;
+GRANT SELECT, INSERT ON plus.catalog_offer_products TO $Account;
+GRANT SELECT, INSERT, UPDATE (image), DELETE ON plus.catalog_page_images TO $Account;
+GRANT SELECT ON plus.catalog_page_texts TO $Account;
+GRANT SELECT, INSERT, UPDATE (name, description, weight, security_level, badge_code, is_staff, is_hidden), DELETE ON plus.roles TO $Account;
+GRANT SELECT, INSERT, DELETE ON plus.role_permissions TO $Account;
+GRANT SELECT, INSERT, UPDATE (value), DELETE ON plus.role_limits TO $Account;
+GRANT SELECT ON plus.acl_permissions TO $Account;
+GRANT SELECT (role_id) ON plus.user_roles TO $Account;
+GRANT SELECT (required_permission) ON plus.navigator_categories TO $Account;
+GRANT SELECT (required_permission) ON plus.room_models TO $Account;
+GRANT SELECT, UPDATE ON plus.server_settings TO $Account;
+"@
+}
+
+function Initialize-Manager($Dir, $Url) {
+    $version = Get-LatestManager
+    if (-not $version) { throw 'Could not find the latest Plus Manager release. Check the internet connection and try again.' }
+    Expand-ManagerPackage $version $Dir
     New-Item -ItemType Directory -Force -Path "$Dir/storage/app","$Dir/storage/logs" | Out-Null
     Copy-Item "$HotelRoot/emulator/service/shawl.exe" $Dir
     $user = 'manager_' + (New-Secret 12)
     $password = New-Secret 40
-    $hotel = $HotelRoot.Replace('\','/')
     $proxy = if (-not $state.Local) { '127.0.0.1' }
+    $settings = (Get-ManagerSettings) -join "`n"
     Write-Utf8 "$Dir/.env" @"
 APP_NAME="Plus Manager"
 APP_ENV=production
@@ -4595,11 +4749,7 @@ SESSION_DRIVER=database
 DB_CONNECTION=sqlite
 DATABASE_URL=sqlite://storage/app/manager.sqlite?mode=rwc&journal_mode=wal
 HOTEL_DATABASE_URL=mysql://${user}:$password@127.0.0.1:3306/plus
-HOTEL_FILES_PATH=$hotel/hotel-files
-FIGURE_XML_PATH=$hotel/emulator/Config/figuredata.xml
-CLIENT_PATH=$hotel/client
-CLIENT_UI_CONFIG=$hotel/client/configuration/ui-config.json
-ASSET_ROOTS="Catalogue images=$hotel/hotel-files/c_images/catalogue,Furniture=$hotel/hotel-files/c_images/hof_furni,Badges=$hotel/hotel-files/c_images/album1584,Clothing=$hotel/hotel-files/assets/figure"
+$settings
 "@
     Push-Location $Dir
     try {
@@ -4612,24 +4762,7 @@ ASSET_ROOTS="Catalogue images=$hotel/hotel-files/c_images/catalogue,Furniture=$h
     } finally { Pop-Location }
 
     $account = "'$user'@'127.0.0.1'"
-    $grants = @"
-CREATE USER $account IDENTIFIED BY '$password';
-GRANT SELECT, INSERT, UPDATE ON plus.furniture TO $account;
-GRANT SELECT, INSERT, UPDATE, DELETE ON plus.catalog_pages TO $account;
-GRANT SELECT, INSERT, UPDATE ON plus.catalog_offers TO $account;
-GRANT SELECT, INSERT, UPDATE (page_id, position), DELETE ON plus.catalog_page_offers TO $account;
-GRANT SELECT, INSERT ON plus.catalog_offer_products TO $account;
-GRANT SELECT, INSERT, UPDATE (image), DELETE ON plus.catalog_page_images TO $account;
-GRANT SELECT ON plus.catalog_page_texts TO $account;
-GRANT SELECT, INSERT, UPDATE (name, description, weight, security_level, badge_code, is_staff, is_hidden), DELETE ON plus.roles TO $account;
-GRANT SELECT, INSERT, DELETE ON plus.role_permissions TO $account;
-GRANT SELECT, INSERT, UPDATE (value), DELETE ON plus.role_limits TO $account;
-GRANT SELECT ON plus.acl_permissions TO $account;
-GRANT SELECT (role_id) ON plus.user_roles TO $account;
-GRANT SELECT (required_permission) ON plus.navigator_categories TO $account;
-GRANT SELECT (required_permission) ON plus.room_models TO $account;
-GRANT SELECT, UPDATE ON plus.server_settings TO $account;
-"@
+    $grants = "CREATE USER $account IDENTIFIED BY '$password';`n" + (Get-ManagerGrants $account)
     $maria = Get-MariaDb
     $env:MYSQL_PWD = $state.DbRootPassword
     try {
@@ -4689,18 +4822,26 @@ function Install-ManagerService($Url) {
     if (-not $service) {
         Run $shawl add --name PlusManager --cwd $dir --log-dir "$dir\storage\logs" '--' "$dir\plus-manager.exe" serve --host 127.0.0.1 --port 8000
     }
-    $identity = 'NT SERVICE\PlusManager'
-    try { Run sc.exe config PlusManager obj= $identity start= auto depend= MariaDB }
+    try { Run sc.exe config PlusManager obj= 'NT SERVICE\PlusManager' start= auto depend= MariaDB }
     catch {
         if (-not $service) { Run sc.exe delete PlusManager }
         throw
     }
-    Run icacls.exe $dir /grant:r "${identity}:(OI)(CI)RX" /Q
-    Run icacls.exe "$dir\storage" /grant:r "${identity}:(OI)(CI)M" /Q
+    Grant-ManagerAccess $dir
+    Sync-ManagerR2
+    Start-Manager $dir
+}
+
+function Grant-ManagerAccess($Dir) {
+    $identity = 'NT SERVICE\PlusManager'
+    Run icacls.exe $Dir /grant:r "${identity}:(OI)(CI)RX" /Q
+    Run icacls.exe "$Dir\storage" /grant:r "${identity}:(OI)(CI)M" /Q
     foreach ($folder in 'hotel-files','client') {
         Run icacls.exe (Join-Path $HotelRoot $folder) /grant:r "${identity}:(OI)(CI)RX" /Q
     }
-    Sync-ManagerR2
+}
+
+function Start-Manager($Dir) {
     Start-Service PlusManager
     for ($i = 0; $i -lt 30; $i++) {
         if (Test-PortAnswers 8000) { break }
@@ -4708,9 +4849,138 @@ function Install-ManagerService($Url) {
     }
     $listener = Get-NetTCPConnection -State Listen -LocalPort 8000 -ErrorAction SilentlyContinue
     if (@($listener).Count -ne 1 -or $listener.LocalAddress -ne '127.0.0.1' -or
-        (Get-Process -Id $listener.OwningProcess).Path -ne "$dir\plus-manager.exe") {
-        throw "Manager did not start on 127.0.0.1:8000. See $dir\storage\logs."
+        (Get-Process -Id $listener.OwningProcess).Path -ne "$Dir\plus-manager.exe") {
+        throw "Manager did not start on 127.0.0.1:8000. See $Dir\storage\logs."
     }
+}
+
+function Stop-Manager($Dir) {
+    Stop-Service PlusManager
+    for ($i = 0; $i -lt 30; $i++) {
+        if (-not (Get-Process plus-manager -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq "$Dir\plus-manager.exe" })) { return }
+        Start-Sleep 1
+    }
+    throw 'Plus Manager did not stop. Nothing was changed.'
+}
+
+# Puts in the new version and brings the old one back if anything fails.
+function Update-ManagerFiles($Current, $Latest) {
+    $dir = Join-Path $StateDir 'manager'
+    $previous = "$dir.previous"
+    $stage = Join-Path $StateDir "manager-$([guid]::NewGuid())"
+    $stopped = $false
+    $swapped = $false
+    New-Item -ItemType Directory -Path $stage | Out-Null
+    try {
+        Step "Downloading Plus Manager $Latest"
+        Expand-ManagerPackage $Latest $stage
+        Ok "Downloaded Plus Manager $Latest."
+
+        Step "Installing Plus Manager $Latest"
+        Say '      Plus Manager is offline for a moment. The hotel keeps running.'
+        if (Test-Path $previous) { Remove-Item $previous -Recurse -Force }
+        $stopped = $true
+        Stop-Manager $dir
+        Copy-Item $dir $previous -Recurse -Force
+        $swapped = $true
+        foreach ($item in Get-ChildItem $stage -Force | Where-Object { $_.Name -ne 'storage' }) {
+            $target = Join-Path $dir $item.Name
+            if (Test-Path $target) { Remove-Item $target -Recurse -Force }
+            Move-Item $item.FullName $target
+        }
+        New-Item -ItemType Directory -Force -Path "$dir/storage/app","$dir/storage/logs" | Out-Null
+        $config = Get-Content "$dir/.env" -Raw
+        $missing = @(Get-ManagerSettings | Where-Object { $config -notmatch "(?m)^$([regex]::Escape($_.Split('=')[0]))=" })
+        if ($missing.Count) { Write-Utf8 "$dir/.env" ($config.TrimEnd() + "`n" + ($missing -join "`n") + "`n") }
+        Ok 'Kept your settings, accounts and uploads.'
+        Say '      Updating the Manager database.'
+        Push-Location $dir
+        try { Run "$dir\plus-manager.exe" migrate --force }
+        finally { Pop-Location }
+        if ($config -match '(?m)^HOTEL_DATABASE_URL=mysql://(manager_[A-Za-z0-9]+):') {
+            $null = Sql (Get-ManagerGrants "'$($Matches[1])'@'127.0.0.1'")
+        }
+        Write-Utf8 "$dir/.plusemu-installer" $Latest
+        Grant-ManagerAccess $dir
+        Ok 'Updated the Manager database and hotel access.'
+
+        Step "Starting Plus Manager $Latest"
+        Start-Manager $dir
+        Ok "Plus Manager $Latest is running."
+        Remove-Item $previous -Recurse -Force
+    } catch {
+        $failure = $_
+        if ($stopped) {
+            Say ''
+            Say "  Putting back Plus Manager $(if ($Current) { $Current } else { 'as it was' })." 'Yellow'
+            try {
+                Stop-Service PlusManager -ErrorAction SilentlyContinue
+                if ($swapped) {
+                    Remove-Item $dir -Recurse -Force
+                    Move-Item $previous $dir
+                    Grant-ManagerAccess $dir
+                }
+                Start-Manager $dir
+                Say '  Plus Manager runs as before. Your accounts and settings are unchanged.' 'Green'
+            } catch {
+                Say "  The old Plus Manager did not start: $_ A copy of the old files may be in $previous." 'Red'
+            }
+        }
+        throw $failure
+    } finally {
+        if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+    }
+}
+
+function Invoke-UpdateManager {
+    Assert-Administrator
+    if (-not (Test-Path $StateFile) -or -not (Test-Path "$HotelRoot/emulator/Plus Emulator.exe")) {
+        throw 'No hotel from the PlusEMU installer was found. Install one first.'
+    }
+    try { $lock = [IO.File]::Open($LockFile, 'OpenOrCreate', 'ReadWrite', 'None') }
+    catch { throw 'An update or a backup is running. Try again in a few minutes.' }
+    try {
+        $script:Log = $UpdateLog
+        $script:state = Get-Content $StateFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        $dir = Join-Path $StateDir 'manager'
+        $script:TotalSteps = 4
+        $script:Step = 0
+        Step 'Checking for a new Plus Manager'
+        if (-not (Test-Path $dir)) { throw 'Plus Manager is not installed on this server. Add it with: plusemu-update -InstallManager' }
+        foreach ($file in '.plusemu-installer','.env','plus-manager.exe','shawl.exe') {
+            if (-not (Test-Path "$dir/$file" -PathType Leaf)) { throw "Check $dir. Missing $file. Nothing was changed." }
+        }
+        if (-not (Get-CimInstance Win32_Service -Filter "Name='PlusManager'")) {
+            throw 'The Plus Manager setup did not finish. Finish it with: plusemu-update -InstallManager'
+        }
+        $current = Get-ManagerVersion $dir
+        $latest = Get-LatestManager
+        if (-not $latest) { throw 'Could not find the newest Plus Manager release. Check the internet connection and try again.' }
+        $url = if ((Get-Content "$dir/.env" -Raw) -match '(?m)^APP_URL="?([^"\r\n]+)') { "$($Matches[1])/login" } else { 'http://127.0.0.1:8000/login' }
+        if ($current -eq $latest) {
+            Say ''
+            Say "Plus Manager $current is already the newest version. Nothing was changed." 'Green'
+            Say "  Sign in at $url"
+            return
+        }
+        Ok "New version found: $(if ($current) { $current } else { 'your version' }) -> $latest"
+        Update-ManagerFiles $current $latest
+        Say ''
+        Say "Plus Manager is updated to $latest." 'Green'
+        Say "  Sign in at $url"
+        Say '  Next time, update it with: plusemu-update -UpdateManager'
+    } finally { $lock.Dispose() }
+}
+
+# One line for the hotel update overview, when the installer manages Plus Manager.
+function Show-ManagerUpdate {
+    $dir = Join-Path $StateDir 'manager'
+    if (-not (Test-Path "$dir/.plusemu-installer")) { return }
+    $latest = Get-LatestManager
+    if (-not $latest) { return }
+    $current = Get-ManagerVersion $dir
+    if ($current -eq $latest) { Say "  Plus Manager:       $current (up to date)" }
+    else { Say "  Plus Manager:       $(if ($current) { $current } else { 'older version' }) -> $latest (install with: plusemu-update -UpdateManager)" }
 }
 
 function Install-Manager {
@@ -4853,15 +5123,15 @@ function Install-Hotel($SetupToken = (Read-SetupToken)) {
 
 try {
     if ($SetupBackups) {
-        if ($InstallManager -or $Check -or $Rollback -or $Assets -or $InstallCamera -or $WithAir -or $Themes -or $Language -or $Rust) {
+        if ($InstallManager -or $UpdateManager -or $Check -or $Rollback -or $Assets -or $InstallCamera -or $WithAir -or $Themes -or $Language -or $Rust) {
             throw 'Run -SetupBackups separately.'
         }
         Invoke-Update -SetupBackups
-    } elseif ($InstallManager) {
-        if ($Check -or $Rollback -or $WithAir -or $Themes -or $Language -or $Rust -or $Assets -or $InstallCamera) {
-            throw 'Run plusemu-update -InstallManager on its own.'
+    } elseif ($InstallManager -or $UpdateManager) {
+        if ($Check -or $Rollback -or $WithAir -or $Themes -or $Language -or $Rust -or $Assets -or $InstallCamera -or ($InstallManager -and $UpdateManager)) {
+            throw "Run plusemu-update -$(if ($UpdateManager) { 'UpdateManager' } else { 'InstallManager' }) on its own."
         }
-        Invoke-InstallManager
+        if ($UpdateManager) { Invoke-UpdateManager } else { Invoke-InstallManager }
     } elseif ($InstallCamera) {
         Invoke-InstallCamera
     } elseif ($Update -and $WithAir) {
@@ -4890,7 +5160,10 @@ try {
     }
     Write-Host ''
     Write-Host "  Full log: $script:Log"
-    if ($InstallManager) {
+    if ($UpdateManager) {
+        Write-Host '  Fix the problem and run plusemu-update -UpdateManager again.'
+        throw
+    } elseif ($InstallManager) {
         Write-Host '  Fix the problem and run plusemu-update -InstallManager again.'
         throw
     } elseif ($Update) {
@@ -4901,6 +5174,7 @@ try {
         Write-Host '  It continues where it stopped.'
     }
 } finally {
+    Stop-Activity
     $script:CloudflareToken = $null
     $setupToken = $null
     if ($script:InstallLock) { $script:InstallLock.Dispose() }
@@ -4909,4 +5183,6 @@ try {
     foreach ($name in 'MYSQL_PWD', 'ATOM_ADMIN_PASSWORD', 'ADMIN_PASSWORD') { Remove-Item "Env:\$name" -ErrorAction SilentlyContinue }
     $ErrorActionPreference = $SessionPreferences.ErrorAction
     $ProgressPreference = $SessionPreferences.Progress
+    # irm | iex runs in the owner's own window: leave the normal Write-Host there.
+    Remove-Item Function:\Write-Host -ErrorAction SilentlyContinue
 }

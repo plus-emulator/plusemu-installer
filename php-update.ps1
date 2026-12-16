@@ -80,7 +80,7 @@ $downloads = Join-Path ([IO.Path]::GetTempPath()) 'plusemu-php-update'
 New-Item -ItemType Directory -Force -Path $downloads | Out-Null
 $zip = Join-Path $downloads $build.path.Split('/')[-1]
 Write-Host "Downloading $($build.path)..."
-& curl.exe -fsSL --retry 3 -o $zip "$DownloadBase$($build.path)"
+& curl.exe -fL --retry 3 --progress-bar -o $zip "$DownloadBase$($build.path)"
 if ($LASTEXITCODE -ne 0) { throw "Download failed: $DownloadBase$($build.path)" }
 if ((Get-Sha256 $zip) -ne $build.sha256.ToUpperInvariant()) { throw 'The PHP download is damaged. Run the script again.' }
 Ok 'Download checked (SHA256 matches).'
