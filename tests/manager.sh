@@ -44,7 +44,13 @@ manager_answers() { # like the real Manager in production: it serves only the ho
     if [[ $* =~ Host:\ ([^ ]+) ]]; then asked=${BASH_REMATCH[1]}; fi
     [ "$asked" = "$served" ]
 }
-curl() { [[ $* == *127.0.0.1:8000/login* ]] && manager_answers "$@"; }
+curl() {
+    case "$*" in
+        *127.0.0.1:8000/login*) manager_answers "$@" ;;
+        *plus-manager-linux-*) echo 404 ;; # releases without a Linux package are built on the server
+        *) return 1 ;;
+    esac
+}
 manager_build() {
     echo build >>"$tmp/builds"
     mkdir -p "$1/storage/app"
@@ -61,6 +67,8 @@ STUB
     chmod +x "$1/plus-manager"
 }
 runuser() { while [ "$1" != -- ]; do shift; done; shift; "$@"; }
+release_version() { [ "$1" = plus-emulator/plus-manager ] && echo "${RELEASE:-v0.12.0}"; }
+manager_build_resources() { :; }
 for mode in 'update --install-manager' '--install-manager'; do
     read -ra args <<<"$mode"
     if (main "${args[@]}"); then exit 1; fi
@@ -90,6 +98,7 @@ if grep -E 'restart (plusemu|nginx|mariadb)' "$tmp/services"; then exit 1; fi
 [ "$(stat -c %a "$env_file")" = 600 ]
 [ "$(stat -c %a "$MANAGER_CREDENTIALS")" = 600 ]
 grep -q one-time-secret "$MANAGER_CREDENTIALS"
+[ "$(cat "$MANAGER_DIR/.plusemu-installer")" = v0.12.0 ]
 grep -q 'plus.furniture' "$tmp/grants"
 if grep -Ei 'GRANT ALL|DROP |TRUNCATE |hotel-secret' "$tmp/grants" "$env_file"; then exit 1; fi
 echo player-data >"$MANAGER_DIR/storage/app/manager.sqlite"
@@ -155,6 +164,7 @@ select_manager
     curl() {
         case "$*" in
             *ipify.org*) echo 192.0.2.10 ;;
+            *plus-manager-linux-*) echo 404 ;;
             *127.0.0.1:8000/login*) manager_answers "$@" ;;
             *https://manager.example.com/*)
                 if [ -e "$tmp/offline" ]; then
@@ -387,5 +397,107 @@ select_manager
     rm "$tmp/backup/r2.conf"
     sync_manager_r2
     [ ! -e "$tmp/lib/manager-r2.conf" ]
+)
+(
+    package=plus-manager-linux-$(uname -m).tar.gz
+    make_package() { # make_package <exit code of migrate>: a release package of a newer Manager
+        rm -rf "$tmp/pkg"
+        mkdir -p "$tmp/pkg/public" "$tmp/pkg/storage/app"
+        echo new >"$tmp/pkg/public/new.txt"
+        echo 'APP_KEY=' >"$tmp/pkg/.env.example"
+        printf '#!/usr/bin/env bash\n[ "$*" = "migrate --force" ] || exit 1\necho migrated >>storage/app/migrations\nexit %s\n' "$1" >"$tmp/pkg/plus-manager"
+        chmod +x "$tmp/pkg/plus-manager"
+        tar -czf "$tmp/package.tar.gz" -C "$tmp/pkg" .
+        printf '%s  %s\n' "$(sha256sum <"$tmp/package.tar.gz" | cut -d' ' -f1)" "$package" >"$tmp/SHA256SUMS"
+    }
+    curl() {
+        local out='' previous='' arg
+        for arg in "$@"; do
+            if [ "$previous" = -o ]; then out=$arg; fi
+            previous=$arg
+        done
+        case "$*" in
+            *127.0.0.1:8000/login*) manager_answers "$@" ;;
+            *-sSIL*"$package"*)
+                if [ -e "$tmp/offline" ]; then echo 000; return 7; fi
+                if [ -f "$tmp/package.tar.gz" ]; then echo 200; else echo 404; fi ;;
+            *SHA256SUMS*) cp "$tmp/SHA256SUMS" "$out" && echo 200 ;;
+            *"$package"*) cp "$tmp/package.tar.gz" "$out" ;;
+            *) return 1 ;;
+        esac
+    }
+    fails() { # fails <command...>: the command stops with an error; called on its own so that errors stop it as in a real run
+        local status
+        set +e
+        (set -e; "$@")
+        status=$?
+        set -e
+        [ "$status" != 0 ]
+    }
+    ldconfig() { echo 'libsqlite3.so.0 (libc6,x86-64) => /usr/lib/libsqlite3.so.0'; }
+    env_file=$MANAGER_DIR/.env
+    touch "$UNIT_DIR/plus-manager.service"
+    : >"$tmp/services"
+    : >"$tmp/terminal"
+    (RELEASE=v0.12.0 main update --update-manager)
+    grep -q 'already the newest version' "$tmp/terminal"
+    if [ -s "$tmp/services" ]; then echo 'Manager stopped although it was up to date' >&4; exit 1; fi
+
+    : >"$MANAGER_DIR/.plusemu-installer"
+    sed -i '/^EMULATOR_SERVICE=/d' "$env_file"
+    : >"$tmp/grants"
+    make_package 0
+    (RELEASE=v0.13.0 main update --update-manager)
+    [ "$(cat "$MANAGER_DIR/.plusemu-installer")" = v0.13.0 ]
+    grep -qx new "$MANAGER_DIR/public/new.txt"
+    grep -qx migrated "$MANAGER_DIR/storage/app/migrations"
+    grep -qx player-data "$MANAGER_DIR/storage/app/manager.sqlite"
+    grep -qx 'APP_KEY=test-key' "$env_file"
+    grep -qx 'EMULATOR_SERVICE=plusemu' "$env_file"
+    [ "$(grep -c '^EMULATOR_SERVICE=' "$env_file")" = 1 ]
+    grep -qx 'APP_URL=https://manager.example.com' "$env_file"
+    grep -q "plus.roles TO 'manager_" "$tmp/grants"
+    grep -q 'stop plus-manager' "$tmp/services"
+    grep -q 'start plus-manager' "$tmp/services"
+    grep -q 'updated to v0.13.0' "$tmp/terminal"
+    grep -q 'Sign in at https://manager.example.com/login' "$tmp/terminal"
+    if compgen -G "$MANAGER_DIR.*" >/dev/null; then echo 'Manager update left files behind' >&4; exit 1; fi
+
+    cp -a "$MANAGER_DIR" "$tmp/working"
+    make_package 1
+    : >"$tmp/terminal"
+    RELEASE=v0.14.0 fails main update --update-manager
+    if grep -q 'updated to v0.14.0' "$tmp/terminal"; then echo 'Manager ignored a failed migration' >&4; exit 1; fi
+    grep -q 'runs as before' "$tmp/terminal"
+    [ "$(cat "$MANAGER_DIR/.plusemu-installer")" = v0.13.0 ]
+    diff -r "$tmp/working" "$MANAGER_DIR"
+    [ "$(grep -E '^(start|stop) plus-manager$' "$tmp/services" | tail -1)" = 'start plus-manager' ]
+    if compgen -G "$MANAGER_DIR.*" >/dev/null; then echo 'Failed Manager update left files behind' >&4; exit 1; fi
+
+    make_package 0
+    echo "$(printf '0%.0s' {1..64})  $package" >"$tmp/SHA256SUMS"
+    : >"$tmp/services"
+    : >"$tmp/terminal"
+    RELEASE=v0.14.0 fails main update --update-manager
+    grep -q 'does not match its published checksum' "$tmp/terminal"
+    if grep -q 'updated to v0.14.0' "$tmp/terminal"; then echo 'Manager accepted a wrong checksum' >&4; exit 1; fi
+    if [ -s "$tmp/services" ]; then echo 'Manager stopped for a download that failed' >&4; exit 1; fi
+    diff -r "$tmp/working" "$MANAGER_DIR"
+
+    touch "$tmp/offline"
+    cp "$tmp/builds" "$tmp/builds-before-offline"
+    RELEASE=v0.14.0 fails main update --update-manager
+    rm "$tmp/offline"
+    grep -q 'Could not reach the Plus Manager download' "$tmp/terminal"
+    cmp "$tmp/builds-before-offline" "$tmp/builds"
+    diff -r "$tmp/working" "$MANAGER_DIR"
+
+    : >"$tmp/terminal"
+    (RELEASE=v0.14.0 manager_update_hint)
+    grep -q 'v0.13.0 -> .*v0.14.0.*plusemu-update --update-manager' "$tmp/terminal"
+    MANAGER_DIR=$tmp/missing fails main update --update-manager
+    grep -q 'Plus Manager is not installed on this server' "$tmp/terminal"
+    if (main update --update-manager --yes); then exit 1; fi
+    grep -q 'Run --update-manager on its own' "$tmp/terminal"
 )
 echo 'Manager installation passed' >&4

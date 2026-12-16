@@ -760,6 +760,7 @@ plusemu-update
 - `check`: show available updates, change nothing.
 - `yes`: update without the "Update now?" question.
 - Use `--install-manager` on [Linux](#plus-manager-on-linux) or `-InstallManager` on [Windows](#plus-manager-on-windows) to add Plus Manager to an existing hotel.
+- `update-manager`: update Plus Manager to its newest version, without updating the hotel (see [Update Plus Manager](#update-plus-manager)).
 - `install-camera`: set up the camera only, without updating anything (see [Camera on an installed hotel](#camera-on-an-installed-hotel)).
 - `with-air`: turn on the AIR client, without updating anything. Later updates keep it on (see [Habbo AIR client](#habbo-air-client)).
 - `language <code>`: switch the hotel's language, without updating anything. Later updates keep it (see [Hotel language](#hotel-language)).
@@ -785,10 +786,10 @@ If you do not have the update command, run `sudo bash install.sh --install-manag
 1. Paste a Cloudflare token for your hotel domain at the hidden prompt. It needs **Zone Read** and **DNS Edit**. For unattended setup, supply `PLUSEMU_CLOUDFLARE_TOKEN` through the process environment. The installer does not save the token.
 2. The installer creates a proxied A record for `manager` or enables the proxy on a matching record. If you already created the proxied record, press Enter to use it. Keep port `8000` private. nginx serves the login over HTTPS using the hotel's certificate.
 3. On the first install, run `sudo cat /etc/plusemu/manager-login` on the hotel server. Save the password privately. Sign in, change it and remove the initial login file with `sudo rm /etc/plusemu/manager-login`.
-4. The installer waits up to one minute for Cloudflare to serve the new record. If the public check still fails, it shows the HTTP status that Cloudflare answered. Check the proxied DNS record, the certificate for `manager.<your-domain>` and Cloudflare's **Full (strict)** setting, then rerun the command. It keeps existing accounts, data and the installed Manager version. It leaves manual installations in `/opt/plus-manager` alone.
+4. The installer waits up to one minute for Cloudflare to serve the new record. If the public check still fails, it shows the HTTP status that Cloudflare answered. Check the proxied DNS record, the certificate for `manager.<your-domain>` and Cloudflare's **Full (strict)** setting, then rerun the command. It keeps existing accounts, data and the installed Manager version. To get a newer version, see [Update Plus Manager](#update-plus-manager). It leaves manual installations in `/opt/plus-manager` alone.
 5. A new address can take up to 30 minutes to work on every network. The installer tells you when this applies.
 
-The build needs 6 GB free under `/opt`, 2 GB of available memory including swap and a free port `8000`. A new hotel still installs if these resources are missing. Add Manager later with the command above. A `--local` hotel keeps [the local sign-in page](http://127.0.0.1:8000/login) and skips Cloudflare.
+The installer downloads a ready-made Manager package. For an older release without a Linux package, it builds Manager on the server instead. The install needs 6 GB free under `/opt`, 2 GB of available memory including swap and a free port `8000`. A new hotel still installs if these resources are missing. Add Manager later with the command above. A `--local` hotel keeps [the local sign-in page](http://127.0.0.1:8000/login) and skips Cloudflare.
 
 Back up `/opt/plus-manager/.env` and `/opt/plus-manager/storage` separately. The service runs as `plus-manager`. It can edit hotel settings and catalogue data. Uploads need write access to the relevant hotel folders. The installer does not grant system service control, install `hab-converter` or enable backups from the panel. The systemd unit blocks `sudo` by default. See the [Manager setup guide](https://github.com/plus-emulator/plus-manager#connect-your-hotel) for asset imports and optional maintenance permissions.
 
@@ -814,6 +815,31 @@ If Windows cannot find the update command, use the online installer directly.
 4. If DNS is still updating, wait and run the same command again. It keeps existing Manager accounts, settings and files. It does not update or restart the hotel.
 
 The `PlusManager` service runs under its own Windows account. Back up `C:\ProgramData\PlusEMU\manager\.env` and `C:\ProgramData\PlusEMU\manager\storage` separately. The installer connects the catalogue, furniture and hotel settings. It gives Manager read access to client and hotel files. See [Manager setup](https://github.com/plus-emulator/plus-manager#connect-your-hotel) for optional imports and database permissions. Linux service controls, nginx, firewall management and panel backups are unavailable on Windows.
+
+### Update Plus Manager
+
+Run one command on the hotel server. It updates only Plus Manager. The hotel keeps running.
+
+```bash
+sudo plusemu-update --update-manager
+```
+
+```powershell
+plusemu-update -UpdateManager
+```
+
+On Windows, use **PowerShell as Administrator**.
+
+The command shows each step and a progress bar for the download:
+
+1. It checks the newest Plus Manager release. If you already have it, it stops and changes nothing.
+2. It downloads the new version and checks it against the published checksum.
+3. It saves a copy of the current Manager, puts in the new files and updates the Manager database. It keeps your `.env` settings, accounts, two-factor setup and uploads. It adds hotel settings and database access that the new version needs.
+4. It starts Plus Manager and checks that the sign-in page answers.
+
+Plus Manager is offline for a few seconds during step 3. If any step fails, the command puts the previous version back and starts it again. Your accounts and settings stay as they were. The full log is in `/var/log/plusemu-update.log` on Linux.
+
+The normal hotel update (`plusemu-update`) shows when a newer Plus Manager is available, but it does not install it.
 
 ### Camera on an installed hotel
 

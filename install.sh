@@ -24,6 +24,7 @@
 # --setup-ssh (or PLUSEMU_SETUP_SSH=1) asks for your SSH public key and then turns SSH password login off.
 # PLUSEMU_SSH_KEY gives the public key to an unattended run.
 # PLUSEMU_MANAGER=1 adds Plus Manager. On an installed hotel run sudo plusemu-update --install-manager.
+# Update Plus Manager to its newest release with: sudo plusemu-update --update-manager
 # --with-air (or PLUSEMU_AIR=1) sets up the Habbo AIR client for players who use HabboCustomLauncher. Updates keep it on.
 # On an installed hotel, turn it on with: sudo plusemu-update --with-air
 # --language <code> (or PLUSEMU_LANGUAGE) shows the client texts, furniture names and website in that language:
@@ -88,6 +89,7 @@ LOGROTATE_CONF=/etc/logrotate.d/plusemu
 JOURNALD_DROPIN=/etc/systemd/journald.conf.d/90-plusemu.conf
 FAIL2BAN_JAIL=/etc/fail2ban/jail.d/plusemu.local
 MANAGER_DIR=/opt/plus-manager
+MANAGER_REPO=plus-emulator/plus-manager
 MANAGER_CREDENTIALS=/etc/plusemu/manager-login
 CAMERA_ENV=/etc/plusemu/camera.env
 CAMERA_BROWSERS=/opt/plusemu-camera-browsers
@@ -119,14 +121,77 @@ PHP=8.5
 NODE_MAJOR=22
 TOTAL_STEPS=12
 STEP=0
+# The live status line under the current step. /run is writable by root only.
+ACTIVITY_DIR=/run/plusemu-activity.$$
 
 # ---------------------------------------------------------------- output
 
 exec 3>&1
 bold=$'\e[1m' green=$'\e[32m' red=$'\e[31m' yellow=$'\e[33m' cyan=$'\e[36m' reset=$'\e[0m'
 
-say() { printf '%s\n' "$*" >&3 2> /dev/null || true; printf '%s\n' "$*" | sed 's/\x1b\[[0-9;]*m//g'; }
-step() { STEP=$((STEP + 1)); say ""; say "${bold}${cyan}[$STEP/$TOTAL_STEPS]${reset} ${bold}$*${reset}"; }
+say() {
+    if [ -d "$ACTIVITY_DIR" ]; then printf '\r\e[K' >&3 2> /dev/null || true; fi
+    printf '%s\n' "$*" >&3 2> /dev/null || true
+    printf '%s\n' "$*" | sed 's/\x1b\[[0-9;]*m//g'
+}
+step() {
+    STEP=$((STEP + 1))
+    say ""
+    say "${bold}${cyan}[$STEP/$TOTAL_STEPS]${reset} ${bold}$*${reset}"
+    activity_start
+}
+
+# While a step runs, a line under it shows a spinner and the time the step takes, so a long step never looks frozen.
+# It runs only on a terminal, and pauses for questions and download progress bars.
+activity_ticker() {
+    local frames="|/-\\" i=0 start now elapsed hint
+    while kill -0 "$$" 2> /dev/null && [ -d "$ACTIVITY_DIR" ]; do
+        if [ ! -e "$ACTIVITY_DIR/pause" ] && read -r start < "$ACTIVITY_DIR/start" 2> /dev/null; then
+            printf -v now '%(%s)T' -1
+            elapsed=$((now - start))
+            hint=''
+            if [ "$elapsed" -ge 60 ]; then hint=' Still working. This step can take a few minutes.'; fi
+            printf '\r      %s %dm %02ds%s\e[K' "${frames:i % 4:1}" $((elapsed / 60)) $((elapsed % 60)) "$hint" >&3 2> /dev/null || true
+        fi
+        i=$((i + 1))
+        sleep 0.2
+    done
+}
+
+activity_start() { # starts the line, or shows it again, counting from now
+    [ -t 3 ] || return 0
+    if mkdir -m 700 "$ACTIVITY_DIR" 2> /dev/null; then
+        (
+            trap - ERR EXIT
+            set +e
+            activity_ticker
+        ) 9>&- < /dev/null > /dev/null 2>&1 &
+        echo "$!" > "$ACTIVITY_DIR/pid"
+    fi
+    activity_resume
+}
+
+activity_resume() { # shows the line again after a pause, counting from now; questions before the first step stay plain
+    [ -O "$ACTIVITY_DIR" ] || return 0
+    printf '%(%s)T\n' -1 > "$ACTIVITY_DIR/start"
+    rm -f "$ACTIVITY_DIR/pause"
+}
+
+activity_pause() { # hides the line, for a question or a progress bar
+    [ -O "$ACTIVITY_DIR" ] || return 0
+    touch "$ACTIVITY_DIR/pause"
+    sleep 0.25
+    printf '\r\e[K' >&3 2> /dev/null || true
+}
+
+activity_stop() { # removes the line before the installer ends
+    local pid
+    [ -O "$ACTIVITY_DIR" ] || return 0
+    pid=$(< "$ACTIVITY_DIR/pid") || pid=''
+    rm -rf "$ACTIVITY_DIR"
+    if [ -n "$pid" ]; then kill "$pid" 2> /dev/null || true; fi
+    printf '\r\e[K' >&3 2> /dev/null || true
+}
 ok() { say "      ${green}✓${reset} $*"; }
 die() { say ""; say "${red}${bold}✗ $*${reset}"; exit 1; }
 
@@ -156,12 +221,14 @@ on_error() {
 ask() { # ask <variable> <question> [default]
     local var=$1 question=$2 default=${3:-} answer
     if [ -n "$default" ]; then question="$question ${bold}[$default]${reset}"; fi
+    activity_pause
     printf '  %s: ' "$question" >&3
     if ! read -r answer < "$TTY" 2> /dev/null; then
         # No terminal (an unattended run): only questions with a default can be answered.
         [ -n "$default" ] || die "No answer for \"$2\". Run the installer in a terminal, or preset the PLUSEMU_* answers."
     fi
     printf -v "$var" '%s' "${answer:-$default}"
+    activity_resume
 }
 
 # ---------------------------------------------------------------- helpers
@@ -292,17 +359,22 @@ release_version() { # release_version <owner/repo> <custom URL>: the tag of the 
     printf '%s' "${url##*/releases/tag/}"
 }
 
-fetch_checked() { # fetch_checked <base URL> <asset> <file>: checked against SHA256SUMS next to it, when there is one
+fetch_checked() { # fetch_checked <base URL> <asset> <file> [required]: checked against SHA256SUMS next to it; "required" refuses a release without one
     local base=$1 sums=$3.sums status expected
-    if [ -t 3 ] && [ "$2" = "${ASSET_PACK_URL##*/}" ]; then
-        curl -fL --retry 3 --progress-bar "$base/$2" -o "$3" 2>&3 || return 1
+    if [ -t 3 ]; then
+        activity_pause
+        if ! curl -fL --retry 3 --progress-bar "$base/$2" -o "$3" 2>&3; then
+            activity_resume
+            return 1
+        fi
+        activity_resume
     else
         curl -fsSL --retry 3 "$base/$2" -o "$3" || return 1
     fi
     status=$(curl -sSL --retry 3 -o "$sums" -w '%{http_code}' "$base/SHA256SUMS") || status=000
     case $status in
         200) expected=$(awk -v file="$2" '$2 == file || $2 == "*" file {print $1}' "$sums") ;;
-        404) rm -f "$sums"; return 0 ;; # older releases publish no checksums
+        404) rm -f "$sums"; [ "${4:-}" != required ] || die "$2 has no published checksum. Nothing was changed. Try again later."; return 0 ;; # older releases publish no checksums
         *) rm -f "$sums"; die "Could not download the checksums for $2. Nothing was changed. Try again later." ;;
     esac
     rm -f "$sums"
@@ -752,7 +824,9 @@ select_client_themes() { # select_client_themes <dir>: sets CLIENT_THEMES_OFF fr
         client_themes_intro
         # The checklist needs a terminal that understands cursor keys; the numbered question also works without one.
         if [[ ${TERM:-dumb} != dumb ]] && { [ -t 0 ]; } 2> /dev/null < "$TTY"; then
+            activity_pause
             client_themes_checklist "$dir" "${ids[@]}"
+            activity_resume
         else
             client_themes_question "$dir" "${ids[@]}"
         fi
@@ -898,8 +972,10 @@ choose_discord_webhook() { # sets DISCORD_WEBHOOK; reruns keep the saved one unl
     DISCORD_WEBHOOK=
     while true; do
         if [ -z "$url" ] && [ "${PLUSEMU_YES:-0}" != 1 ]; then
+            activity_pause
             printf '  %s: ' "$question" >&3
             IFS= read -r url < "$TTY" 2> /dev/null || url=
+            activity_resume
             url=${url//[[:space:]]/}
         fi
         if [ -z "$url" ] || valid_webhook "$url"; then break; fi
@@ -1496,25 +1572,66 @@ select_manager() {
     esac
 }
 
-manager_requirements() {
-    if port_answers 8000 || [ -n "$(port_listener 8000)" ]; then die "Port 8000 is in use. Free it before installing Plus Manager."; fi
+manager_build_resources() {
     require_free_space 6 /opt
     if ! awk '/^(MemAvailable|SwapFree):/ {kb += $2} END {exit kb < 2097152}' /proc/meminfo; then
         die "Free at least 2 GB of memory including swap before building Plus Manager."
     fi
 }
 
-manager_build() {
+manager_requirements() {
+    if port_answers 8000 || [ -n "$(port_listener 8000)" ]; then die "Port 8000 is in use. Free it before installing Plus Manager."; fi
+    manager_build_resources
+}
+
+manager_latest() { # the tag of the newest Plus Manager release
     local tag
-    tag=$(release_version plus-emulator/plus-manager '') || die "Could not find the latest Plus Manager release."
-    [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "Unexpected Plus Manager release tag."
-    say "      Building Plus Manager $tag. This can take several minutes."
-    DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get update
+    tag=$(release_version "$MANAGER_REPO" '') || return 1
+    [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+    printf '%s' "$tag"
+}
+
+manager_installed_version() { # the Plus Manager tag the installer put in $MANAGER_DIR; empty for installs from before versions were saved
+    local version=''
+    read -r version < "$MANAGER_DIR/.plusemu-installer" 2> /dev/null || true
+    [[ $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || version=''
+    printf '%s' "$version"
+}
+
+manager_fetch() { # manager_fetch <root-owned stage> <tag>: the ready-made Linux package of that release, or a build from source for releases without one
+    local asset status base=https://github.com/$MANAGER_REPO/releases/download/$2
+    asset=plus-manager-linux-$(uname -m).tar.gz
+    status=$(curl -sSIL --retry 3 -o /dev/null -w '%{http_code}' "$base/$asset") || status=000
+    case $status in
+        200) ;;
+        404)
+            say "      Plus Manager $2 has no ready-made Linux package. It is built on this server instead."
+            manager_build_resources
+            chown plus-manager:plus-manager "$1" || die "Could not prepare the Plus Manager build folder."
+            manager_build "$1" "$2"
+            return
+            ;;
+        *) die "Could not reach the Plus Manager download (HTTP $status). Check the internet connection and try again. Nothing was changed." ;;
+    esac
+    say "      Downloading Plus Manager $2."
+    fetch_checked "$base" "$asset" "$1/.package.tar.gz" required || die "Could not download Plus Manager $2. Nothing was changed. Try again later."
+    tar -xzf "$1/.package.tar.gz" -C "$1" --no-same-owner || die "Could not unpack Plus Manager $2. Nothing was changed."
+    rm -f "$1/.package.tar.gz"
+    chown -R plus-manager:plus-manager "$1" || die "Could not prepare the Plus Manager files. Nothing was changed."
+    if ! ldconfig -p | grep -q 'libsqlite3\.so\.0'; then
+        DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get install -o DPkg::Lock::Timeout=300 -y --no-install-recommends libsqlite3-0 ||
+            die "Could not install SQLite, which Plus Manager needs. Nothing was changed."
+    fi
+}
+
+manager_build() { # manager_build <stage> <tag>: builds that release from source, as the Manager user
+    say "      Building Plus Manager $2. This takes 5 to 15 minutes. Keep this window open."
+    DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get update || die "Could not update the package lists. Try again later."
     DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get install -o DPkg::Lock::Timeout=300 -y --no-install-recommends \
-        build-essential cmake pkg-config libsqlite3-dev ca-certificates curl xz-utils
+        build-essential cmake pkg-config libsqlite3-dev ca-certificates curl xz-utils || die "Could not install the build tools for Plus Manager."
 
     runuser -u plus-manager -- env -i HOME="$1/.build" PATH=/opt/plusemu-node/bin:/usr/local/bin:/usr/bin:/bin \
-        bash -euo pipefail -s -- "$1" "$tag" "$ARCH" 3>&- 9>&- <<'BUILD'
+        bash -euo pipefail -s -- "$1" "$2" "$ARCH" 3>&- 9>&- <<'BUILD' || die "Could not build Plus Manager $2. Nothing was changed. See $LOG."
 stage=$1 tag=$2 arch=$3
 echo 1000 > /proc/self/oom_score_adj
 mkdir -m 700 "$HOME"
@@ -1556,9 +1673,41 @@ rm -rf .build
 BUILD
 }
 
+manager_settings() { # the hotel paths and services Manager reads; an update adds the ones an older install lacks
+    cat <<EOF
+HOTEL_FILES_PATH=$HOTEL_ROOT/hotel-files
+FIGURE_XML_PATH=$HOTEL_ROOT/emulator/Config/figuredata.xml
+CLIENT_PATH=$HOTEL_ROOT/client
+CLIENT_UI_CONFIG=$HOTEL_ROOT/client/configuration/ui-config.json
+EMULATOR_PLUGINS_PATH=$HOTEL_ROOT/emulator/plugins
+ASSET_ROOTS="Furniture=$HOTEL_ROOT/hotel-files/assets/furniture,Icons=$HOTEL_ROOT/hotel-files/c_images/hof_furni/icons,Clothing=$HOTEL_ROOT/hotel-files/assets/figure"
+EMULATOR_SERVICE=plusemu
+SERVICES=plusemu=Emulator
+HAB_CONVERTER=/usr/local/bin/hab-converter
+EOF
+}
+
+manager_grants() { # manager_grants <database user>: the hotel tables Manager may use; granting again is safe
+    cat <<EOF
+GRANT SELECT, INSERT, UPDATE ON plus.furniture TO '$1'@'127.0.0.1';
+GRANT SELECT, INSERT, UPDATE ON plus.catalog_pages TO '$1'@'127.0.0.1';
+GRANT SELECT, INSERT, UPDATE ON plus.catalog_offers TO '$1'@'127.0.0.1';
+GRANT SELECT, INSERT ON plus.catalog_page_offers TO '$1'@'127.0.0.1';
+GRANT SELECT, INSERT ON plus.catalog_offer_products TO '$1'@'127.0.0.1';
+GRANT SELECT, UPDATE ON plus.server_settings TO '$1'@'127.0.0.1';
+GRANT SELECT, INSERT, UPDATE (name, description, weight, security_level, badge_code, is_staff, is_hidden), DELETE ON plus.roles TO '$1'@'127.0.0.1';
+GRANT SELECT, INSERT, DELETE ON plus.role_permissions TO '$1'@'127.0.0.1';
+GRANT SELECT, INSERT, UPDATE (value), DELETE ON plus.role_limits TO '$1'@'127.0.0.1';
+GRANT SELECT ON plus.acl_permissions TO '$1'@'127.0.0.1';
+GRANT SELECT (role_id) ON plus.user_roles TO '$1'@'127.0.0.1';
+GRANT SELECT (required_permission) ON plus.navigator_categories TO '$1'@'127.0.0.1';
+GRANT SELECT (required_permission) ON plus.room_models TO '$1'@'127.0.0.1';
+EOF
+}
+
 manager_prepare() (
     set +x
-    local stage credentials db_user password account_created=no
+    local stage credentials db_user password tag account_created=no
     sql <<'EOF' || die "Manager needs the PlusEMU furniture, catalogue and settings tables."
 SELECT 1 FROM plus.furniture, plus.catalog_pages, plus.catalog_offers,
     plus.catalog_page_offers, plus.catalog_offer_products, plus.server_settings LIMIT 0;
@@ -1573,8 +1722,8 @@ EOF
         fi
     }
     trap cleanup_manager EXIT
-    chown plus-manager:plus-manager "$stage"
-    manager_build "$stage"
+    tag=$(manager_latest) || die "Could not find the latest Plus Manager release. Check the internet connection and try again."
+    manager_fetch "$stage" "$tag"
 
     db_user=manager_$(random_secret 12)
     password=$(random_secret 40)
@@ -1592,18 +1741,10 @@ SESSION_DRIVER=database
 DB_CONNECTION=sqlite
 DATABASE_URL=sqlite://storage/app/manager.sqlite?mode=rwc&journal_mode=wal
 HOTEL_DATABASE_URL=mysql://$db_user:$password@127.0.0.1:3306/plus
-HOTEL_FILES_PATH=$HOTEL_ROOT/hotel-files
-FIGURE_XML_PATH=$HOTEL_ROOT/emulator/Config/figuredata.xml
-CLIENT_PATH=$HOTEL_ROOT/client
-CLIENT_UI_CONFIG=$HOTEL_ROOT/client/configuration/ui-config.json
-EMULATOR_PLUGINS_PATH=$HOTEL_ROOT/emulator/plugins
-ASSET_ROOTS="Furniture=$HOTEL_ROOT/hotel-files/assets/furniture,Icons=$HOTEL_ROOT/hotel-files/c_images/hof_furni/icons,Clothing=$HOTEL_ROOT/hotel-files/assets/figure"
-EMULATOR_SERVICE=plusemu
-SERVICES=plusemu=Emulator
-HAB_CONVERTER=/usr/local/bin/hab-converter
+$(manager_settings)
 EOF
     "${run[@]}" chmod 600 .env
-    "${run[@]}" touch .plusemu-installer
+    printf '%s\n' "$tag" | "${run[@]}" tee .plusemu-installer > /dev/null
     "${run[@]}" ./plus-manager key:generate > /dev/null
     "${run[@]}" ./plus-manager migrate --force
     credentials=$(mktemp "$MANAGER_CREDENTIALS.XXXXXXXX")
@@ -1613,21 +1754,7 @@ EOF
 CREATE USER '$db_user'@'127.0.0.1' IDENTIFIED BY '$password';
 EOF
     account_created=yes
-    sql <<EOF || die "Could not grant Manager access to the hotel tables."
-GRANT SELECT, INSERT, UPDATE ON plus.furniture TO '$db_user'@'127.0.0.1';
-GRANT SELECT, INSERT, UPDATE ON plus.catalog_pages TO '$db_user'@'127.0.0.1';
-GRANT SELECT, INSERT, UPDATE ON plus.catalog_offers TO '$db_user'@'127.0.0.1';
-GRANT SELECT, INSERT ON plus.catalog_page_offers TO '$db_user'@'127.0.0.1';
-GRANT SELECT, INSERT ON plus.catalog_offer_products TO '$db_user'@'127.0.0.1';
-GRANT SELECT, UPDATE ON plus.server_settings TO '$db_user'@'127.0.0.1';
-GRANT SELECT, INSERT, UPDATE (name, description, weight, security_level, badge_code, is_staff, is_hidden), DELETE ON plus.roles TO '$db_user'@'127.0.0.1';
-GRANT SELECT, INSERT, DELETE ON plus.role_permissions TO '$db_user'@'127.0.0.1';
-GRANT SELECT, INSERT, UPDATE (value), DELETE ON plus.role_limits TO '$db_user'@'127.0.0.1';
-GRANT SELECT ON plus.acl_permissions TO '$db_user'@'127.0.0.1';
-GRANT SELECT (role_id) ON plus.user_roles TO '$db_user'@'127.0.0.1';
-GRANT SELECT (required_permission) ON plus.navigator_categories TO '$db_user'@'127.0.0.1';
-GRANT SELECT (required_permission) ON plus.room_models TO '$db_user'@'127.0.0.1';
-EOF
+    manager_grants "$db_user" | sql || die "Could not grant Manager access to the hotel tables."
     mv -T "$credentials" "$MANAGER_CREDENTIALS"
     mv -T "$stage" "$MANAGER_DIR"
 )
@@ -1885,7 +2012,110 @@ EOF
     fi
 }
 
-manager_main() {
+manager_replace() ( # manager_replace <installed tag> <new tag>: puts in the new version and brings the old one back if anything fails
+    local current=$1 latest=$2 stage previous=$MANAGER_DIR.previous stopped=no swapped=no user item
+    local -a run=(runuser -u plus-manager -- env -i -C "$MANAGER_DIR" HOME="$MANAGER_DIR" PATH=/usr/bin:/bin)
+    stage=$(mktemp -d "$MANAGER_DIR.XXXXXXXX")
+    # shellcheck disable=SC2317,SC2329 # Called by the EXIT trap.
+    restore_manager() {
+        local status=$?
+        rm -rf "$stage"
+        if [ "$status" = 0 ]; then
+            rm -rf "$previous"
+            return
+        fi
+        [ "$stopped" = yes ] || return
+        say ""
+        say "  Putting back Plus Manager ${current:-as it was}."
+        systemctl stop plus-manager || true
+        if [ "$swapped" = yes ] && ! { rm -rf "$MANAGER_DIR" && mv -T "$previous" "$MANAGER_DIR"; }; then
+            say "  Could not put the old files back. A copy is in $previous."
+            return
+        fi
+        if systemctl start plus-manager && manager_wait; then
+            say "  ${green}✓${reset} Plus Manager runs as before. Your accounts and settings are unchanged."
+        else
+            say "  The old Plus Manager did not start. Check: sudo journalctl -u plus-manager -n 50"
+        fi
+    }
+    trap restore_manager EXIT
+
+    step "Downloading Plus Manager $latest"
+    manager_fetch "$stage" "$latest"
+    ok "Downloaded Plus Manager $latest."
+
+    step "Installing Plus Manager $latest"
+    say "      Plus Manager is offline for a moment. The hotel keeps running."
+    rm -rf "$previous"
+    stopped=yes
+    systemctl stop plus-manager || die "Could not stop Plus Manager. Nothing was changed."
+    cp -a "$MANAGER_DIR" "$previous" || die "Could not save a copy of the current Plus Manager. Check the free disk space."
+    swapped=yes
+    while IFS= read -r -d '' item; do
+        rm -rf "${MANAGER_DIR:?}/${item##*/}" || die "Could not replace the Plus Manager files."
+        mv "$item" "$MANAGER_DIR/" || die "Could not replace the Plus Manager files."
+    done < <(find "$stage" -mindepth 1 -maxdepth 1 ! -name storage ! -name .build -print0)
+    "${run[@]}" mkdir -p storage/app storage/logs || die "Could not prepare the Plus Manager storage folder."
+    while IFS= read -r item; do
+        grep -q "^${item%%=*}=" "$MANAGER_DIR/.env" || printf '%s\n' "$item" >> "$MANAGER_DIR/.env" || die "Could not update the Plus Manager settings."
+    done < <(manager_settings)
+    ok "Kept your settings, accounts and uploads."
+    say "      Updating the Manager database."
+    "${run[@]}" ./plus-manager migrate --force || die "The Manager database update failed."
+    user=$(env_value "$MANAGER_DIR/.env" HOTEL_DATABASE_URL | sed -n 's|^mysql://\(manager_[A-Za-z0-9]*\):.*|\1|p')
+    if [ -n "$user" ]; then
+        manager_grants "$user" | sql || die "Could not give Plus Manager access to the hotel tables it needs."
+    fi
+    printf '%s\n' "$latest" > "$MANAGER_DIR/.plusemu-installer" || die "Could not save the Plus Manager version."
+    ok "Updated the Manager database and hotel access."
+
+    step "Starting Plus Manager $latest"
+    systemctl start plus-manager || die "Plus Manager $latest did not start."
+    manager_wait || die "Plus Manager $latest did not start."
+    ok "Plus Manager $latest is running."
+)
+
+update_manager() {
+    local current latest url
+    STEP=0 TOTAL_STEPS=4
+    step "Checking for a new Plus Manager"
+    [ -e "$MANAGER_DIR" ] || die "Plus Manager is not installed on this server. Add it with: sudo plusemu-update --install-manager"
+    [ -f "$MANAGER_DIR/.plusemu-installer" ] || die "The installer does not manage $MANAGER_DIR. Your existing files have not been changed."
+    if [ ! -f "$MANAGER_DIR/.env" ] || [ ! -x "$MANAGER_DIR/plus-manager" ]; then
+        die "Found an incomplete installation in $MANAGER_DIR. Check it before updating Plus Manager."
+    fi
+    [ -f "$UNIT_DIR/plus-manager.service" ] || die "The Plus Manager setup did not finish. Finish it with: sudo plusemu-update --install-manager"
+    current=$(manager_installed_version)
+    latest=$(manager_latest) || die "Could not find the newest Plus Manager release. Check the internet connection and try again."
+    url=$(env_value "$MANAGER_DIR/.env" APP_URL)/login
+    if [ "$current" = "$latest" ]; then
+        say ""
+        say "${green}${bold}✓ Plus Manager $current is already the newest version.${reset} Nothing was changed."
+        say "  Sign in at $url"
+        return
+    fi
+    ok "New version found: ${current:-your version} -> ${bold}$latest${reset}"
+    require_free_space 2 /opt
+    manager_replace "$current" "$latest"
+    say ""
+    say "${green}${bold}✓ Plus Manager is updated to $latest.${reset}"
+    say "  Sign in at $url"
+    say ""
+}
+
+manager_update_hint() { # one line for the hotel update overview, when the installer manages Plus Manager
+    local current latest
+    [ -f "$MANAGER_DIR/.plusemu-installer" ] || return 0
+    latest=$(manager_latest) || return 0
+    current=$(manager_installed_version)
+    if [ "$current" = "$latest" ]; then
+        say "  Plus Manager:       $current (up to date)"
+    else
+        say "  Plus Manager:       ${current:-older version} -> ${bold}$latest${reset} (install with: sudo plusemu-update --update-manager)"
+    fi
+}
+
+manager_main() { # manager_main [update]: --install-manager, or --update-manager with "update"
     { set +x; } 2> /dev/null
     local manager_token=${PLUSEMU_CLOUDFLARE_TOKEN:-} DOMAIN='' WS_URL='' LOCAL=no
     unset PLUSEMU_CLOUDFLARE_TOKEN
@@ -1903,6 +2133,10 @@ manager_main() {
     trap 'on_error $LINENO' ERR
     # shellcheck disable=SC1090
     . "$STATE_FILE"
+    if [ "${1:-}" = update ]; then
+        update_manager
+        return
+    fi
     if ! is_local && [ -n "$DOMAIN" ]; then derive_settings; fi
     install_manager
 }
@@ -4664,10 +4898,15 @@ cloudflare_setup() { # runs every step with CLOUDFLARE_TOKEN; on failure CLOUDFL
 read_secret() { # read_secret <variable> <question>: a hidden answer from the terminal; fails without one
     local answer
     [ "${PLUSEMU_YES:-0}" != 1 ] || return 1
+    activity_pause
     printf '  %s: ' "$2" >&3
-    IFS= read -rs answer < "$TTY" 2> /dev/null || return 1
+    if ! IFS= read -rs answer < "$TTY" 2> /dev/null; then
+        activity_resume
+        return 1
+    fi
     printf '\n' >&3
     printf -v "$1" '%s' "${answer//[[:space:]]/}"
+    activity_resume
 }
 
 connect_cloudflare() {
@@ -5274,7 +5513,7 @@ update_main() {
                 language_main
                 return
                 ;;
-            *) die "Unknown option: $arg. Usage: plusemu-update [--check] [--yes] [--assets] [--rollback] [--setup-backups] [--install-camera] [--install-manager] [--with-air] [--language <code>] [--themes] [--rust]" ;;
+            *) die "Unknown option: $arg. Usage: plusemu-update [--check] [--yes] [--assets] [--rollback] [--setup-backups] [--install-camera] [--install-manager] [--update-manager] [--with-air] [--language <code>] [--themes] [--rust]" ;;
         esac
     done
     MODE=update
@@ -5301,7 +5540,7 @@ update_main() {
     trap '' HUP
     trap 'exit 130' INT
     trap 'exit 143' TERM
-    trap finish_update EXIT
+    trap 'finish_update; activity_stop' EXIT
 
     if [ "$switch" = 1 ]; then
         switch_to_rust
@@ -5363,6 +5602,7 @@ update_main() {
     elif rust_on; then
         say "  Atom Nuxt:          $ATOM_NUXT (up to date)"
     fi
+    manager_update_hint
     if [ "$update_emulator" = 0 ] && [ "$update_client" = 0 ] && [ "$update_assets" = 0 ] && [ "$update_rust" = 0 ] && [ "$update_nuxt" = 0 ]; then
         say ""
         if [ "$check" = 0 ]; then
@@ -5532,6 +5772,7 @@ update_main() {
 
 main() {
     local use_r2=no
+    trap activity_stop EXIT
     export -n PLUSEMU_CLOUDFLARE_TOKEN
     if [ "${1:-}" = update ] && [ "${2:-}" = --setup-backups ]; then shift; fi
     if [ "${1:-}" = --setup-backups ]; then
@@ -5551,11 +5792,11 @@ main() {
     fi
     local option
     for option in "$@"; do
-        if [ "$option" = --install-manager ]; then
+        if [ "$option" = --install-manager ] || [ "$option" = --update-manager ]; then
             if [ "$#" != 1 ] && ! { [ "$#" = 2 ] && [ "$1" = update ]; }; then
-                die "Run --install-manager on its own."
+                die "Run $option on its own."
             fi
-            manager_main
+            if [ "$option" = --update-manager ]; then manager_main update; else manager_main; fi
             return
         fi
     done
@@ -5568,7 +5809,7 @@ main() {
         case "$1" in
             --guide-mode)
                 if [ "$#" -lt 2 ] || [ -z "${2:-}" ]; then
-                    die "Usage: install.sh [--local] [--guide-mode simple|advanced] [--remote-database <addresses>|off] [--setup-ssh] [--setup-backups] [--install-camera] [--install-manager] [--with-air] [--language <code>] [--rust]"
+                    die "Usage: install.sh [--local] [--guide-mode simple|advanced] [--remote-database <addresses>|off] [--setup-ssh] [--setup-backups] [--install-camera] [--install-manager] [--update-manager] [--with-air] [--language <code>] [--rust]"
                 fi
                 GUIDE_MODE_OPTION=$2
                 shift 2
@@ -5609,7 +5850,7 @@ main() {
                 REMOTE_DATABASE_OPTION=$2
                 shift 2
                 ;;
-            *) die "Unknown option: $1. Usage: install.sh [--local] [--guide-mode simple|advanced] [--remote-database <addresses>|off] [--setup-ssh] [--setup-backups] [--install-camera] [--install-manager] [--with-air] [--language <code>] [--rust]" ;;
+            *) die "Unknown option: $1. Usage: install.sh [--local] [--guide-mode simple|advanced] [--remote-database <addresses>|off] [--setup-ssh] [--setup-backups] [--install-camera] [--install-manager] [--update-manager] [--with-air] [--language <code>] [--rust]" ;;
         esac
     done
     if [ -n "${REMOTE_DATABASE_OPTION:-}" ] && [ -f "$STATE_FILE" ]; then
