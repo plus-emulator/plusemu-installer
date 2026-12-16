@@ -78,11 +78,18 @@ try {
     }
     $env:MYSQL_PWD = $Matches[2]
     $ErrorActionPreference = 'Continue'
-    $rows = & (Get-MariaDb) --protocol=TCP -h 127.0.0.1 -P 3306 -u $Matches[1] --skip-ssl -N -e 'SELECT 1 FROM plus.users LIMIT 1; SELECT COUNT(*) FROM plus_manager_guard.row_tables;' 2>&1
+    $browser = @('--protocol=TCP', '-h', '127.0.0.1', '-P', '3306', '-u', $Matches[1], '--skip-ssl', '-N', '-e')
+    $rows = & (Get-MariaDb) @browser 'SELECT 1 FROM plus.users LIMIT 1;' 2>&1
     $code = $LASTEXITCODE
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $guard = & (Get-MariaDb) @browser 'SET SESSION max_statement_time=60; SELECT COUNT(*) FROM plus_manager_guard.row_tables;' 2>&1
+    $guardCode = $LASTEXITCODE
+    $timer.Stop()
     $ErrorActionPreference = 'Stop'
     Remove-Item Env:MYSQL_PWD
     if ($code) { throw "The database browser account cannot read the hotel: $rows" }
+    if ($guardCode) { throw "The database browser account cannot read its guard view: $guard" }
+    Write-Host "The guard view listed $guard tables in $($timer.ElapsedMilliseconds) ms."
     if ((Get-CimInstance Win32_Service -Filter "Name='PlusManager'").StartName -ne 'NT SERVICE\PlusManager') { throw 'Wrong service identity.' }
     if (-not (Test-ManagerLogin 'https://manager.hotel.test')) { throw 'Login or redirect failed.' }
     $asset = Get-ProbeResult @('-fsS','https://manager.hotel.test/manager.svg')
