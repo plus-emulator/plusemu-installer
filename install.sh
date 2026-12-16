@@ -91,6 +91,12 @@ FAIL2BAN_JAIL=/etc/fail2ban/jail.d/plusemu.local
 MANAGER_DIR=/opt/plus-manager
 MANAGER_REPO=plus-emulator/plus-manager
 MANAGER_CREDENTIALS=/etc/plusemu/manager-login
+MANAGER_USER=plus-manager
+MANAGER_SYSTEM_COMMAND=/usr/local/sbin/plus-manager-system
+MANAGER_NGINX_SITES=/etc/nginx/plus-manager/sites.conf
+# The Manager itself needs nginx and MariaDB, so it may restart them but never stop them.
+MANAGER_KEEP_RUNNING=nginx,mariadb
+UFW=/usr/sbin/ufw
 CAMERA_ENV=/etc/plusemu/camera.env
 CAMERA_BROWSERS=/opt/plusemu-camera-browsers
 CAMERA_APPARMOR=/etc/apparmor.d/plusemu-camera
@@ -1673,6 +1679,13 @@ rm -rf .build
 BUILD
 }
 
+manager_services() { # the services Plus Manager may control, as name=Label pairs separated by commas
+    local services="plusemu=Emulator,nginx=Web server,mariadb=Database,php$PHP-fpm=PHP"
+    if [ -e "$UNIT_DIR/plusemu-camera.service" ]; then services+=,plusemu-camera=Camera; fi
+    if [ -e "$UNIT_DIR/atom-rust.service" ]; then services+=',atom-rust=Website API,atom-nuxt=Website'; fi
+    printf '%s' "$services"
+}
+
 manager_settings() { # the hotel paths and services Manager reads; an update adds the ones an older install lacks
     cat <<EOF
 HOTEL_FILES_PATH=$HOTEL_ROOT/hotel-files
@@ -1758,6 +1771,176 @@ EOF
     mv -T "$credentials" "$MANAGER_CREDENTIALS"
     mv -T "$stage" "$MANAGER_DIR"
 )
+
+# The plus-manager-system command. Plus Manager runs it as root through sudo, so it allows only what the Manager
+# needs: the listed services, publishing its own nginx sites, and a part of ufw.
+manager_system() {
+    case ${1:-} in
+        service)
+            [ "$#" = 3 ] || manager_system_usage
+            manager_system_service "$2" "$3"
+            ;;
+        nginx)
+            case "$#:${2:-}" in
+                2:test) manager_system_nginx_test ;;
+                2:reload) exec systemctl reload nginx ;;
+                *) manager_system_usage ;;
+            esac
+            ;;
+        firewall)
+            shift
+            manager_system_firewall "$@"
+            ;;
+        *) manager_system_usage ;;
+    esac
+}
+
+manager_system_usage() {
+    echo 'Usage: plus-manager-system service <status|logs|start|stop|restart> <name> | nginx <test|reload> | firewall <ufw arguments>' >&2
+    exit 2
+}
+
+manager_system_listed() { # manager_system_listed <word> <list...>: the word is in the list
+    local item
+    for item in "${@:2}"; do
+        if [ "$item" = "$1" ]; then return 0; fi
+    done
+    return 1
+}
+
+manager_system_service() { # manager_system_service <action> <service>
+    if ! manager_system_listed "$2" "${allowed_services[@]}"; then
+        echo 'Plus Manager may not control this service.' >&2
+        exit 1
+    fi
+    case $1 in
+        status) exec systemctl is-active "$2" ;;
+        logs) exec journalctl -u "$2" -n 200 --no-pager ;;
+        start | restart) exec systemctl "$1" "$2" ;;
+        stop)
+            if manager_system_listed "$2" "${keep_running[@]}"; then
+                echo 'This service must keep running. Restart it instead.' >&2
+                exit 1
+            fi
+            exec systemctl stop "$2"
+            ;;
+    esac
+    echo 'Unknown service action.' >&2
+    exit 1
+}
+
+manager_system_firewall() {
+    case ${1:-} in
+        status | show | allow | deny | reject | limit | delete | prepend | disable) exec "$UFW" "$@" ;;
+        --force) if [ "$#" = 2 ] && [ "$2" = enable ]; then exec "$UFW" --force enable; fi ;;
+    esac
+    echo 'Plus Manager may not run this firewall command.' >&2
+    exit 1
+}
+
+manager_system_nginx_test() { # publishes the Manager's working copy of its sites when it passes the checks and nginx -t
+    local fd text previous='' output limit=262144
+    # Every check reads the one open file, so a link or a swap after the checks cannot change what is published.
+    if ! { exec {fd}< "$nginx_working"; } 2> /dev/null; then
+        echo 'Cannot open the Plus Manager copy of the nginx sites.' >&2
+        exit 1
+    fi
+    case $(stat -c '%F:%U' - <&"$fd") in
+        "regular file:$MANAGER_USER" | "regular empty file:$MANAGER_USER") ;;
+        *)
+            echo 'The Plus Manager copy of the nginx sites must be a regular file of the Manager user.' >&2
+            exit 1
+            ;;
+    esac
+    IFS= read -r -N "$((limit + 1))" text <&"$fd" || true
+    exec {fd}<&-
+    if [ "${#text}" -gt "$limit" ]; then
+        echo 'The Plus Manager copy of the nginx sites is larger than 256 KiB.' >&2
+        exit 1
+    fi
+    manager_system_check_sites "$text" || exit 1
+    if [ -f "$MANAGER_NGINX_SITES" ]; then
+        previous=$(cat "$MANAGER_NGINX_SITES"; printf x)
+        previous=${previous%x}
+    fi
+    if ! manager_system_publish "$text"; then
+        echo 'Could not write the nginx sites.' >&2
+        exit 1
+    fi
+    if ! output=$(nginx -t 2>&1); then
+        manager_system_publish "$previous" || echo 'Could not put the previous nginx sites back.' >&2
+        printf '%s\n' "$output" >&2
+        exit 1
+    fi
+    printf '%s\n' "$output"
+}
+
+# nginx reads the sites as root, so only server and location blocks with these directives may pass. Others such as
+# include, root, access_log or ssl_certificate_key would let the panel read or write files as root.
+manager_system_check_sites() { # manager_system_check_sites <text>: says "line <n>: <reason>" and fails when a line breaks the rules
+    local line name number=0 depth=0
+    local directives=' listen server_name server_tokens proxy_pass proxy_http_version proxy_set_header proxy_read_timeout proxy_send_timeout proxy_connect_timeout proxy_buffering proxy_redirect client_max_body_size return add_header '
+    local first=$'[^[:cntrl:][:space:]{};#"\'\\]' rest=$'[^[:cntrl:]{};#"\'\\]'
+    local ignored='^[[:blank:]]*(#.*)?$' server='^[[:blank:]]*server[[:blank:]]+\{[[:blank:]]*$' close='^[[:blank:]]*\}[[:blank:]]*$'
+    local location="^[[:blank:]]*location[[:blank:]]$first$rest*\\{[[:blank:]]*\$"
+    local directive="^[[:blank:]]*([a-z_]+)[[:blank:]]$first$rest*;[[:blank:]]*\$"
+    while IFS= read -r line; do
+        number=$((number + 1))
+        if [[ $line =~ $ignored ]]; then
+            continue
+        elif [[ $line =~ $server ]]; then
+            if [ "$depth" != 0 ]; then echo "line $number: a server block must not be inside another block" >&2; return 1; fi
+            depth=1
+        elif [[ $line =~ $location ]]; then
+            if [ "$depth" = 0 ]; then echo "line $number: a location block must be inside a server block" >&2; return 1; fi
+            depth=$((depth + 1))
+        elif [[ $line =~ $close ]]; then
+            if [ "$depth" = 0 ]; then echo "line $number: this } closes no block" >&2; return 1; fi
+            depth=$((depth - 1))
+        elif [[ $line =~ $directive ]]; then
+            name=${BASH_REMATCH[1]}
+            if [[ $directives != *" $name "* ]]; then echo "line $number: $name is not allowed" >&2; return 1; fi
+            if [ "$depth" = 0 ]; then echo "line $number: $name must be inside a server block" >&2; return 1; fi
+        else
+            echo "line $number: only one simple statement per line is allowed, without quotes, backslashes or control characters" >&2
+            return 1
+        fi
+    done <<< "$text"
+    if [ "$depth" != 0 ]; then
+        echo "line $number: a block is not closed" >&2
+        return 1
+    fi
+}
+
+manager_system_publish() { # manager_system_publish <text>: replaces the published sites through a new file in the same folder
+    local next
+    next=$(mktemp "$MANAGER_NGINX_SITES.XXXXXX") || return 1
+    if printf '%s' "$1" > "$next" && chmod 644 "$next" && mv -f "$next" "$MANAGER_NGINX_SITES"; then return 0; fi
+    rm -f "$next"
+    return 1
+}
+
+write_manager_system_command() {
+    local nginx_working=$MANAGER_DIR/storage/app/nginx/sites.conf next
+    local -a allowed_services keep_running
+    IFS=, read -ra allowed_services <<< "$(manager_services)"
+    allowed_services=("${allowed_services[@]%%=*}")
+    IFS=, read -ra keep_running <<< "$MANAGER_KEEP_RUNNING"
+    mkdir -p "${MANAGER_SYSTEM_COMMAND%/*}"
+    next=$(mktemp "$MANAGER_SYSTEM_COMMAND.XXXXXX")
+    {
+        echo '#!/usr/bin/env bash'
+        echo '# Installed by the PlusEMU installer. Plus Manager runs it through sudo to control services, nginx and ufw.'
+        echo 'set -Eeuo pipefail'
+        echo 'LC_ALL=C'
+        declare -p MANAGER_USER MANAGER_NGINX_SITES UFW nginx_working allowed_services keep_running
+        declare -f manager_system manager_system_usage manager_system_listed manager_system_service manager_system_firewall \
+            manager_system_nginx_test manager_system_check_sites manager_system_publish
+        echo 'manager_system "$@"'
+    } > "$next"
+    chmod 755 "$next"
+    mv -f "$next" "$MANAGER_SYSTEM_COMMAND"
+}
 
 manager_site() {
     local login_limits housekeeping_limits conn_limit
