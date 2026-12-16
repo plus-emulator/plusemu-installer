@@ -93,7 +93,10 @@ MANAGER_REPO=plus-emulator/plus-manager
 MANAGER_CREDENTIALS=/etc/plusemu/manager-login
 MANAGER_USER=plus-manager
 MANAGER_SYSTEM_COMMAND=/usr/local/sbin/plus-manager-system
+MANAGER_MAINTENANCE_COMMAND=/usr/local/sbin/plus-manager-maintenance
+MANAGER_SUDOERS=/etc/sudoers.d/plus-manager
 MANAGER_NGINX_SITES=/etc/nginx/plus-manager/sites.conf
+MANAGER_NGINX_INCLUDE=/etc/nginx/conf.d/plus-manager-sites.conf
 # The Manager itself needs nginx and MariaDB, so it may restart them but never stop them.
 MANAGER_KEEP_RUNNING=nginx,mariadb
 UFW=/usr/sbin/ufw
@@ -1686,7 +1689,8 @@ manager_services() { # the services Plus Manager may control, as name=Label pair
     printf '%s' "$services"
 }
 
-manager_settings() { # the hotel paths and services Manager reads; an update adds the ones an older install lacks
+manager_settings() { # the settings Manager reads; every Manager setup adds the ones .env lacks and keeps the present ones
+    local ports
     cat <<EOF
 HOTEL_FILES_PATH=$HOTEL_ROOT/hotel-files
 FIGURE_XML_PATH=$HOTEL_ROOT/emulator/Config/figuredata.xml
@@ -1695,9 +1699,18 @@ CLIENT_UI_CONFIG=$HOTEL_ROOT/client/configuration/ui-config.json
 EMULATOR_PLUGINS_PATH=$HOTEL_ROOT/emulator/plugins
 ASSET_ROOTS="Furniture=$HOTEL_ROOT/hotel-files/assets/furniture,Icons=$HOTEL_ROOT/hotel-files/c_images/hof_furni/icons,Clothing=$HOTEL_ROOT/hotel-files/assets/figure"
 EMULATOR_SERVICE=plusemu
-SERVICES=plusemu=Emulator
+SERVICES="$(manager_services)"
+SERVICES_KEEP_RUNNING=$MANAGER_KEEP_RUNNING
+SERVICE_CONTROL_COMMAND=/usr/bin/sudo -n $MANAGER_SYSTEM_COMMAND service
+NGINX_CONFIG=$MANAGER_DIR/storage/app/nginx/sites.conf
+NGINX_CONTROL_COMMAND=/usr/bin/sudo -n $MANAGER_SYSTEM_COMMAND nginx
 HAB_CONVERTER=/usr/local/bin/hab-converter
 EOF
+    if ! is_local && [ -x "$UFW" ]; then
+        ports=$({ echo 22; (sshd -T 2> /dev/null || true) | awk '/^port / {print $2}'; } | awk '!seen[$0]++' | paste -sd,)
+        printf 'FIREWALL_COMMAND=/usr/bin/sudo -n %s firewall\nFIREWALL_PROTECTED_PORTS=%s\n' "$MANAGER_SYSTEM_COMMAND" "$ports"
+    fi
+    if [ -e "$MANAGER_MAINTENANCE_COMMAND" ]; then echo MAINTENANCE_ENABLED=true; fi
 }
 
 manager_grants() { # manager_grants <database user>: the hotel tables Manager may use, the same as Get-ManagerGrants in install.ps1; granting again is safe
@@ -1773,6 +1786,155 @@ EOF
     mv -T "$credentials" "$MANAGER_CREDENTIALS"
     mv -T "$stage" "$MANAGER_DIR"
 )
+
+manager_env_add() { # manager_env_add <line...>: adds settings to the end of the Manager's .env, as the Manager user
+    local -a lines=("$@")
+    if [ -n "$(tail -c 1 "$MANAGER_DIR/.env")" ]; then lines=('' "${lines[@]}"); fi
+    printf '%s\n' "${lines[@]}" | runuser -u "$MANAGER_USER" -- env -i -C "$MANAGER_DIR" PATH=/usr/bin:/bin tee -a .env > /dev/null ||
+        die "Could not update the Plus Manager settings."
+}
+
+manager_browser() ( # creates the read-only database browser account and saves it in BROWSER_DATABASE_URL
+    set +x
+    local password
+    password=$(openssl rand -hex 32)
+    [[ $password =~ ^[0-9a-f]{64}$ ]] || die "Could not generate the password of the database browser account."
+    # The database prints parts of a failed statement, and these statements hold the password.
+    sql 2> /dev/null <<EOF || die "Could not create the database browser account for Plus Manager. Nothing was saved."
+CREATE USER IF NOT EXISTS 'plus_browser'@'127.0.0.1' IDENTIFIED BY '$password' WITH MAX_USER_CONNECTIONS 3 MAX_STATEMENT_TIME 3;
+ALTER USER 'plus_browser'@'127.0.0.1' IDENTIFIED BY '$password';
+GRANT SELECT, UPDATE ON \`plus\`.* TO 'plus_browser'@'127.0.0.1';
+CREATE DATABASE IF NOT EXISTS plus_manager_guard;
+CREATE SQL SECURITY DEFINER VIEW IF NOT EXISTS plus_manager_guard.row_tables AS
+SELECT t.TABLE_SCHEMA AS db_name, t.TABLE_NAME AS table_name
+FROM information_schema.TABLES t
+WHERE t.TABLE_SCHEMA = 'plus' AND t.TABLE_TYPE='BASE TABLE' AND t.ENGINE='InnoDB'
+AND NOT EXISTS (
+    SELECT 1 FROM information_schema.TRIGGERS g
+    WHERE g.EVENT_OBJECT_SCHEMA=t.TABLE_SCHEMA AND g.EVENT_OBJECT_TABLE=t.TABLE_NAME)
+AND NOT EXISTS (
+    SELECT 1 FROM information_schema.KEY_COLUMN_USAGE k
+    WHERE k.REFERENCED_TABLE_SCHEMA=t.TABLE_SCHEMA AND k.REFERENCED_TABLE_NAME=t.TABLE_NAME);
+GRANT SELECT ON plus_manager_guard.row_tables TO 'plus_browser'@'127.0.0.1';
+EOF
+    manager_env_add "BROWSER_DATABASE_URL=mysql://plus_browser:$password@127.0.0.1:3306/plus"
+)
+
+manager_maintenance() { # installs the maintenance helper of the installed Manager version; a failed download keeps the helper that is there
+    local tag download
+    tag=$(manager_installed_version)
+    download=$(mktemp)
+    if [ -n "$tag" ] && curl -fsSL --retry 3 "https://raw.githubusercontent.com/$MANAGER_REPO/$tag/scripts/maintenance.py" -o "$download" &&
+        install -o root -g root -m 0700 "$download" "$MANAGER_MAINTENANCE_COMMAND"; then
+        rm -f "$download"
+        return
+    fi
+    rm -f "$download"
+    if [ -e "$MANAGER_MAINTENANCE_COMMAND" ]; then
+        say "      ${yellow}Could not download the Plus Manager maintenance helper. The installed one stays.${reset}"
+    else
+        say "      ${yellow}Could not download the Plus Manager maintenance helper, so maintenance stays off. Retry with: sudo plusemu-update --install-manager${reset}"
+    fi
+}
+
+manager_sudoers() { # lets the Manager user run the two root helpers through sudo; visudo checks the file before it is used
+    local next
+    next=$(mktemp "$MANAGER_SUDOERS.XXXXXX")
+    cat > "$next" <<EOF
+$MANAGER_USER ALL=(root) NOPASSWD: $MANAGER_SYSTEM_COMMAND
+$MANAGER_USER ALL=(root) NOPASSWD: $MANAGER_MAINTENANCE_COMMAND status, $MANAGER_MAINTENANCE_COMMAND start *
+EOF
+    if ! chmod 440 "$next" || ! visudo -cf "$next" || ! mv -f "$next" "$MANAGER_SUDOERS"; then
+        rm -f "$next"
+        die "Could not give Plus Manager its sudo rights. Check $LOG."
+    fi
+}
+
+manager_nginx_files() { # the published Manager sites, the nginx include for them and the Manager's own working copy
+    local working=$MANAGER_DIR/storage/app/nginx/sites.conf include="include $MANAGER_NGINX_SITES;"
+    install -d -o root -g root -m 755 "${MANAGER_NGINX_SITES%/*}"
+    if [ ! -e "$MANAGER_NGINX_SITES" ]; then install -o root -g root -m 644 /dev/null "$MANAGER_NGINX_SITES"; fi
+    if [ ! -e "$working" ]; then
+        runuser -u "$MANAGER_USER" -- install -d -m 700 "${working%/*}"
+        runuser -u "$MANAGER_USER" -- install -m 600 "$MANAGER_NGINX_SITES" "$working"
+    fi
+    if [ "$(cat "$MANAGER_NGINX_INCLUDE" 2> /dev/null)" != "$include" ]; then
+        printf '%s\n' "$include" > "$MANAGER_NGINX_INCLUDE"
+        chmod 644 "$MANAGER_NGINX_INCLUDE"
+        if ! nginx -t; then
+            rm -f "$MANAGER_NGINX_INCLUDE"
+            die "nginx refused the Plus Manager sites in $MANAGER_NGINX_SITES. Check $LOG, then run sudo plusemu-update --install-manager again."
+        fi
+        systemctl reload nginx || die "Could not reload nginx. Check: sudo nginx -t"
+    fi
+}
+
+manager_unit() {
+    cat <<EOF
+[Unit]
+Description=Plus Manager
+After=network.target mariadb.service
+
+[Service]
+User=$MANAGER_USER
+WorkingDirectory=$MANAGER_DIR
+ExecStart=$MANAGER_DIR/plus-manager serve --host 127.0.0.1 --port 8000
+Restart=on-failure
+UMask=0077
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=full
+ReadOnlyPaths=$MANAGER_DIR
+ReadWritePaths=$MANAGER_DIR/storage -${MANAGER_NGINX_SITES%/*} -/etc/ufw
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+manager_access() { # manager_access <variable>: gives Plus Manager the access it needs; sets <variable> to yes when .env or the unit changed
+    local env_file=$MANAGER_DIR/.env unit=$UNIT_DIR/plus-manager.service user line outcome=no
+    local -a missing=() added=()
+    command -v sudo > /dev/null || missing+=(sudo)
+    command -v python3 > /dev/null || missing+=(python3)
+    if [ "${#missing[@]}" -gt 0 ]; then
+        DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get install -o DPkg::Lock::Timeout=300 -y --no-install-recommends "${missing[@]}" ||
+            die "Could not install ${missing[*]}, which Plus Manager needs."
+    fi
+    user=$(env_value "$env_file" HOTEL_DATABASE_URL | sed -n 's|^mysql://\(manager_[A-Za-z0-9]*\):.*|\1|p')
+    if [ -n "$user" ]; then
+        manager_grants "$user" | sql || die "Could not give Plus Manager access to the hotel tables it needs."
+    fi
+    if ! grep -q '^BROWSER_DATABASE_URL=' "$env_file"; then
+        manager_browser || exit 1
+        outcome=yes
+    fi
+    manager_maintenance
+    write_manager_system_command
+    manager_sudoers
+    manager_nginx_files
+
+    if grep -qx 'SERVICES=plusemu=Emulator' "$env_file"; then
+        runuser -u "$MANAGER_USER" -- env -i -C "$MANAGER_DIR" PATH=/usr/bin:/bin \
+            sed -i "s/^SERVICES=plusemu=Emulator\$/SERVICES=\"$(manager_services)\"/" .env || die "Could not update the Plus Manager settings."
+        outcome=yes
+    fi
+    while IFS= read -r line; do
+        grep -q "^${line%%=*}=" "$env_file" || added+=("$line")
+    done < <(manager_settings)
+    if [ "${#added[@]}" -gt 0 ]; then
+        manager_env_add "${added[@]}"
+        outcome=yes
+    fi
+
+    if [ "$(cat "$unit" 2> /dev/null)" != "$(manager_unit)" ]; then
+        manager_unit > "$unit"
+        systemctl daemon-reload
+        outcome=yes
+    fi
+    printf -v "$1" '%s' "$outcome"
+    ok "Plus Manager can control the hotel services, the web server and the database."
+}
 
 # The plus-manager-system command. Plus Manager runs it as root through sudo, so it allows only what the Manager
 # needs: the listed services, publishing its own nginx sites, and a part of ufw.
@@ -2137,7 +2299,7 @@ sync_manager_r2() (
 )
 
 install_manager() {
-    local unit=$UNIT_DIR/plus-manager.service
+    local unit=$UNIT_DIR/plus-manager.service access_changed
     if [ ! -e "$MANAGER_DIR" ]; then
         if [ -e "$unit" ] || [ -e "$MANAGER_CREDENTIALS" ]; then
             die "Found an existing Manager service or login without $MANAGER_DIR. Check the installation first."
@@ -2157,31 +2319,9 @@ install_manager() {
         die "Found an incomplete installation in $MANAGER_DIR. Check it before installing Plus Manager."
     fi
 
-    if [ ! -f "$unit" ]; then
-        cat > "$unit" <<EOF
-[Unit]
-Description=Plus Manager
-After=network.target mariadb.service
-
-[Service]
-User=plus-manager
-WorkingDirectory=$MANAGER_DIR
-ExecStart=$MANAGER_DIR/plus-manager serve --host 127.0.0.1 --port 8000
-Restart=on-failure
-UMask=0077
-NoNewPrivileges=true
-PrivateTmp=true
-ProtectHome=true
-ProtectSystem=full
-ReadOnlyPaths=$MANAGER_DIR
-ReadWritePaths=$MANAGER_DIR/storage
-
-[Install]
-WantedBy=multi-user.target
-EOF
-    fi
-    systemctl daemon-reload
+    manager_access access_changed
     sync_manager_r2
+    if [ "$access_changed" = yes ] && systemctl is-active --quiet plus-manager; then systemctl restart plus-manager; fi
     systemctl enable --now plus-manager
     manager_wait || die "Plus Manager did not start. Check sudo journalctl -u plus-manager -n 50."
     if [ -f "$MANAGER_CREDENTIALS" ]; then say "  First login: sudo cat $MANAGER_CREDENTIALS"; fi
@@ -2198,7 +2338,7 @@ EOF
 }
 
 manager_replace() ( # manager_replace <installed tag> <new tag>: puts in the new version and brings the old one back if anything fails
-    local current=$1 latest=$2 stage previous=$MANAGER_DIR.previous stopped=no swapped=no user item
+    local current=$1 latest=$2 stage previous=$MANAGER_DIR.previous stopped=no swapped=no item access_changed
     local -a run=(runuser -u plus-manager -- env -i -C "$MANAGER_DIR" HOME="$MANAGER_DIR" PATH=/usr/bin:/bin)
     stage=$(mktemp -d "$MANAGER_DIR.XXXXXXXX")
     # shellcheck disable=SC2317,SC2329 # Called by the EXIT trap.
@@ -2241,17 +2381,11 @@ manager_replace() ( # manager_replace <installed tag> <new tag>: puts in the new
         mv "$item" "$MANAGER_DIR/" || die "Could not replace the Plus Manager files."
     done < <(find "$stage" -mindepth 1 -maxdepth 1 ! -name storage ! -name .build -print0)
     "${run[@]}" mkdir -p storage/app storage/logs || die "Could not prepare the Plus Manager storage folder."
-    while IFS= read -r item; do
-        grep -q "^${item%%=*}=" "$MANAGER_DIR/.env" || printf '%s\n' "$item" >> "$MANAGER_DIR/.env" || die "Could not update the Plus Manager settings."
-    done < <(manager_settings)
     ok "Kept your settings, accounts and uploads."
     say "      Updating the Manager database."
     "${run[@]}" ./plus-manager migrate --force || die "The Manager database update failed."
-    user=$(env_value "$MANAGER_DIR/.env" HOTEL_DATABASE_URL | sed -n 's|^mysql://\(manager_[A-Za-z0-9]*\):.*|\1|p')
-    if [ -n "$user" ]; then
-        manager_grants "$user" | sql || die "Could not give Plus Manager access to the hotel tables it needs."
-    fi
     printf '%s\n' "$latest" > "$MANAGER_DIR/.plusemu-installer" || die "Could not save the Plus Manager version."
+    manager_access access_changed
     ok "Updated the Manager database and hotel access."
 
     step "Starting Plus Manager $latest"
@@ -2261,7 +2395,7 @@ manager_replace() ( # manager_replace <installed tag> <new tag>: puts in the new
 )
 
 update_manager() {
-    local current latest url
+    local current latest url access_changed
     STEP=0 TOTAL_STEPS=4
     step "Checking for a new Plus Manager"
     [ -e "$MANAGER_DIR" ] || die "Plus Manager is not installed on this server. Add it with: sudo plusemu-update --install-manager"
@@ -2274,8 +2408,13 @@ update_manager() {
     latest=$(manager_latest) || die "Could not find the newest Plus Manager release. Check the internet connection and try again."
     url=$(env_value "$MANAGER_DIR/.env" APP_URL)/login
     if [ "$current" = "$latest" ]; then
+        manager_access access_changed
+        if [ "$access_changed" = yes ] && systemctl is-active --quiet plus-manager; then
+            systemctl restart plus-manager
+            manager_wait || die "Plus Manager did not start. Check sudo journalctl -u plus-manager -n 50."
+        fi
         say ""
-        say "${green}${bold}✓ Plus Manager $current is already the newest version.${reset} Nothing was changed."
+        say "${green}${bold}✓ Plus Manager $current is already the newest version.${reset}"
         say "  Sign in at $url"
         return
     fi
