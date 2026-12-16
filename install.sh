@@ -2065,6 +2065,8 @@ manager_system_check_sites() { # manager_system_check_sites <text>: says "line <
             name=${BASH_REMATCH[1]}
             if [[ $directives != *" $name "* ]]; then echo "line $number: $name is not allowed" >&2; return 1; fi
             if [ "$depth" = 0 ]; then echo "line $number: $name must be inside a server block" >&2; return 1; fi
+            # nginx creates a listen socket file as root, at any path.
+            if [ "$name" = listen ] && [[ $line == *unix:* ]]; then echo "line $number: listen must use a port, not a Unix socket" >&2; return 1; fi
         else
             echo "line $number: only one simple statement per line is allowed, without quotes, backslashes or control characters" >&2
             return 1
