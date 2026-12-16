@@ -1700,14 +1700,15 @@ HAB_CONVERTER=/usr/local/bin/hab-converter
 EOF
 }
 
-manager_grants() { # manager_grants <database user>: the hotel tables Manager may use; granting again is safe
+manager_grants() { # manager_grants <database user>: the hotel tables Manager may use, the same as Get-ManagerGrants in install.ps1; granting again is safe
     cat <<EOF
 GRANT SELECT, INSERT, UPDATE ON plus.furniture TO '$1'@'127.0.0.1';
-GRANT SELECT, INSERT, UPDATE ON plus.catalog_pages TO '$1'@'127.0.0.1';
+GRANT SELECT, INSERT, UPDATE, DELETE ON plus.catalog_pages TO '$1'@'127.0.0.1';
 GRANT SELECT, INSERT, UPDATE ON plus.catalog_offers TO '$1'@'127.0.0.1';
-GRANT SELECT, INSERT ON plus.catalog_page_offers TO '$1'@'127.0.0.1';
+GRANT SELECT, INSERT, UPDATE (page_id, position), DELETE ON plus.catalog_page_offers TO '$1'@'127.0.0.1';
 GRANT SELECT, INSERT ON plus.catalog_offer_products TO '$1'@'127.0.0.1';
-GRANT SELECT, UPDATE ON plus.server_settings TO '$1'@'127.0.0.1';
+GRANT SELECT, INSERT, UPDATE (image), DELETE ON plus.catalog_page_images TO '$1'@'127.0.0.1';
+GRANT SELECT ON plus.catalog_page_texts TO '$1'@'127.0.0.1';
 GRANT SELECT, INSERT, UPDATE (name, description, weight, security_level, badge_code, is_staff, is_hidden), DELETE ON plus.roles TO '$1'@'127.0.0.1';
 GRANT SELECT, INSERT, DELETE ON plus.role_permissions TO '$1'@'127.0.0.1';
 GRANT SELECT, INSERT, UPDATE (value), DELETE ON plus.role_limits TO '$1'@'127.0.0.1';
@@ -1715,6 +1716,7 @@ GRANT SELECT ON plus.acl_permissions TO '$1'@'127.0.0.1';
 GRANT SELECT (role_id) ON plus.user_roles TO '$1'@'127.0.0.1';
 GRANT SELECT (required_permission) ON plus.navigator_categories TO '$1'@'127.0.0.1';
 GRANT SELECT (required_permission) ON plus.room_models TO '$1'@'127.0.0.1';
+GRANT SELECT, UPDATE ON plus.server_settings TO '$1'@'127.0.0.1';
 EOF
 }
 
