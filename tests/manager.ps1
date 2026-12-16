@@ -175,7 +175,11 @@ try {
     function Stop-Service { $script:services += 'stop' }
     function Start-Manager($Dir) { $script:services += 'start' }
     function Grant-ManagerAccess($Dir) { $script:access++ }
-    function Sql($Query) { $script:grants += $Query }
+    function Sql($Query) {
+        Assert ($Query -notmatch 'IDENTIFIED BY') 'A password went to Sql, which puts it on the command line and its errors in the log'
+        $script:grants += $Query
+    }
+    function Send-SecretSql($Text) { $script:grants += $Text }
     function Run {
         param([string]$Exe, [Parameter(ValueFromRemainingArguments = $true)][string[]]$Arguments)
         if ($Exe -eq 'sc.exe') { $null = & sc.exe @Arguments; return }

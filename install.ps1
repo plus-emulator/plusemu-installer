@@ -4816,10 +4816,20 @@ function Grant-ManagerServiceControl($Name) {
     Run sc.exe sdset $Name $granted
 }
 
+# Runs SQL that holds a password. stdin keeps it off the command line, and errors stay out of the log.
+function Send-SecretSql($Text) {
+    $maria = Get-MariaDb
+    $env:MYSQL_PWD = $state.DbRootPassword
+    try {
+        $null = $Text | & $maria -uroot --skip-ssl 2>$null
+        if ($LASTEXITCODE) { throw 'A database command failed. Check that MariaDB runs and the hotel schema exists.' }
+    } finally { Remove-Item Env:MYSQL_PWD -ErrorAction SilentlyContinue }
+}
+
 # Creates the read-only database browser account. Returns its BROWSER_DATABASE_URL line.
 function New-ManagerBrowser {
     $password = New-Secret 64
-    $null = Sql @"
+    Send-SecretSql @"
 CREATE USER IF NOT EXISTS 'plus_browser'@'127.0.0.1' IDENTIFIED BY '$password' WITH MAX_USER_CONNECTIONS 3 MAX_STATEMENT_TIME 3;
 ALTER USER 'plus_browser'@'127.0.0.1' IDENTIFIED BY '$password';
 GRANT SELECT, UPDATE ON ``plus``.* TO 'plus_browser'@'127.0.0.1';
