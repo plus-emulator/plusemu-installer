@@ -4968,7 +4968,6 @@ function Invoke-UpdateManager {
         Say ''
         Say "Plus Manager is updated to $latest." 'Green'
         Say "  Sign in at $url"
-        Say '  Next time, update it with: plusemu-update -UpdateManager'
     } finally { $lock.Dispose() }
 }
 

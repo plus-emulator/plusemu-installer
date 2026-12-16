@@ -2100,7 +2100,6 @@ update_manager() {
     say ""
     say "${green}${bold}✓ Plus Manager is updated to $latest.${reset}"
     say "  Sign in at $url"
-    say "  Next time, update it with: sudo plusemu-update --update-manager"
     say ""
 }
 
