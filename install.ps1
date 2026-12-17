@@ -95,6 +95,8 @@ $UpdateCommand = Join-Path $StateDir 'plusemu-update.ps1'
 $CleanupScript = Join-Path $StateDir 'plusemu-cleanup.ps1'
 $NightlyRoot   = Join-Path $BackupRoot 'nightly'
 $BackupScript  = Join-Path $StateDir 'plusemu-backup.ps1'
+$ManagerHelper = 'PlusManagerSystem'
+$ManagerHelperPipe = '\\.\pipe\plus-manager-system'
 $BackupLog     = Join-Path $StateDir 'backup.log'
 $KeepNightly   = 7
 $BackupLockWait = 3600
@@ -4855,7 +4857,42 @@ function Get-ManagerSettings {
         'EMULATOR_SERVICE=PlusEMU'
         "SERVICES=`"$(@($services.Keys | ForEach-Object { "$_=$($services[$_])" }) -join ',')`""
         'SERVICES_KEEP_RUNNING=W3SVC,MariaDB'
+        if (Get-Service $ManagerHelper -ErrorAction SilentlyContinue) {
+            "SYSTEM_HELPER_PIPE=$ManagerHelperPipe"
+            'MAINTENANCE_ENABLED=true'
+            "FIREWALL_PROTECTED_PORTS=$((Get-ProtectedPorts) -join ',')"
+        }
     )
+}
+
+# The ports a firewall rule from the panel may never block: remote desktop, and SSH when it is installed.
+function Get-ProtectedPorts {
+    $rdp = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -ErrorAction SilentlyContinue).PortNumber
+    $ports = @(if ($rdp) { [int]$rdp } else { 3389 })
+    if (Get-Service sshd -ErrorAction SilentlyContinue) { $ports += 22 }
+    return $ports | Sort-Object -Unique
+}
+
+function Test-ManagerHelperVersion($Dir) {
+    $version = Get-ManagerVersion $Dir
+    return [bool]$version -and [version]$version.TrimStart('v') -ge [version]'0.13.0'
+}
+
+# Plus Manager 0.13.0 and newer ask this LocalSystem service, over a locked pipe, for firewall, IIS site and
+# maintenance changes. Its logs and IIS sites stay in the installer folder, where the Manager cannot write.
+function Install-ManagerHelper($Dir) {
+    if (-not (Test-ManagerHelperVersion $Dir)) { return }
+    $service = Get-CimInstance Win32_Service -Filter "Name='$ManagerHelper'"
+    $shawl = Join-Path $Dir 'shawl.exe'
+    if ($service -and ($service.PathName -replace '"','') -notlike "$shawl *") { throw "A different $ManagerHelper service already exists." }
+    if (-not $service) {
+        $logs = Join-Path $StateDir 'manager-system'
+        New-Item -ItemType Directory -Force -Path $logs | Out-Null
+        Run $shawl add --name $ManagerHelper --cwd $Dir --log-dir $logs '--' "$Dir\plus-manager.exe" system-helper `
+            --allow (Get-ManagerSid) --pipe $ManagerHelperPipe --state-dir $StateDir --sites-dir (Join-Path $StateDir 'manager-sites')
+        Run sc.exe config $ManagerHelper start= auto
+    }
+    if ((Get-Service $ManagerHelper).Status -ne 'Running') { Start-Service $ManagerHelper }
 }
 
 # The hotel tables Manager may use. Granting again is safe.
@@ -4995,6 +5032,7 @@ GRANT SELECT ON plus_manager_guard.row_tables TO 'plus_browser'@'127.0.0.1';
 
 # Gives Plus Manager the database access, settings and service rights it needs. Returns $true when .env changed.
 function Set-ManagerAccess($Dir) {
+    Install-ManagerHelper $Dir
     $config = Get-Content "$Dir/.env" -Raw
     if ($config -match '(?m)^HOTEL_DATABASE_URL=mysql://(manager_[A-Za-z0-9]+):') {
         $null = Sql (Get-ManagerGrants "'$($Matches[1])'@'127.0.0.1'")
@@ -5097,6 +5135,7 @@ function Grant-ManagerAccess($Dir) {
 }
 
 function Start-Manager($Dir) {
+    if (Get-Service $ManagerHelper -ErrorAction SilentlyContinue) { Start-Service $ManagerHelper }
     Start-Service PlusManager
     for ($i = 0; $i -lt 30; $i++) {
         if (Test-PortAnswers 8000) { break }
@@ -5111,6 +5150,7 @@ function Start-Manager($Dir) {
 
 function Stop-Manager($Dir) {
     Stop-Service PlusManager
+    if (Get-Service $ManagerHelper -ErrorAction SilentlyContinue) { Stop-Service $ManagerHelper }
     for ($i = 0; $i -lt 30; $i++) {
         if (-not (Get-Process plus-manager -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq "$Dir\plus-manager.exe" })) { return }
         Start-Sleep 1
@@ -5165,10 +5205,14 @@ function Update-ManagerFiles($Current, $Latest) {
             Say "  Putting back Plus Manager $(if ($Current) { $Current } else { 'as it was' })." 'Yellow'
             try {
                 Stop-Service PlusManager -ErrorAction SilentlyContinue
+                Stop-Service $ManagerHelper -ErrorAction SilentlyContinue
                 if ($swapped) {
                     Remove-Item $dir -Recurse -Force
                     Move-Item $previous $dir
                     Grant-ManagerAccess $dir
+                }
+                if ((Get-Service $ManagerHelper -ErrorAction SilentlyContinue) -and -not (Test-ManagerHelperVersion $dir)) {
+                    Run sc.exe delete $ManagerHelper
                 }
                 Start-Manager $dir
                 Say '  Plus Manager runs as before. Your accounts and settings are unchanged.' 'Green'
