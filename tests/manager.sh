@@ -246,10 +246,10 @@ EOF
 if [[ $(<"$tmp/grants") != *"$guard"* ]]; then echo 'The browser guard view differs from browser-grants.py' >&4; exit 1; fi
 services="plusemu=Emulator,nginx=Web server,mariadb=Database,php$PHP-fpm=PHP"
 for line in "SERVICES=\"$services\"" 'SERVICES_KEEP_RUNNING=nginx,mariadb' \
-    "SERVICE_CONTROL_COMMAND=/usr/bin/sudo -n $MANAGER_SYSTEM_COMMAND service" \
+    "SERVICE_CONTROL_COMMAND=\"/usr/bin/sudo -n $MANAGER_SYSTEM_COMMAND service\"" \
     "NGINX_CONFIG=$MANAGER_DIR/storage/app/nginx/sites.conf" \
-    "NGINX_CONTROL_COMMAND=/usr/bin/sudo -n $MANAGER_SYSTEM_COMMAND nginx" \
-    "FIREWALL_COMMAND=/usr/bin/sudo -n $MANAGER_SYSTEM_COMMAND firewall" \
+    "NGINX_CONTROL_COMMAND=\"/usr/bin/sudo -n $MANAGER_SYSTEM_COMMAND nginx\"" \
+    "FIREWALL_COMMAND=\"/usr/bin/sudo -n $MANAGER_SYSTEM_COMMAND firewall\"" \
     'MAINTENANCE_ENABLED=true'; do
     if [ "$(grep -Fxc "$line" "$env_file")" != 1 ]; then echo "Manager setting ${line%%=*} is missing or wrong" >&4; exit 1; fi
 done
@@ -303,6 +303,7 @@ fi
 echo player-data >"$MANAGER_DIR/storage/app/manager.sqlite"
 cp "$env_file" "$tmp/config"
 cp "$tmp/grants" "$tmp/original-grants"
+sed -i -E 's/^(SERVICE_CONTROL_COMMAND|NGINX_CONTROL_COMMAND|FIREWALL_COMMAND)="(.*)"$/\1=\2/' "$env_file"
 old_unit >"$unit"
 echo '# changed by hand' >>"$MANAGER_SYSTEM_COMMAND"
 printf 'server {\n    listen 80;\n}\n' >"$MANAGER_NGINX_SITES"
@@ -333,7 +334,9 @@ if ! cmp -s "$MANAGER_NGINX_SITES" "$nginx_working" || [ "$(stat -c %a "$nginx_w
 fi
 granted_again "$tmp/original-grants"
 sed -i 's/^SERVICES=.*/SERVICES="plusemu=Emulator,mariadb=Database"/' "$env_file"
+sed -i 's|^SERVICE_CONTROL_COMMAND=.*|SERVICE_CONTROL_COMMAND="/opt/custom service"|' "$env_file"
 (main --install-manager)
+grep -Fxq 'SERVICE_CONTROL_COMMAND="/opt/custom service"' "$env_file"
 if ! grep -qx 'SERVICES="plusemu=Emulator,mariadb=Database"' "$env_file"; then echo 'A repeated Manager setup replaced chosen services' >&4; exit 1; fi
 cp "$tmp/config" "$env_file"
 touch "$LOG" "$UPDATE_LOG"
@@ -421,8 +424,8 @@ select_manager
         echo 'SERVICES lacks the camera or the Rust website' >&4; exit 1
     fi
     if grep -q '^FIREWALL_' "$env_file"; then echo 'A local hotel got firewall settings' >&4; exit 1; fi
-    grep -Fxq "SERVICE_CONTROL_COMMAND=/usr/bin/sudo -n $MANAGER_SYSTEM_COMMAND service" "$env_file"
-    grep -Fxq "NGINX_CONTROL_COMMAND=/usr/bin/sudo -n $MANAGER_SYSTEM_COMMAND nginx" "$env_file"
+    grep -Fxq "SERVICE_CONTROL_COMMAND=\"/usr/bin/sudo -n $MANAGER_SYSTEM_COMMAND service\"" "$env_file"
+    grep -Fxq "NGINX_CONTROL_COMMAND=\"/usr/bin/sudo -n $MANAGER_SYSTEM_COMMAND nginx\"" "$env_file"
 )
 (
     UNIT_DIR=$tmp/no-maintenance/systemd
@@ -711,7 +714,13 @@ select_manager
         mkdir -p "$tmp/pkg/public" "$tmp/pkg/storage/app"
         echo new >"$tmp/pkg/public/new.txt"
         echo 'APP_KEY=' >"$tmp/pkg/.env.example"
-        printf '#!/usr/bin/env bash\n[ "$*" = "migrate --force" ] || exit 1\necho migrated >>storage/app/migrations\nexit %s\n' "$1" >"$tmp/pkg/plus-manager"
+        cat >"$tmp/pkg/plus-manager" <<STUB
+#!/usr/bin/env bash
+[ "\$*" = "migrate --force" ] || exit 1
+if grep -Eq '^[A-Z_]+_COMMAND=/usr/bin/sudo ' .env; then exit 1; fi
+echo migrated >>storage/app/migrations
+exit $1
+STUB
         chmod +x "$tmp/pkg/plus-manager"
         tar -czf "$tmp/package.tar.gz" -C "$tmp/pkg" .
         printf '%s  %s\n' "$(sha256sum <"$tmp/package.tar.gz" | cut -d' ' -f1)" "$package" >"$tmp/SHA256SUMS"
@@ -781,6 +790,7 @@ select_manager
     sed -i '/^EMULATOR_SERVICE=/d' "$env_file"
     : >"$tmp/grants"
     make_package 0
+    sed -i -E 's/^(SERVICE_CONTROL_COMMAND|NGINX_CONTROL_COMMAND|FIREWALL_COMMAND)="(.*)"$/\1=\2/' "$env_file"
     (RELEASE=v0.13.0 main update --update-manager)
     [ "$(cat "$MANAGER_DIR/.plusemu-installer")" = v0.13.0 ]
     grep -qx new "$MANAGER_DIR/public/new.txt"
