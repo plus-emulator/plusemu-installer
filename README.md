@@ -52,9 +52,11 @@ The installer asks these questions. Press Enter to accept a suggested answer:
 6. A Discord webhook URL for health alerts (optional, press Enter to skip). See [Health check and Discord alerts](#health-check-and-discord-alerts).
 7. Only with the advanced guide on Linux: whether to install CrowdSec (default no). See [CrowdSec](#crowdsec-advanced-guide-linux).
 
-Before these questions, a new install asks which website to use: `1` PHP (Atom CMS, the default) or `2` Rust (Atom Nuxt and atom-rust, see [Rust website](#rust-website)). Then it asks for the website theme.
+Before these questions, a new install asks which website to use: `1` PHP (Atom CMS) or `2` Rust (the interactive default on x64) (Atom Nuxt and atom-rust, see [Rust website](#rust-website)). Then it asks for the website theme.
 
-After you confirm, the installer runs on its own in about 10 minutes. A [local install](#local-install) asks only questions 3 to 5.
+Press Enter to include Plus Manager. A public install publishes its sign-in page at `https://manager.<your-domain>/login`. Choose **no** to skip it. Unattended installs keep PHP and skip Manager unless you set `PLUSEMU_BACKEND=rust` and `PLUSEMU_MANAGER=1`. Linux arm64 uses PHP.
+
+After you confirm, follow the HTML guide to connect Cloudflare. Windows opens the guide. Linux prints its address and tries to open it on a local desktop. Over SSH, open the printed address on your own computer. Choose whether to use R2 before you create the temporary token. A [local install](#local-install) skips domain setup.
 
 To let players also use Habbo's AIR desktop client, add `--with-air` (Linux) or `-WithAir` (Windows). See [Habbo AIR client](#habbo-air-client).
 
@@ -343,6 +345,8 @@ An unattended run takes the key from `PLUSEMU_SSH_KEY`. With `PLUSEMU_YES=1` it 
 
 The installer asks whether to upload backups to Cloudflare R2. Choose **no** for local backups only. Unattended installs default to local storage. Both options run at 04:00, 10:00, 16:00 and 22:00 server time.
 
+Full backups of installer-managed hotels include `manager/.env` and a snapshot of `manager/manager.sqlite` in `settings.tar.gz`. Restore the database to `storage/app/manager.sqlite` inside the Manager folder with its matching `.env` while Manager is stopped. Keep separate copies of custom asset bundles and other Manager storage. Windows schedules a catch-up run after a missed backup.
+
 On an existing hotel, run `sudo plusemu-update --setup-backups` on Linux or `plusemu-update -SetupBackups` in Administrator PowerShell. With the installer files on disk, use `sudo bash install.sh --setup-backups` or `.\install.ps1 -SetupBackups`. These commands change the backup settings and schedule without updating the hotel.
 
 ### Cloudflare R2
@@ -354,7 +358,7 @@ On an existing hotel, run `sudo plusemu-update --setup-backups` on Linux or `plu
 
 When the installer offers to connect Plus Manager, choose **yes** only if you trust the Manager service with every backup. The bucket key can read passwords and player data, write backups and delete unlocked copies. The default is **no**. To connect later, run backup setup again, select **keep** and approve the connection. In Plus Manager 0.9.0 or later, open **Server > R2 backups**. Choose **Recovery steps** to retrieve a copy on the server. You can delete archives after seven days. Switching to local storage removes this connection.
 
-Backups include passwords and player data. Keep the generated credentials in `/etc/plusemu/r2.conf` or `C:\ProgramData\PlusEMU\r2.conf` private. Only new backups upload. If setup fails, check the installer message and retry with the backup setup command. Local backups continue. A failed setup may leave an empty bucket.
+Backups include passwords and player data. Keep the generated credentials in `/etc/plusemu/r2.conf` or `C:\ProgramData\PlusEMU\r2.conf` private. The next successful run retries missed uploads while the local copies still exist and the destination bucket is unchanged. If setup fails, check the installer message and retry with the backup setup command. Local backups continue. A failed setup may leave an empty bucket.
 
 Run backup setup again to **keep** the current configuration, switch to **local** only or create a **new** bucket. Switching leaves the previous bucket and its contents intact. Revoke its account token when you no longer need it. Objects stay in R2 until you delete them or a lifecycle rule expires them.
 
@@ -644,7 +648,7 @@ python3 tools/language-pack.py build --language de --source <folder with externa
 
 ## Rust website
 
-A new install asks which website to use: `1` PHP (Atom CMS, the default) or `2` Rust. The Rust website is Atom Nuxt (the pages) with atom-rust (the API). `--rust` picks Rust without the question. Atom CMS stays for housekeeping only, at `/housekeeping`. All three use the same database and the same `APP_KEY`, so accounts and two-factor logins work on both.
+A new install asks which website to use: `1` PHP (Atom CMS) or `2` Rust (the interactive default on x64). The Rust website is Atom Nuxt (the pages) with atom-rust (the API). `--rust` picks Rust without the question. Atom CMS stays for housekeeping only, at `/housekeeping`. All three use the same database and the same `APP_KEY`, so accounts and two-factor logins work on both.
 
 **New install:**
 ```bash
@@ -773,7 +777,7 @@ plusemu-update
 
 ### Plus Manager on Linux
 
-On a new Linux hotel, choose **yes** when asked to install [Plus Manager](https://github.com/plus-emulator/plus-manager), or set `PLUSEMU_MANAGER=1`. The default is no. The installer uses your Cloudflare token to publish the sign-in page at `https://manager.<your-domain>/login`. You can open it from any device. You need a Manager account to access the panel.
+On a new Linux hotel, choose **yes** when asked to install [Plus Manager](https://github.com/plus-emulator/plus-manager), or set `PLUSEMU_MANAGER=1`. The interactive default is yes. The installer uses your Cloudflare token to publish the sign-in page at `https://manager.<your-domain>/login`. You can open it from any device. You need a Manager account to access the panel.
 
 To add Manager to an existing hotel or repair an install that only gave you a local address, run this command on its own.
 
@@ -789,13 +793,13 @@ If you do not have the update command, run `sudo bash install.sh --install-manag
 4. The installer waits up to one minute for Cloudflare to serve the new record. If the public check still fails, it shows the HTTP status that Cloudflare answered. Check the proxied DNS record, the certificate for `manager.<your-domain>` and Cloudflare's **Full (strict)** setting, then rerun the command. It keeps existing accounts, data and the installed Manager version. To get a newer version, see [Update Plus Manager](#update-plus-manager). It leaves manual installations in `/opt/plus-manager` alone.
 5. A new address can take up to 30 minutes to work on every network. The installer tells you when this applies.
 
-The installer downloads a ready-made Manager package. For an older release without a Linux package, it builds Manager on the server instead. The install needs 6 GB free under `/opt`, 2 GB of available memory including swap and a free port `8000`. A new hotel still installs if these resources are missing. Add Manager later with the command above. A `--local` hotel keeps [the local sign-in page](http://127.0.0.1:8000/login) and skips Cloudflare.
+The installer downloads a ready-made Manager package. For an older release without a Linux package, it builds Manager on the server instead. The package needs 1 GB free under `/opt` and a free port `8000`. A source build needs 6 GB free and 2 GB of available memory including swap. A new hotel still installs if these resources are missing. Add Manager later with the command above. A `--local` hotel keeps [the local sign-in page](http://127.0.0.1:8000/login) and skips Cloudflare.
 
-Back up `/opt/plus-manager/.env` and `/opt/plus-manager/storage` separately. The service runs as `plus-manager`. It can edit hotel settings and catalogue data. The installer also sets up the database browser, the service controls, the nginx sites, the firewall controls on a server and the maintenance helper. Plus Manager runs these root tasks through `sudo` with two helpers: `/usr/local/sbin/plus-manager-system` and `/usr/local/sbin/plus-manager-maintenance`. Plus Manager cannot stop nginx or MariaDB, but it can restart them. Uploads need write access to the relevant hotel folders. The installer does not install `hab-converter`. See the [Manager setup guide](https://github.com/plus-emulator/plus-manager#connect-your-hotel) for asset imports.
+Back up `/opt/plus-manager/.env` and `/opt/plus-manager/storage` separately. The service runs as `plus-manager`. It can edit hotel settings and catalogue data. The installer also sets up the database browser, the service controls, the nginx sites, the firewall controls on a server and the maintenance helper. Plus Manager runs these root tasks through `sudo` with two helpers: `/usr/local/sbin/plus-manager-system` and `/usr/local/sbin/plus-manager-maintenance`. Plus Manager cannot stop nginx or MariaDB, but it can restart them. The installer gives Manager write access to its asset, game data, client configuration, theme and plugin folders. It checks the download of `hab-converter` before installing it. Limit plugin management to trusted administrators. Plugins can run code as the emulator user. See the [Manager setup guide](https://github.com/plus-emulator/plus-manager#connect-your-hotel) for asset imports.
 
 ### Plus Manager on Windows
 
-Choose **yes** when setup asks whether to install Plus Manager. The default is **no**. For an unattended install, set `$env:PLUSEMU_MANAGER = '1'` first.
+Choose **yes** when setup asks whether to install Plus Manager. The interactive default is **yes**. For an unattended install, set `$env:PLUSEMU_MANAGER = '1'` first.
 
 To add Manager to an existing Windows hotel, open **PowerShell as Administrator** on the hotel server and run this command on its own.
 
@@ -814,7 +818,7 @@ If Windows cannot find the update command, use the online installer directly.
 3. Read the first login in Administrator PowerShell with `Get-Content 'C:\ProgramData\PlusEMU\manager-login.txt'`. Store it privately and change the password after signing in.
 4. If DNS is still updating, wait and run the same command again. It keeps existing Manager accounts, settings and files. It does not update or restart the hotel.
 
-The `PlusManager` service runs under its own Windows account. Back up `C:\ProgramData\PlusEMU\manager\.env` and `C:\ProgramData\PlusEMU\manager\storage` separately. The installer connects the catalogue, furniture, hotel settings and the database browser. It gives Manager read access to client and hotel files. Manager can start, stop and restart the emulator, and restart IIS and MariaDB. See [Manager setup](https://github.com/plus-emulator/plus-manager#connect-your-hotel) for optional imports. nginx, firewall management, maintenance and panel backups are unavailable on Windows.
+The `PlusManager` service runs under its own Windows account. Back up `C:\ProgramData\PlusEMU\manager\.env` and `C:\ProgramData\PlusEMU\manager\storage` separately. The installer connects the catalogue, furniture, hotel settings and the database browser. It installs the verified asset converter and grants access to edit assets, game data, client configuration, themes and client plugins. The emulator runs as SYSTEM, so Manager cannot write server plugins. Manager can control the emulator, camera and Rust website services when installed, and restart IIS and MariaDB. See [Manager setup](https://github.com/plus-emulator/plus-manager#connect-your-hotel) for optional imports. nginx, firewall management, maintenance and panel backups are unavailable on Windows.
 
 ### Update Plus Manager
 

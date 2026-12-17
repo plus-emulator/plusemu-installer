@@ -340,6 +340,8 @@ cf_api() {
 }
 echo '{"success": true, "result": []}' > "$FAKE_DIR/records"
 : > "$TEST_DIR/calls"
+WS_HOST=game.example.com cloudflare_game_dns
+[ ! -s "$TEST_DIR/calls" ] && [ -z "${AIR_GAME_HOST:-}" ] || exit 1
 cloudflare_game_dns
 grep -q 'cf POST /zones/zone1/dns_records .*"name":"game.example.com".*"proxied":false' "$TEST_DIR/calls"
 [ "$AIR_GAME_HOST" = game.example.com ]

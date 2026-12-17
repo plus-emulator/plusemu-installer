@@ -155,7 +155,7 @@ try {
     $Rust = $true
     Assert-Throws { Resolve-Backend 'php' } 'plusemu-update -Rust'
     $Rust = $false
-    # A new install asks which website to use when no option chose it. The default answer is PHP.
+    # A new install asks which website to use when no option chose it. Enter selects Rust.
     function Ask($Question, $Default) { $script:Asked += $Question; if ($script:Answer) { return $script:Answer } else { return $Default } }
     $script:Asked = @(); $script:Answer = '2'
     Assert ((Resolve-Backend 6> $null) -eq 'rust') 'Answer 2 did not pick the Rust website'
@@ -163,7 +163,7 @@ try {
     $script:Answer = '1'
     Assert ((Resolve-Backend 6> $null) -eq 'php') 'Answer 1 did not pick the PHP website'
     $script:Answer = ''
-    Assert ((Resolve-Backend 6> $null) -eq 'php') 'The default answer is not the PHP website'
+    Assert ((Resolve-Backend 6> $null) -eq 'rust') 'Enter should select the Rust website'
     # The options and a saved hotel still choose without a question.
     $script:Asked = @(); $script:Answer = '2'
     $Rust = $true

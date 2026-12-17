@@ -110,6 +110,7 @@ try {
     function Invoke-RestMethod($Uri) { $script:Calls.Add("Invoke-RestMethod $Uri"); throw 'The remote name could not be resolved' }
     function Get-ScheduledTask { return 'task' }
     function New-ScheduledTaskAction { return "action $args" }
+    function New-ScheduledTaskSettingsSet { return 'settings' }
     function New-ScheduledTaskTrigger { return "trigger $args" }
     function Register-ScheduledTask { $script:Calls.Add("Register-ScheduledTask $args") }
     function Start-Process($FilePath) { $script:Calls.Add("open $FilePath") }
@@ -370,7 +371,7 @@ try {
     # ---------------------------------------------------------------- the whole run
 
     $steps = 'Get-InstallerFiles', 'Get-EmulatorRelease', 'Get-Derived', 'Install-WebServer', 'Install-Toolchains', 'Install-Database', 'Get-Releases', 'Initialize-HotelDatabase', 'Get-HotelFiles',
-             'Start-Emulator', 'Write-ClientConfig', 'Install-Camera', 'Install-Cms', 'Set-IisSite', 'Protect-Server', 'Write-Guide', 'Write-UpdateCommand', 'Connect-Cloudflare', 'Assert-FreePorts'
+             'Start-Emulator', 'Write-ClientConfig', 'Install-Camera', 'Install-Cms', 'Install-RustWebsite', 'Install-Manager', 'Set-IisSite', 'Protect-Server', 'Write-Guide', 'Write-UpdateCommand', 'Connect-Cloudflare', 'Assert-FreePorts'
     foreach ($name in $steps) { . ([scriptblock]::Create("function $name { `$script:Calls.Add('$name') }")) }
     function Complete-Install { $script:Calls.Add("Complete-Install $script:TotalSteps") }
     function Get-InstallerFiles { Assert (-not $env:PLUSEMU_CLOUDFLARE_TOKEN) 'A child process could inherit the Cloudflare token' }
@@ -384,7 +385,7 @@ try {
     Remove-Item Env:\PLUSEMU_LOCAL
     Assert ($Calls -contains 'Assert-FreePorts' -and $Calls -contains 'Set-IisSite') "Local steps: $($Calls -join ', ')"
     Assert ($Calls -notcontains 'Connect-Cloudflare') 'A local install ran the Cloudflare step'
-    Assert ($Calls -contains 'Complete-Install 12') "Local steps: $($Calls -join ', ')"
+    Assert ($Calls -contains 'Complete-Install 14' -and $Calls -contains 'Install-RustWebsite' -and $Calls -contains 'Install-Manager') "Local steps: $($Calls -join ', ')"
     Assert ($Calls.IndexOf('Assert-FreePorts') -lt $Calls.IndexOf('Install-WebServer')) 'The port check came after the installation started'
     Assert ($Calls | Where-Object { $_ -like 'open *index.html' }) 'The local guide was not opened in the browser'
 

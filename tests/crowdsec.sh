@@ -33,6 +33,7 @@ state() { (. "$STATE_FILE"; printf '%s' "${!1}"); }
 
 # ---------------------------------------------------------------- the question
 
+export PLUSEMU_THEME=dusk PLUSEMU_BACKEND=php PLUSEMU_MANAGER=0
 export PLUSEMU_DOMAIN=example.com PLUSEMU_WS_URL=wss://example.com/ws PLUSEMU_HOTEL_NAME=Example
 export PLUSEMU_ADMIN_USER=admin PLUSEMU_ADMIN_EMAIL=admin@example.com PLUSEMU_YES=1
 

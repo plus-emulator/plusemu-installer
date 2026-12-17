@@ -15,6 +15,7 @@ WEBHOOK=https://discord.com/api/webhooks/1234567890/secret-webhook-token_42
 OTHER_WEBHOOK=https://discordapp.com/api/webhooks/987/other-token
 STATE_FILE=$TEST_DIR/etc/hotel.env
 HOTEL_ROOT=$TEST_DIR/hotel
+MANAGER_DIR=$TEST_DIR/manager
 NIGHTLY_ROOT=$TEST_DIR/backups/nightly
 BACKUP_COMMAND=$TEST_DIR/sbin/plusemu-backup
 SSL_DIR=$TEST_DIR/ssl
@@ -83,6 +84,7 @@ done
 
 # In a terminal, a wrong answer asks again and Enter skips. The other questions take their defaults.
 unset PLUSEMU_YES
+export PLUSEMU_BACKEND=php PLUSEMU_MANAGER=0
 rm "$STATE_FILE"
 : > "$TEST_DIR/terminal"
 (
@@ -119,6 +121,7 @@ nowhere "$OTHER_WEBHOOK"
 cat > "$TEST_DIR/fakebin/systemctl" <<'FAKE'
 #!/usr/bin/env bash
 echo "systemctl $*" >> "$FAKE_DIR/calls"
+if [ "$1" = is-enabled ]; then [ ! -e "$FAKE_DIR/down/disabled-${*: -1}" ] || exit 1; fi
 if [ "$1" = is-active ]; then [ ! -e "$FAKE_DIR/down/${*: -1}" ]; fi
 FAKE
 cat > "$TEST_DIR/fakebin/curl" <<'FAKE'
@@ -361,6 +364,23 @@ rm "$FAKE_DIR/down/plusemu"
 expect_ok
 [ "$(messages)" = "$before" ]
 
+touch "$FAKE_DIR/down/"{plusemu-camera,plus-manager}
+expect_ok
+mkdir -p "$HOTEL_ROOT/emulator/CameraRenderer" "$MANAGER_DIR"
+touch "$HOTEL_ROOT/emulator/CameraRenderer/server.mjs" "$MANAGER_DIR/.plusemu-installer"
+expect_problem 'The plusemu-camera service is not running.'
+expect_problem 'The plus-manager service is not running.'
+rm "$FAKE_DIR/down/"{plusemu-camera,plus-manager}
+touch "$FAKE_DIR/down/"{3921,8000}
+expect_problem 'port 3921'
+expect_problem 'port 8000'
+rm "$FAKE_DIR/down/"{3921,8000}
+touch "$FAKE_DIR/down/"{disabled-plusemu-camera,disabled-plus-manager}
+expect_problem 'plusemu-camera will not start automatically'
+expect_problem 'plus-manager will not start automatically'
+rm "$FAKE_DIR/down/"{disabled-plusemu-camera,disabled-plus-manager}
+expect_ok
+
 # The first message fails: the installer warns and goes on.
 echo 404 > "$FAKE_DIR/discord-status"
 PLUSEMU_DISCORD_WEBHOOK=$WEBHOOK ask_questions
@@ -369,5 +389,12 @@ install_health_check
 expect_terminal 'Could not send the first message to Discord: Discord answered with HTTP status 404'
 [ -x "$HEALTH_COMMAND" ]
 rm "$FAKE_DIR/discord-status"
+
+add_client_fresh_rule() { :; }
+write_backup_command() { :; }
+echo '# old check' > "$HEALTH_COMMAND"
+refresh_installed_hotel
+touch "$FAKE_DIR/down/plus-manager"
+expect_problem 'The plus-manager service is not running.'
 
 printf 'Bash health check checks passed\n' >&4

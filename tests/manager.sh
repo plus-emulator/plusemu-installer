@@ -161,6 +161,16 @@ STUB
 runuser() { while [ "$1" != -- ]; do shift; done; shift; "$@"; }
 release_version() { [ "$1" = plus-emulator/plus-manager ] && echo "${RELEASE:-v0.12.0}"; }
 manager_build_resources() { :; }
+HAB_CONVERTER=$tmp/bin/hab-converter
+ARCH=x64
+curl_before_converter=$(declare -f curl)
+curl() {
+    case "$*" in
+        *hab-converter-linux-amd64*) printf converter > "${!#}" ;;
+        *hab-converter*/SHA256SUMS*) echo "$(printf converter | sha256sum | cut -d' ' -f1)  hab-converter-linux-amd64" > "$5"; echo 200 ;;
+        *) (eval "$curl_before_converter"; curl "$@") ;;
+    esac
+}
 for mode in 'update --install-manager' '--install-manager'; do
     read -ra args <<<"$mode"
     if (main "${args[@]}"); then exit 1; fi
@@ -176,6 +186,9 @@ if (exec 8>"$LOCK_FILE"; flock 8; main update --install-manager); then exit 1; f
 [ ! -e "$tmp/builds" ]
 (main update --install-manager)
 env_file=$MANAGER_DIR/.env
+[ -x "$HAB_CONVERTER" ]
+grep -Fxq "HAB_CONVERTER=$HAB_CONVERTER" "$env_file"
+eval "$curl_before_converter"
 unit=$UNIT_DIR/plus-manager.service
 grep -qx 'User=plus-manager' "$unit"
 grep -q 'serve --host 127.0.0.1 --port 8000' "$unit"
@@ -190,8 +203,12 @@ if grep -E 'restart (plusemu|nginx|mariadb)' "$tmp/services"; then exit 1; fi
 [ "$(stat -c %a "$env_file")" = 600 ]
 [ "$(stat -c %a "$MANAGER_CREDENTIALS")" = 600 ]
 grep -q one-time-secret "$MANAGER_CREDENTIALS"
+for root in 'Catalogue images=c_images/catalogue' 'Furniture=c_images/hof_furni' 'Badges=c_images/album1584' 'Furniture bundles=assets/furniture'; do
+    grep -Fq "${root%=*}=$HOTEL_ROOT/hotel-files/${root#*=}" "$env_file"
+done
 [ "$(cat "$MANAGER_DIR/.plusemu-installer")" = v0.12.0 ]
 grep -q 'plus.furniture' "$tmp/grants"
+grep -q 'GRANT SELECT, INSERT, UPDATE ON plus.server_settings TO' "$tmp/grants"
 if grep -Ei 'GRANT ALL|DROP |TRUNCATE |hotel-secret' "$tmp/grants" "$env_file"; then exit 1; fi
 manager_user=$(env_value "$env_file" HOTEL_DATABASE_URL | sed -n 's|^mysql://\(manager_[A-Za-z0-9]*\):.*|\1|p')
 if [ "$(windows_grants x | wc -l)" -lt 15 ]; then echo 'Could not read Get-ManagerGrants from install.ps1' >&4; exit 1; fi
@@ -229,10 +246,10 @@ EOF
 if [[ $(<"$tmp/grants") != *"$guard"* ]]; then echo 'The browser guard view differs from browser-grants.py' >&4; exit 1; fi
 services="plusemu=Emulator,nginx=Web server,mariadb=Database,php$PHP-fpm=PHP"
 for line in "SERVICES=\"$services\"" 'SERVICES_KEEP_RUNNING=nginx,mariadb' \
-    "SERVICE_CONTROL_COMMAND=/usr/bin/sudo -n $MANAGER_SYSTEM_COMMAND service" \
+    "SERVICE_CONTROL_COMMAND=\"/usr/bin/sudo -n $MANAGER_SYSTEM_COMMAND service\"" \
     "NGINX_CONFIG=$MANAGER_DIR/storage/app/nginx/sites.conf" \
-    "NGINX_CONTROL_COMMAND=/usr/bin/sudo -n $MANAGER_SYSTEM_COMMAND nginx" \
-    "FIREWALL_COMMAND=/usr/bin/sudo -n $MANAGER_SYSTEM_COMMAND firewall" \
+    "NGINX_CONTROL_COMMAND=\"/usr/bin/sudo -n $MANAGER_SYSTEM_COMMAND nginx\"" \
+    "FIREWALL_COMMAND=\"/usr/bin/sudo -n $MANAGER_SYSTEM_COMMAND firewall\"" \
     'MAINTENANCE_ENABLED=true'; do
     if [ "$(grep -Fxc "$line" "$env_file")" != 1 ]; then echo "Manager setting ${line%%=*} is missing or wrong" >&4; exit 1; fi
 done
@@ -286,6 +303,7 @@ fi
 echo player-data >"$MANAGER_DIR/storage/app/manager.sqlite"
 cp "$env_file" "$tmp/config"
 cp "$tmp/grants" "$tmp/original-grants"
+sed -i -E 's/^(SERVICE_CONTROL_COMMAND|NGINX_CONTROL_COMMAND|FIREWALL_COMMAND)="(.*)"$/\1=\2/' "$env_file"
 old_unit >"$unit"
 echo '# changed by hand' >>"$MANAGER_SYSTEM_COMMAND"
 printf 'server {\n    listen 80;\n}\n' >"$MANAGER_NGINX_SITES"
@@ -316,7 +334,9 @@ if ! cmp -s "$MANAGER_NGINX_SITES" "$nginx_working" || [ "$(stat -c %a "$nginx_w
 fi
 granted_again "$tmp/original-grants"
 sed -i 's/^SERVICES=.*/SERVICES="plusemu=Emulator,mariadb=Database"/' "$env_file"
+sed -i 's|^SERVICE_CONTROL_COMMAND=.*|SERVICE_CONTROL_COMMAND="/opt/custom service"|' "$env_file"
 (main --install-manager)
+grep -Fxq 'SERVICE_CONTROL_COMMAND="/opt/custom service"' "$env_file"
 if ! grep -qx 'SERVICES="plusemu=Emulator,mariadb=Database"' "$env_file"; then echo 'A repeated Manager setup replaced chosen services' >&4; exit 1; fi
 cp "$tmp/config" "$env_file"
 touch "$LOG" "$UPDATE_LOG"
@@ -326,7 +346,7 @@ PLUSEMU_YES=1 select_manager
 [ "$INSTALL_MANAGER" = no ]
 PLUSEMU_MANAGER=1 select_manager
 [ "$INSTALL_MANAGER" = yes ]
-echo y >"$TTY"
+echo >"$TTY"
 select_manager
 [ "$INSTALL_MANAGER" = yes ]
 (
@@ -404,8 +424,8 @@ select_manager
         echo 'SERVICES lacks the camera or the Rust website' >&4; exit 1
     fi
     if grep -q '^FIREWALL_' "$env_file"; then echo 'A local hotel got firewall settings' >&4; exit 1; fi
-    grep -Fxq "SERVICE_CONTROL_COMMAND=/usr/bin/sudo -n $MANAGER_SYSTEM_COMMAND service" "$env_file"
-    grep -Fxq "NGINX_CONTROL_COMMAND=/usr/bin/sudo -n $MANAGER_SYSTEM_COMMAND nginx" "$env_file"
+    grep -Fxq "SERVICE_CONTROL_COMMAND=\"/usr/bin/sudo -n $MANAGER_SYSTEM_COMMAND service\"" "$env_file"
+    grep -Fxq "NGINX_CONTROL_COMMAND=\"/usr/bin/sudo -n $MANAGER_SYSTEM_COMMAND nginx\"" "$env_file"
 )
 (
     UNIT_DIR=$tmp/no-maintenance/systemd
@@ -694,7 +714,13 @@ select_manager
         mkdir -p "$tmp/pkg/public" "$tmp/pkg/storage/app"
         echo new >"$tmp/pkg/public/new.txt"
         echo 'APP_KEY=' >"$tmp/pkg/.env.example"
-        printf '#!/usr/bin/env bash\n[ "$*" = "migrate --force" ] || exit 1\necho migrated >>storage/app/migrations\nexit %s\n' "$1" >"$tmp/pkg/plus-manager"
+        cat >"$tmp/pkg/plus-manager" <<STUB
+#!/usr/bin/env bash
+[ "\$*" = "migrate --force" ] || exit 1
+if grep -Eq '^[A-Z_]+_COMMAND=/usr/bin/sudo ' .env; then exit 1; fi
+echo migrated >>storage/app/migrations
+exit $1
+STUB
         chmod +x "$tmp/pkg/plus-manager"
         tar -czf "$tmp/package.tar.gz" -C "$tmp/pkg" .
         printf '%s  %s\n' "$(sha256sum <"$tmp/package.tar.gz" | cut -d' ' -f1)" "$package" >"$tmp/SHA256SUMS"
@@ -764,6 +790,7 @@ select_manager
     sed -i '/^EMULATOR_SERVICE=/d' "$env_file"
     : >"$tmp/grants"
     make_package 0
+    sed -i -E 's/^(SERVICE_CONTROL_COMMAND|NGINX_CONTROL_COMMAND|FIREWALL_COMMAND)="(.*)"$/\1=\2/' "$env_file"
     (RELEASE=v0.13.0 main update --update-manager)
     [ "$(cat "$MANAGER_DIR/.plusemu-installer")" = v0.13.0 ]
     grep -qx new "$MANAGER_DIR/public/new.txt"
@@ -820,6 +847,137 @@ select_manager
     grep -q 'Plus Manager is not installed on this server' "$tmp/terminal"
     if (main update --update-manager --yes); then exit 1; fi
     grep -q 'Run --update-manager on its own' "$tmp/terminal"
+)
+(
+    # The tester plays the Manager user, and a second group of the tester plays root's group on the hotel files.
+    MANAGER_USER=$(command id -un)
+    other=$(command id -Gn | tr ' ' '\n' | grep -vx "$(command id -gn)" | head -n 1)
+    if [ -z "$other" ]; then echo 'The file access checks need a tester in a second group' >&4; exit 1; fi
+    chown() { # the Manager build folder names the real Manager user, which this computer lacks
+        case " $* " in *' plus-manager:plus-manager '*) return 0 ;; esac
+        command chown "$@"
+    }
+    STATE_FILE=$tmp/access/hotel.env
+    UNIT_DIR=$tmp/access/systemd
+    MANAGER_DIR=$tmp/access/manager
+    MANAGER_CREDENTIALS=$tmp/access/manager-login
+    HOTEL_ROOT=$tmp/access/hotel
+    h=$HOTEL_ROOT
+    env_file=$MANAGER_DIR/.env
+    figure=$h/emulator/manager/figuredata.xml
+    fail() { echo "$1" >&4; exit 1; }
+    manager_can_write() { # manager_can_write <path>: the Manager user may change it through its own group, or as anybody
+        local group mode
+        # The tester owns every file here, so only the group and the others count.
+        read -r group mode < <(stat -c '%G %a' "$1")
+        mode=$((8#$mode))
+        { [ "$group" = "$MANAGER_USER" ] && ((mode & 020)); } || ((mode & 02))
+    }
+    mkdir -p "$UNIT_DIR" "$h"/hotel-files/{assets/furniture/sub,assets/figure,c_images/hof_furni/icons,gamedata} \
+        "$h"/client/{configuration,themes/stock/css,plugins/stock} "$h"/emulator/{Config,plugins/.staging,plugins/sample} "$h/cms"
+    printf 'DB_PASSWORD=hotel-secret\n' >"$STATE_FILE"
+    printf '<figuredata stock/>\n' >"$h/emulator/Config/figuredata.xml"
+    printf '{"Secret":"emulator"}\n' >"$h/emulator/Config/config.json"
+    printf 'APP_KEY=cms-secret\n' >"$h/cms/.env"
+    for file in FigureData.json FigureMap.json ClothingPending.json ExternalTexts.json; do printf '{}\n' >"$h/hotel-files/gamedata/$file"; done
+    for file in ui-config.json renderer-config.json; do printf '{}\n' >"$h/client/configuration/$file"; done
+    printf 'body {}\n' >"$h/client/themes/stock/css/theme.css"
+    printf 'plugin\n' >"$h/emulator/plugins/sample/plugin.dll"
+    touch "$h/emulator/Plus Emulator"
+    chgrp -R "$other" "$h"
+    find "$h" -type d -exec chmod 755 {} +
+    find "$h" -type f -exec chmod 644 {} +
+    chmod 755 "$h/emulator/Plus Emulator"
+    chmod 600 "$h/emulator/Config/config.json"
+    chmod 640 "$h/cms/.env"
+    folders=(hotel-files/assets/furniture hotel-files/assets/furniture/sub hotel-files/assets/figure hotel-files/c_images/hof_furni/icons
+        hotel-files/gamedata client/configuration client/themes client/themes/stock client/themes/stock/css client/plugins client/plugins/stock
+        emulator/plugins emulator/plugins/sample emulator/manager)
+    replaced=(hotel-files/gamedata/FigureData.json hotel-files/gamedata/FigureMap.json hotel-files/gamedata/ClothingPending.json
+        client/configuration/ui-config.json emulator/manager/figuredata.xml)
+    converged() { # converged <figuredata.xml content>: Plus Manager can do each of its file changes, and no more
+        local path
+        if [ "$(env_value "$env_file" FIGURE_XML_PATH)" != "$figure" ]; then
+            fail 'FIGURE_XML_PATH must name the copy of figuredata.xml in emulator/manager, which Plus Manager can replace'
+        fi
+        if [ -L "$figure" ] || [ ! -f "$figure" ] || [ "$(cat "$figure")" != "$1" ]; then
+            fail "emulator/manager/figuredata.xml must be a regular file with: $1"
+        fi
+        if [ ! -L "$h/emulator/Config/figuredata.xml" ] || [ "$(readlink -f "$h/emulator/Config/figuredata.xml")" != "$(readlink -f "$figure")" ]; then
+            fail 'The emulator must read Config/figuredata.xml through a link to the copy that Plus Manager edits'
+        fi
+        if [ "$(stat -c %A "$figure" | cut -c 8)" != r ]; then fail 'The emulator cannot read the figuredata.xml that Plus Manager edits'; fi
+        for path in "${folders[@]}"; do
+            if ! manager_can_write "$h/$path"; then fail "Plus Manager cannot add, replace or remove files in $path"; fi
+            if [ "$(stat -c %A "$h/$path" | cut -c 8-10)" != r-x ]; then fail "nginx and the emulator can no longer read $path"; fi
+        done
+        for path in "${replaced[@]}"; do
+            if [ "$(stat -c %U:%G "$h/$path")" != "$MANAGER_USER:$MANAGER_USER" ]; then
+                fail "$path must belong to the Manager user and group, because Plus Manager replaces it and keeps its owner"
+            fi
+        done
+        for path in hotel-files hotel-files/assets hotel-files/c_images/hof_furni client emulator emulator/Config emulator/Config/config.json \
+            emulator/plugins/.staging cms cms/.env; do
+            if manager_can_write "$h/$path"; then fail "Plus Manager must not be able to change $path"; fi
+        done
+        if [ "$(stat -c '%G %a' "$h/emulator/Config/config.json")" != "$other 600" ] || [ "$(stat -c '%G %a' "$h/cms/.env")" != "$other 640" ]; then
+            fail 'The emulator settings or the website .env changed their group or mode'
+        fi
+    }
+    files_state() { find "$h" -printf '%P %u %g %m %l\n' | sort; }
+
+    (main --install-manager)
+    converged '<figuredata stock/>'
+    files_state >"$tmp/access/files"
+    cp "$env_file" "$tmp/access/env"
+    (main --install-manager)
+    if ! diff "$tmp/access/files" <(files_state) || ! cmp -s "$tmp/access/env" "$env_file"; then
+        fail 'A second Manager setup changed the hotel files or the Manager settings'
+    fi
+    (RELEASE=v0.12.0 main update --update-manager)
+    converged '<figuredata stock/>'
+
+    sed -i "s|^FIGURE_XML_PATH=.*|FIGURE_XML_PATH=$h/emulator/Config/figuredata.xml|" "$env_file"
+    (main --install-manager)
+    if [ "$(grep -c '^FIGURE_XML_PATH=' "$env_file")" != 1 ]; then fail 'FIGURE_XML_PATH must stay one line'; fi
+    converged '<figuredata stock/>'
+    sed -i 's|^FIGURE_XML_PATH=.*|FIGURE_XML_PATH=/srv/own/figuredata.xml|' "$env_file"
+    (main --install-manager)
+    if ! grep -qx 'FIGURE_XML_PATH=/srv/own/figuredata.xml' "$env_file"; then fail 'A FIGURE_XML_PATH the owner chose was replaced'; fi
+    cp "$tmp/access/env" "$env_file"
+
+    update_main() { # a hotel update as root: new files replace the Manager's, and folders go back to root's group and mode
+        local path
+        for path in hotel-files/gamedata/FigureData.json client/configuration/ui-config.json; do
+            printf '{"release":true}\n' >"$h/$path.new"
+            chgrp "$other" "$h/$path.new"
+            mv -f "$h/$path.new" "$h/$path"
+        done
+        rm "$h/emulator/Config/figuredata.xml"
+        printf '<figuredata release/>\n' >"$h/emulator/Config/figuredata.xml"
+        mkdir -p "$h/client/themes/new/css" "$h/hotel-files/assets/furniture/new"
+        chgrp -R "$other" "$h/emulator" "$h/client" "$h/hotel-files"
+        find "$h" -type d -exec chmod 755 {} +
+        chmod 644 "$h/emulator/Config/figuredata.xml"
+    }
+    folders+=(client/themes/new client/themes/new/css hotel-files/assets/furniture/new)
+    (main update)
+    converged '<figuredata release/>'
+    update_main() { :; }
+    files_state >"$tmp/access/files"
+    (main update)
+    if ! diff "$tmp/access/files" <(files_state); then fail 'An update that changed nothing changed the hotel files'; fi
+
+    mariadb() { echo 0; }
+    mariadb-dump() { echo '-- dump'; }
+    df() { printf 'Filesystem 1M-blocks Used Available Capacity Mounted\nstub 999999 1 999999 1%% /\n'; }
+    upload_backup() { :; }
+    BACKUP_ROOT=$tmp/access/backups NIGHTLY_ROOT=$tmp/access/backups/nightly LOCK_FILE=$tmp/access/backup.lock VERSIONS_FILE=$tmp/access/versions.env
+    SSL_DIR=$tmp/access/ssl
+    nightly_backup >/dev/null
+    if ! tar -tzf "$NIGHTLY_ROOT"/*/hotel.tar.gz | grep -x 'emulator/manager/figuredata.xml' >/dev/null; then
+        fail 'The backups lack the figuredata.xml that Plus Manager edits'
+    fi
 )
 while IFS= read -r secret; do
     if grep -Fq "$secret" "$tmp/output" "$LOG" "$UPDATE_LOG"; then echo 'A browser password was shown or logged' >&4; exit 1; fi

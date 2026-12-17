@@ -92,6 +92,7 @@ MANAGER_DIR=/opt/plus-manager
 MANAGER_REPO=plus-emulator/plus-manager
 MANAGER_CREDENTIALS=/etc/plusemu/manager-login
 MANAGER_USER=plus-manager
+HAB_CONVERTER=/usr/local/bin/hab-converter
 MANAGER_SYSTEM_COMMAND=/usr/local/sbin/plus-manager-system
 MANAGER_MAINTENANCE_COMMAND=/usr/local/sbin/plus-manager-maintenance
 MANAGER_SUDOERS=/etc/sudoers.d/plus-manager
@@ -145,8 +146,9 @@ say() {
 }
 step() {
     STEP=$((STEP + 1))
+    local filled='####################' empty='--------------------' count=$((20 * STEP / TOTAL_STEPS))
     say ""
-    say "${bold}${cyan}[$STEP/$TOTAL_STEPS]${reset} ${bold}$*${reset}"
+    say "${bold}${cyan}[${filled:0:count}${empty:count}] [$STEP/$TOTAL_STEPS]${reset} ${bold}$*${reset}"
     activity_start
 }
 
@@ -560,8 +562,10 @@ load_installer_files() {
         return
     fi
     INSTALLER_TMP=$(mktemp -d)
+    activity_start
     curl -fsSL "https://codeload.github.com/$INSTALLER_REPO/tar.gz/$INSTALLER_REF" | tar xz -C "$INSTALLER_TMP" --strip-components 1
     TEMPLATES=$INSTALLER_TMP/templates
+    if [ "$STEP" = 0 ]; then activity_stop; fi
 }
 
 select_guide_mode() {
@@ -631,7 +635,7 @@ select_backend() { # select_backend [saved choice]: sets BACKEND to php or rust 
     if [ -z "$BACKEND" ] && [ "${ARCH:-x64}" = x64 ]; then
         say "  Website: 1) PHP (Atom CMS)  2) Rust (Atom Nuxt and atom-rust, with their source code to change)."
         while [ -z "$BACKEND" ]; do
-            ask choice "Website (1 or 2)" "1"
+            if [ "${PLUSEMU_YES:-0}" = 1 ]; then choice=1; else ask choice "Website (1 or 2)" "2"; fi
             case $choice in
                 1 | php) BACKEND=php ;;
                 2 | rust) BACKEND=rust ;;
@@ -915,6 +919,8 @@ client_themes_main() { # --themes on an installed hotel: choose its client theme
         say "  Your Volt client has no themes to choose from yet. Get the newest client first: sudo plusemu-update"
         return
     fi
+    TOTAL_STEPS=1
+    step "Setting up Volt themes"
     PLUSEMU_YES=0 select_client_themes "$shipped"
     apply_client_themes "$shipped" "$HOTEL_ROOT/client"
     remember_client_themes
@@ -1167,8 +1173,9 @@ ask_server_addresses() { # sets DOMAIN and WS_URL
 derive_settings() {
     local rest=${WS_URL#*://}
     WS_HOST=${rest%%/*}
-    WS_PATH=/${rest#*/}
-    [ "$rest" != "$WS_HOST" ] || WS_PATH=/
+    WS_HOST=${WS_HOST,,}
+    WS_PATH=/
+    if [[ $rest == */* ]]; then WS_PATH=/${rest#*/}; fi
     SITE_URL=$(site_url)
     SOCKET_URL=$WS_URL
     if is_local; then
@@ -1463,7 +1470,7 @@ website_avatars() { # the website uses the hotel's own avatar images only while 
     local cms=$HOTEL_ROOT/cms secret="" current imager official='https://www.habbo.com/habbo-imaging/avatarimage?figure=' route
     route="$(site_url)/api/avatar-image?figure="
     [ -f "$cms/.env" ] || return 0
-    if draws_avatars && [ -f "$cms/app/Http/Controllers/Api/AvatarImageController.php" ]; then secret=$(avatar_secret) || return 1; fi
+    if [ "${CAMERA_READY:-yes}" = yes ] && draws_avatars && [ -f "$cms/app/Http/Controllers/Api/AvatarImageController.php" ]; then secret=$(avatar_secret) || return 1; fi
     if [ -n "$secret" ]; then
         printf '17 4 * * * plusemu find %s -type f -atime +60 -delete; find %s -mindepth 2 -type d -empty -delete\n' "$HOTEL_ROOT/avatars" "$HOTEL_ROOT/avatars" > "$AVATAR_CRON"
     else
@@ -1524,7 +1531,7 @@ EOF
     cat > /etc/systemd/system/plusemu-camera.service <<EOF || return 1
 [Unit]
 Description=PlusEMU camera (draws the photos)
-After=network-online.target
+After=network-online.target plusemu.service
 Wants=network-online.target
 
 [Service]
@@ -1569,7 +1576,7 @@ select_manager() {
     local choice=${PLUSEMU_MANAGER:-}
     if [ -z "$choice" ] && [ "${PLUSEMU_YES:-0}" != 1 ]; then
         while true; do
-            ask choice "Install Plus Manager too? Server installs publish its sign-in page through Cloudflare (y/n)" n
+            ask choice "Install Plus Manager too? Server installs publish its sign-in page through Cloudflare (y/n)" y
             case ${choice,,} in y | yes | n | no) break ;; esac
             say "  Type y or n."
         done
@@ -1590,7 +1597,7 @@ manager_build_resources() {
 
 manager_requirements() {
     if port_answers 8000 || [ -n "$(port_listener 8000)" ]; then die "Port 8000 is in use. Free it before installing Plus Manager."; fi
-    manager_build_resources
+    require_free_space 1 /opt
 }
 
 manager_latest() { # the tag of the newest Plus Manager release
@@ -1693,22 +1700,22 @@ manager_settings() { # the settings Manager reads; every Manager setup adds the 
     local ports
     cat <<EOF
 HOTEL_FILES_PATH=$HOTEL_ROOT/hotel-files
-FIGURE_XML_PATH=$HOTEL_ROOT/emulator/Config/figuredata.xml
+FIGURE_XML_PATH=$HOTEL_ROOT/emulator/manager/figuredata.xml
 CLIENT_PATH=$HOTEL_ROOT/client
 CLIENT_UI_CONFIG=$HOTEL_ROOT/client/configuration/ui-config.json
 EMULATOR_PLUGINS_PATH=$HOTEL_ROOT/emulator/plugins
-ASSET_ROOTS="Furniture=$HOTEL_ROOT/hotel-files/assets/furniture,Icons=$HOTEL_ROOT/hotel-files/c_images/hof_furni/icons,Clothing=$HOTEL_ROOT/hotel-files/assets/figure"
+ASSET_ROOTS="Catalogue images=$HOTEL_ROOT/hotel-files/c_images/catalogue,Furniture=$HOTEL_ROOT/hotel-files/c_images/hof_furni,Badges=$HOTEL_ROOT/hotel-files/c_images/album1584,Clothing=$HOTEL_ROOT/hotel-files/assets/figure,Furniture bundles=$HOTEL_ROOT/hotel-files/assets/furniture"
 EMULATOR_SERVICE=plusemu
 SERVICES="$(manager_services)"
 SERVICES_KEEP_RUNNING=$MANAGER_KEEP_RUNNING
-SERVICE_CONTROL_COMMAND=/usr/bin/sudo -n $MANAGER_SYSTEM_COMMAND service
+SERVICE_CONTROL_COMMAND="/usr/bin/sudo -n $MANAGER_SYSTEM_COMMAND service"
 NGINX_CONFIG=$MANAGER_DIR/storage/app/nginx/sites.conf
-NGINX_CONTROL_COMMAND=/usr/bin/sudo -n $MANAGER_SYSTEM_COMMAND nginx
-HAB_CONVERTER=/usr/local/bin/hab-converter
+NGINX_CONTROL_COMMAND="/usr/bin/sudo -n $MANAGER_SYSTEM_COMMAND nginx"
+HAB_CONVERTER=$HAB_CONVERTER
 EOF
     if ! is_local && [ -x "$UFW" ]; then
         ports=$({ echo 22; (sshd -T 2> /dev/null || true) | awk '/^port / {print $2}'; } | awk '!seen[$0]++' | paste -sd,)
-        printf 'FIREWALL_COMMAND=/usr/bin/sudo -n %s firewall\nFIREWALL_PROTECTED_PORTS=%s\n' "$MANAGER_SYSTEM_COMMAND" "$ports"
+        printf 'FIREWALL_COMMAND="/usr/bin/sudo -n %s firewall"\nFIREWALL_PROTECTED_PORTS=%s\n' "$MANAGER_SYSTEM_COMMAND" "$ports"
     fi
     if [ -e "$MANAGER_MAINTENANCE_COMMAND" ]; then echo MAINTENANCE_ENABLED=true; fi
 }
@@ -1729,7 +1736,7 @@ GRANT SELECT ON plus.acl_permissions TO '$1'@'127.0.0.1';
 GRANT SELECT (role_id) ON plus.user_roles TO '$1'@'127.0.0.1';
 GRANT SELECT (required_permission) ON plus.navigator_categories TO '$1'@'127.0.0.1';
 GRANT SELECT (required_permission) ON plus.room_models TO '$1'@'127.0.0.1';
-GRANT SELECT, UPDATE ON plus.server_settings TO '$1'@'127.0.0.1';
+GRANT SELECT, INSERT, UPDATE ON plus.server_settings TO '$1'@'127.0.0.1';
 EOF
 }
 
@@ -1794,7 +1801,7 @@ manager_env_add() { # manager_env_add <line...>: adds settings to the end of the
         die "Could not update the Plus Manager settings."
 }
 
-manager_browser() ( # creates the read-only database browser account and saves it in BROWSER_DATABASE_URL
+manager_browser() ( # creates the separate database browser account and saves it in BROWSER_DATABASE_URL
     set +x
     local password
     password=$(openssl rand -hex 32)
@@ -1892,6 +1899,33 @@ WantedBy=multi-user.target
 EOF
 }
 
+manager_converter() (
+    local arch=amd64 tmp
+    [ ! -x "$HAB_CONVERTER" ] || return 0
+    [ "${ARCH:-x64}" != arm64 ] || arch=arm64
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    fetch_checked https://github.com/plus-emulator/hab-converter/releases/download/v0.1.1 \
+        "hab-converter-linux-$arch" "$tmp/converter" required || exit 1
+    install -m 755 "$tmp/converter" "$HAB_CONVERTER"
+)
+
+manager_quote_commands() {
+    local pair key value
+    local -a replacements=()
+    for pair in SERVICE_CONTROL_COMMAND=service NGINX_CONTROL_COMMAND=nginx FIREWALL_COMMAND=firewall; do
+        key=${pair%=*}
+        value="/usr/bin/sudo -n $MANAGER_SYSTEM_COMMAND ${pair#*=}"
+        if grep -Fxq "$key=$value" "$MANAGER_DIR/.env"; then
+            replacements+=(-e "s|^$key=$value\$|$key=\"$value\"|")
+        fi
+    done
+    [ "${#replacements[@]}" -gt 0 ] || return 0
+    runuser -u "$MANAGER_USER" -- env -i -C "$MANAGER_DIR" PATH=/usr/bin:/bin \
+        sed -i "${replacements[@]}" .env || die "Could not quote the Plus Manager commands."
+    printf -v "$1" '%s' yes
+}
+
 manager_access() { # manager_access <variable>: gives Plus Manager the access it needs; sets <variable> to yes when .env or the unit changed
     local env_file=$MANAGER_DIR/.env unit=$UNIT_DIR/plus-manager.service user line outcome=no
     local -a missing=() added=()
@@ -1909,19 +1943,35 @@ manager_access() { # manager_access <variable>: gives Plus Manager the access it
         manager_browser || exit 1
         outcome=yes
     fi
+    if ! manager_converter; then
+        say "  Asset conversion is unavailable. Retry with sudo plusemu-update --install-manager."
+    fi
     manager_maintenance
     write_manager_system_command
     manager_sudoers
     manager_nginx_files
 
-    if grep -qx 'SERVICES=plusemu=Emulator' "$env_file"; then
+    manager_quote_commands outcome
+    local key previous base="plusemu=Emulator,nginx=Web server,mariadb=Database,php$PHP-fpm=PHP"
+    local -a replacements=()
+    while IFS= read -r line; do
+        key=${line%%=*}
+        if ! previous=$(grep -m1 "^$key=" "$env_file"); then
+            added+=("$line")
+        elif [ "$previous" != "$line" ]; then
+            case "$previous" in
+                "FIGURE_XML_PATH=$HOTEL_ROOT/emulator/Config/figuredata.xml" | \
+                "ASSET_ROOTS=\"Furniture=$HOTEL_ROOT/hotel-files/assets/furniture,Icons=$HOTEL_ROOT/hotel-files/c_images/hof_furni/icons,Clothing=$HOTEL_ROOT/hotel-files/assets/figure\"" | \
+                'SERVICES=plusemu=Emulator' | "SERVICES=\"$base\"" | "SERVICES=\"$base,plusemu-camera=Camera\"")
+                    replacements+=(-e "s|^$key=.*|$line|") ;;
+            esac
+        fi
+    done < <(manager_settings)
+    if [ "${#replacements[@]}" -gt 0 ]; then
         runuser -u "$MANAGER_USER" -- env -i -C "$MANAGER_DIR" PATH=/usr/bin:/bin \
-            sed -i "s/^SERVICES=plusemu=Emulator\$/SERVICES=\"$(manager_services)\"/" .env || die "Could not update the Plus Manager settings."
+            sed -i "${replacements[@]}" .env || die "Could not update the Plus Manager settings."
         outcome=yes
     fi
-    while IFS= read -r line; do
-        grep -q "^${line%%=*}=" "$env_file" || added+=("$line")
-    done < <(manager_settings)
     if [ "${#added[@]}" -gt 0 ]; then
         manager_env_add "${added[@]}"
         outcome=yes
@@ -1932,8 +1982,35 @@ manager_access() { # manager_access <variable>: gives Plus Manager the access it
         systemctl daemon-reload
         outcome=yes
     fi
+    manager_files
     printf -v "$1" '%s' "$outcome"
     ok "Plus Manager can control the hotel services, the web server and the database."
+}
+
+# Plus Manager adds, replaces and removes files in these hotel folders, so they and their folders get the Manager group
+# with group write. It replaces a file through a new one that keeps the old owner, so those files belong to the Manager.
+manager_files() {
+    local figure=$HOTEL_ROOT/emulator/manager/figuredata.xml link=$HOTEL_ROOT/emulator/Config/figuredata.xml path
+    local -a roots=("$HOTEL_ROOT"/hotel-files/{assets/furniture,assets/figure,c_images/hof_furni/icons,c_images/catalogue,c_images/album1584,gamedata}
+        "$HOTEL_ROOT"/client/{configuration,themes,plugins} "$HOTEL_ROOT/emulator/plugins" "${figure%/*}") folders=() files=()
+    for path in "${roots[@]}"; do
+        [ "$(realpath -m "$path")" = "$path" ] || die "Check the linked Manager folder $path."
+        if [ ! -d "$path" ]; then install -d -m 755 "$path"; fi
+        # Dot folders such as the emulator's plugins/.staging are not the Manager's.
+        mapfile -d '' -t -O "${#folders[@]}" folders < <(find "$path" -name '.*' -prune -o -type d -print0)
+    done
+    # The emulator reads Config/figuredata.xml, and the Manager may not write in Config. A regular file there is the newest
+    # copy: from the first setup or from an update.
+    [ ! -L "$figure" ] || die "Check the linked Manager file $figure."
+    if [ -f "$link" ] && [ ! -L "$link" ]; then mv -fT "$link" "$figure"; fi
+    if [ -f "$figure" ] && [ ! -e "$link" ] && [ ! -L "$link" ]; then ln -s ../manager/figuredata.xml "$link"; fi
+    for path in "$HOTEL_ROOT"/hotel-files/gamedata/{FigureData,FigureMap,ClothingPending}.json "$HOTEL_ROOT/client/configuration/ui-config.json" "$figure"; do
+        if [ -f "$path" ] && [ ! -L "$path" ]; then files+=("$path"); fi
+    done
+    chown -h ":$MANAGER_USER" "${folders[@]}"
+    chmod g+w "${folders[@]}"
+    if [ "${#files[@]}" -gt 0 ]; then chown -h "$MANAGER_USER:$MANAGER_USER" "${files[@]}"; fi
+    if [ -f "$figure" ]; then chmod a+r "$figure"; fi
 }
 
 # The plus-manager-system command. Plus Manager runs it as root through sudo, so it allows only what the Manager
@@ -2301,6 +2378,7 @@ sync_manager_r2() (
 )
 
 install_manager() {
+    step "Setting up Plus Manager"
     local unit=$UNIT_DIR/plus-manager.service access_changed
     if [ ! -e "$MANAGER_DIR" ]; then
         if [ -e "$unit" ] || [ -e "$MANAGER_CREDENTIALS" ]; then
@@ -2385,6 +2463,7 @@ manager_replace() ( # manager_replace <installed tag> <new tag>: puts in the new
     "${run[@]}" mkdir -p storage/app storage/logs || die "Could not prepare the Plus Manager storage folder."
     ok "Kept your settings, accounts and uploads."
     say "      Updating the Manager database."
+    manager_quote_commands access_changed
     "${run[@]}" ./plus-manager migrate --force || die "The Manager database update failed."
     printf '%s\n' "$latest" > "$MANAGER_DIR/.plusemu-installer" || die "Could not save the Plus Manager version."
     manager_access access_changed
@@ -2464,6 +2543,7 @@ manager_main() { # manager_main [update]: --install-manager, or --update-manager
         return
     fi
     if ! is_local && [ -n "$DOMAIN" ]; then derive_settings; fi
+    TOTAL_STEPS=1
     install_manager
 }
 
@@ -2503,6 +2583,9 @@ camera_main() { # --install-camera: set up the camera on a hotel that is already
 
     step "Serving the photos"
     add_camera_route || die "Could not add the /camera/ route to $NGINX_DIR/sites-available/hotel.conf. Nothing was changed there. See $LOG"
+    if draws_avatars; then
+        if ! add_avatar_route || ! website_avatars; then die "Could not set up avatar images. Check $LOG."; fi
+    fi
     ok "nginx serves the photos at /camera/"
     say ""
     say "${green}${bold}✓ Players can take photos now.${reset} They may need to reload the hotel page."
@@ -2515,7 +2598,9 @@ install_camera() {
         ok "Skipped: this PlusEMU release has no camera service yet. Get it later with: sudo plusemu-update"
         return
     fi
+    CAMERA_READY=no
     if camera_service; then
+        CAMERA_READY=yes
         ok "Players can take photos (service plusemu-camera)"
     else
         say "      ${yellow}The camera could not be set up, so photos do not work yet. The rest of the hotel works.${reset}"
@@ -4045,6 +4130,7 @@ upload_backup() (
     [ -f "$config" ] || return 0
     bucket=$(sed -n '1s/^# bucket = //p' "$config")
     [[ $bucket =~ ^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$ ]] || { echo "Invalid R2 bucket name."; return 1; }
+    printf '%s %s\n' "$bucket" "$scope" > "$target/r2.pending" || return 1
     local free_mb size_mb
     free_mb=$(df -Pm "$NIGHTLY_ROOT" | awk 'NR == 2 {print $4}') || return 1
     size_mb=$(du -sm "$target" | cut -f1) || return 1
@@ -4056,7 +4142,8 @@ upload_backup() (
     trap 'rm -f "$archive"' EXIT
     tar -C "$target" -cf "$archive" "$@" || return 1
     "$RCLONE" --config "$config" copyto "$archive" "r2:$bucket/plusemu/${target##*/}${scope:+-$scope}.tar" --immutable || return 1
-    if [ -z "$scope" ]; then touch "${STATE_FILE%/*}/r2.last" || return 1; fi
+    rm -f "$target/r2.pending" || return 1
+    if [ -z "$scope" ] && [ "${retry:-no}" != yes ]; then touch "${STATE_FILE%/*}/r2.last" || return 1; fi
     echo "$(date) Uploaded ${target##*/} to R2"
 )
 
@@ -4105,7 +4192,7 @@ nightly_backup() {
         archive_files+=(database.sql.gz)
     fi
     if [ "$scope" != database ]; then
-        for path in emulator/Config emulator/plugins client/configuration client/plugins client/themes cms/.env cms/storage/app atom-rust/.env hotel-files/gamedata camera; do
+        for path in emulator/Config emulator/manager emulator/plugins client/configuration client/plugins client/themes cms/.env cms/storage/app atom-rust/.env hotel-files/gamedata camera; do
             if [ -e "$HOTEL_ROOT/$path" ]; then saved+=("$path"); fi
         done
         # Exit code 1 only means a file changed while it was read. The staged plugin copies are the emulator's own cache.
@@ -4113,7 +4200,19 @@ nightly_backup() {
         for path in "$STATE_FILE" "$VERSIONS_FILE" "$SSL_DIR"; do
             if [ -e "$path" ]; then settings+=("${path#/}"); fi
         done
+        local db=$MANAGER_DIR/storage/app/manager.sqlite
+        if [ -z "$scope" ] && [ -f "$MANAGER_DIR/.plusemu-installer" ] && [ -f "$db" ]; then
+            mkdir "$partial/manager"
+            cp -P "$MANAGER_DIR/.env" "$partial/manager/"
+            python3 -I - "$db" "$partial/manager/manager.sqlite" <<'PYTHON'
+import sqlite3, sys
+with sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True) as source, sqlite3.connect(sys.argv[2]) as target:
+    source.backup(target)
+PYTHON
+            settings+=(-C "$partial" manager)
+        fi
         tar -C / -czf "$partial/settings.tar.gz" "${settings[@]}"
+        if [ -d "$partial/manager" ]; then rm -rf "$partial/manager"; fi
         archive_files+=(hotel.tar.gz settings.tar.gz)
         if [ -n "$assets" ]; then
             mv "$assets" "$partial/manager-assets.zip"
@@ -4126,6 +4225,19 @@ nightly_backup() {
         sort -z | head -z -n -"$KEEP_NIGHTLY" | xargs -0r -I% find % -maxdepth 0 -mtime +6 -exec rm -rf -- {} +
     echo "$(date) Backup saved in $target"
     upload_backup "$target" "$scope" "${archive_files[@]}" || return 74
+    local config=${STATE_FILE%/*}/r2.conf pending bucket old_scope old file
+    [ -f "$config" ] || return 0
+    for pending in "$NIGHTLY_ROOT"/[0-9]*/r2.pending; do
+        [ -f "$pending" ] || continue
+        read -r bucket old_scope < "$pending"
+        [ "# bucket = $bucket" = "$(head -n1 "$config")" ] || continue
+        old=${pending%/*}
+        archive_files=()
+        for file in database.sql.gz hotel.tar.gz settings.tar.gz manager-assets.zip; do
+            if [ -f "$old/$file" ]; then archive_files+=("$file"); fi
+        done
+        retry=yes upload_backup "$old" "$old_scope" "${archive_files[@]}" || return 74
+    done
 }
 
 install_backup_command() {
@@ -4139,7 +4251,7 @@ write_backup_command() {
         echo '#!/usr/bin/env bash'
         echo '# Installed by the PlusEMU installer. Cron runs it every six hours; run it by hand with: sudo plusemu-backup'
         echo 'set -Eeuo pipefail'
-        declare -p HOTEL_ROOT STATE_FILE VERSIONS_FILE SSL_DIR BACKUP_ROOT NIGHTLY_ROOT KEEP_NIGHTLY LOCK_FILE RCLONE
+        declare -p HOTEL_ROOT MANAGER_DIR STATE_FILE VERSIONS_FILE SSL_DIR BACKUP_ROOT NIGHTLY_ROOT KEEP_NIGHTLY LOCK_FILE RCLONE
         declare -f upload_backup nightly_backup
         echo 'nightly_backup "$@"'
     } > "$BACKUP_COMMAND"
@@ -4641,11 +4753,11 @@ air_main() { # --with-air on an installed hotel: turn on the AIR client and keep
 
 # ---------------------------------------------------------------- health check
 
-# Each check: its name (the function health_<name>), what it checks, the command that shows more,
-# and "server" when only a server install has the thing it checks, "air" when only a hotel with the AIR client has it,
-# or "rust" when only a hotel with the Rust website has it.
+# Each check names its function, label, troubleshooting command and optional scope.
 HEALTH_CHECKS=(
     "emulator|The emulator service|sudo journalctl -u plusemu -n 100"
+    "camera|The camera service|sudo journalctl -u plusemu-camera -n 100|camera"
+    "manager|Plus Manager|sudo journalctl -u plus-manager -n 100|manager"
     "game_port|The game connection (port 2096)|sudo journalctl -u plusemu -n 100"
     "api_port|The emulator API (port 8080)|sudo journalctl -u plusemu -n 100"
     "web_server|The web server (nginx)|sudo systemctl status nginx"
@@ -4667,6 +4779,13 @@ port_answers() { # port_answers <port>: a program on this server accepts connect
 }
 
 health_emulator() { systemctl is-active --quiet plusemu || { echo "The plusemu service is not running."; return 1; }; }
+health_service() {
+    systemctl is-active --quiet "$1" || { echo "The $1 service is not running."; return 1; }
+    systemctl is-enabled --quiet "$1" || { echo "$1 will not start automatically after a restart."; return 1; }
+    port_answers "$2" || { echo "The $1 service does not answer on port $2."; return 1; }
+}
+health_camera() { health_service plusemu-camera 3921; }
+health_manager() { health_service plus-manager 8000; }
 health_game_port() { port_answers 2096 || { echo "Nothing answers on port 2096."; return 1; }; }
 health_api_port() { port_answers 8080 || { echo "Nothing answers on port 8080."; return 1; }; }
 health_web_server() { systemctl is-active --quiet nginx || { echo "The nginx service is not running."; return 1; }; }
@@ -4796,6 +4915,8 @@ health_check() {
     fi
     for entry in "${HEALTH_CHECKS[@]}"; do
         IFS='|' read -r name label look scope <<< "$entry"
+        if [ "$scope" = camera ] && [ ! -f "$HOTEL_ROOT/emulator/CameraRenderer/server.mjs" ]; then continue; fi
+        if [ "$scope" = manager ] && [ ! -f "$MANAGER_DIR/.plusemu-installer" ]; then continue; fi
         if [ "$scope" = server ] && is_local; then continue; fi
         if [ "$scope" = air ] && [ "$AIR" != yes ]; then continue; fi
         if [ "$scope" = rust ] && [ "$BACKEND" != rust ]; then continue; fi
@@ -4834,8 +4955,8 @@ health_check() {
     [ "${#failed[@]}" = 0 ]
 }
 
-install_health_check() {
-    local entry functions=(is_local site_url port_answers json_string discord_send health_check) reason
+write_health_command() {
+    local entry functions=(is_local site_url port_answers health_service json_string discord_send health_check)
     for entry in "${HEALTH_CHECKS[@]}"; do functions+=("health_${entry%%|*}"); done
     mkdir -p "$(dirname "$HEALTH_COMMAND")" "$(dirname "$HEALTH_CRON")"
     {
@@ -4844,11 +4965,16 @@ install_health_check() {
         echo 'set -Eeuo pipefail'
         echo 'shopt -u patsub_replacement 2> /dev/null || true'
         echo 'PATH=$PATH:/usr/local/sbin:/usr/sbin:/sbin'
-        declare -p STATE_FILE HOTEL_ROOT NIGHTLY_ROOT BACKUP_COMMAND SSL_DIR CLOUDFLARE_LOG LOCK_FILE HEALTH_STATE HEALTH_LOG HEALTH_CHECKS
+        declare -p STATE_FILE HOTEL_ROOT MANAGER_DIR NIGHTLY_ROOT BACKUP_COMMAND SSL_DIR CLOUDFLARE_LOG LOCK_FILE HEALTH_STATE HEALTH_LOG HEALTH_CHECKS
         declare -f "${functions[@]}"
         echo 'health_check 2>&1 | tee -a "$HEALTH_LOG"'
     } > "$HEALTH_COMMAND"
     chmod 700 "$HEALTH_COMMAND"
+}
+
+install_health_check() {
+    local reason
+    write_health_command
     echo "*/5 * * * * root $HEALTH_COMMAND > /dev/null 2>&1" > "$HEALTH_CRON"
     ok "Health check every 5 minutes (log: $HEALTH_LOG, run it now: sudo plusemu-health)"
     if is_local; then return; fi
@@ -5046,6 +5172,12 @@ cloudflare_proxy_dns() {
 # The AIR client's game connection is plain TCP, which Cloudflare's proxy does not carry, so this record is DNS only.
 cloudflare_game_dns() { # sets AIR_GAME_HOST to game.<domain> once its A record points to this server
     local host=game.$DOMAIN record
+    if [ "${WS_HOST:-}" = "$host" ]; then
+        AIR_GAME_HOST=''
+        save_state
+        say "  $host stays proxied for the WebSocket. AIR will use the server IP."
+        return 0
+    fi
     cf_api GET "/zones/$CF_ZONE/dns_records?name=$host&per_page=100" || return 1
     if jq -e '.result | any(.type == "CNAME")' <<< "$CF_BODY" > /dev/null; then
         cloudflare_fail "$host has a CNAME record. Delete it in Cloudflare (DNS > Records) and run the installer again."
@@ -5235,6 +5367,14 @@ read_secret() { # read_secret <variable> <question>: a hidden answer from the te
     activity_resume
 }
 
+open_guide() {
+    say "  Your setup guide: ${bold}${cyan}$1${reset}"
+    if [ "${PLUSEMU_YES:-0}" != 1 ] && [ -z "${SSH_CONNECTION:-}" ] && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] &&
+        [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ] && command -v xdg-open >/dev/null; then
+        runuser -u "$SUDO_USER" -- xdg-open "$1" </dev/null >/dev/null 2>&1 3>&- 9>&- &
+    fi
+}
+
 connect_cloudflare() {
     step "Connecting your hotel to Cloudflare"
     # A trace (bash -x) would print the token, so it stays off until the token is gone.
@@ -5243,7 +5383,7 @@ connect_cloudflare() {
     token=${PLUSEMU_CLOUDFLARE_TOKEN:-}
     unset PLUSEMU_CLOUDFLARE_TOKEN
     CLOUDFLARE_ERROR=
-    say "  Your setup guide: ${bold}${cyan}http://$SERVER_IP/$GUIDE_TOKEN/${reset}"
+    open_guide "http://$SERVER_IP/$GUIDE_TOKEN/"
     say "  To let the installer set up Cloudflare for you, follow the guide's section \"Connect Cloudflare automatically\"."
     local use_r2=no
     if [ "${1:-no}" = yes ]; then choose_backups; fi
@@ -5297,6 +5437,7 @@ start_all_command() { # the command that starts every service of the hotel by ha
     local services="mariadb nginx php$PHP-fpm plusemu"
     if [ -f "$UNIT_DIR/plusemu-camera.service" ]; then services+=" plusemu-camera"; fi
     if rust_on; then services+=" atom-rust atom-nuxt"; fi
+    if [ -f "$UNIT_DIR/plus-manager.service" ] || [ "${INSTALL_MANAGER:-no}" = yes ]; then services+=" plus-manager"; fi
     printf 'sudo systemctl start %s' "$services"
 }
 
@@ -5316,7 +5457,7 @@ render_guide() { # the guide in its manual form, or in its connected form after 
     if is_local; then
         CREDENTIALS_COMMAND="sudo cat $STATE_FILE"
         START_COMMAND="sudo systemctl start plusemu" STOP_COMMAND="sudo systemctl stop plusemu"
-        STOP_ALL_COMMAND="sudo systemctl stop $(if rust_on; then printf 'atom-nuxt atom-rust '; fi)plusemu nginx php$PHP-fpm mariadb"
+        STOP_ALL_COMMAND=${START_ALL_COMMAND/systemctl start/systemctl stop}
         HEALTH_RUN="sudo plusemu-health" UPDATE_RUN="sudo plusemu-update" BACKUP_RUN="sudo plusemu-backup" BACKUP_DIR=$NIGHTLY_ROOT
         SERVER_INSTALL="curl -fsSL https://raw.githubusercontent.com/$INSTALLER_REPO/main/install.sh | sudo bash" LOCAL_FLAG=--local
         render "$TEMPLATES/guide-local.html" "$HOTEL_ROOT/setup-guide/index.html"
@@ -5341,7 +5482,7 @@ render_guide() { # the guide in its manual form, or in its connected form after 
         GAME_ADDRESS_ITEM=", the game address <code>$WS_HOST</code>"
     fi
     WS_DNS_ROW=""
-    if [ "$WS_HOST" != "$DOMAIN" ]; then
+    if [ "$WS_HOST" != "$DOMAIN" ] && [ "$WS_HOST" != "www.$DOMAIN" ]; then
         WS_DNS_ROW="<tr><td>A</td><td><code>${WS_HOST%."$DOMAIN"}</code></td><td><code>$SERVER_IP</code></td><td>Proxied (orange cloud)</td></tr>"
     fi
     render "$TEMPLATES/setup-guide.html" "$HOTEL_ROOT/setup-guide/index.html" "$TEMPLATES/certificate-linux.html"
@@ -5638,8 +5779,11 @@ add_hotel_files() { # add_hotel_files <check: 0|1>: the stock files the hotel la
     say "  Stock files the hotel lacks are added; files it already has stay as they are."
     say "  The gamedata index (clothing, effects, products, texts) is replaced; the old one is kept in $BACKUP_ROOT."
     require_free_space 3 "$HOTEL_ROOT"
+    TOTAL_STEPS=2
+    step "Downloading the hotel files"
     WORK=$(mktemp -d "$HOTEL_ROOT/.update.XXXXXX")
     fetch_checked "${ASSET_PACK_URL%/*}" "${ASSET_PACK_URL##*/}" "$WORK/hotel-files.tar.gz" || die "Could not download the hotel files. Nothing was changed. Try again later."
+    step "Installing the hotel files"
     mkdir -p "$files"
     local old_gamedata=
     if [ -d "$files/gamedata" ]; then
@@ -5720,7 +5864,7 @@ restored_client_themes() { # after a restore: the saved choice of client looks i
     remember_client_themes
 }
 
-refresh_installed_hotel() { # an update brings the newest web server rule and backup command to an installed hotel
+refresh_installed_hotel() {
     local site=$NGINX_DIR/sites-available/hotel.conf result=0
     add_client_fresh_rule || result=$?
     if [ "$result" = 3 ]; then
@@ -5734,6 +5878,7 @@ refresh_installed_hotel() { # an update brings the newest web server rule and ba
         say "      ${yellow}Then reload nginx: sudo nginx -t && sudo systemctl reload nginx${reset}"
     fi
     if [ -f "$BACKUP_COMMAND" ]; then write_backup_command; fi
+    if [ -f "$HEALTH_COMMAND" ]; then write_health_command; fi
 }
 
 switch_to_rust() { # --rust on an installed PHP hotel: the website moves to Atom Nuxt and atom-rust; housekeeping stays on Atom CMS
@@ -5806,7 +5951,7 @@ switch_to_rust() { # --rust on an installed PHP hotel: the website moves to Atom
 }
 
 update_main() {
-    local check=0 rollback=0 assets_only=0 switch=0 arg folder latest_emulator latest_client latest_assets latest_rust='' latest_nuxt=''
+    local check=0 action='' arg folder latest_emulator latest_client latest_assets latest_rust='' latest_nuxt=''
     local update_emulator=0 update_client=0 update_assets=0 update_rust=0 update_nuxt=0
     while [ "$#" -gt 0 ]; do
         arg=$1
@@ -5814,34 +5959,35 @@ update_main() {
         case "$arg" in
             --check) check=1 ;;
             --yes) PLUSEMU_YES=1 ;;
-            --assets) assets_only=1 ;;
             --with-assets) ;; # the hotel files are always updated now; older guides still name this option
-            --rollback) rollback=1 ;;
             --setup-backups) die "Run --setup-backups on its own." ;;
-            --rust) switch=1 ;;
-            --install-camera)
-                camera_main
-                return
-                ;;
-            --with-air)
-                air_main
-                return
-                ;;
-            --themes)
-                client_themes_main
-                return
-                ;;
-            --language=* | --language)
-                LANGUAGE_OPTION=${arg#--language}
-                LANGUAGE_OPTION=${LANGUAGE_OPTION#=}
-                if [ "$arg" = --language ]; then LANGUAGE_OPTION=${1:-}; fi
-                if [ -z "$LANGUAGE_OPTION" ]; then die "Usage: plusemu-update --language <code>, with code one of: $LANGUAGES"; fi
-                language_main
-                return
+            --assets | --rollback | --rust | --install-camera | --with-air | --themes | --language | --language=*)
+                [ -z "$action" ] || die "Run $action and ${arg%%=*} separately."
+                action=${arg%%=*}
+                if [ "$action" = --language ]; then
+                    if [ "$arg" = --language ]; then
+                        LANGUAGE_OPTION=${1:-}
+                        if [ "$#" -gt 0 ]; then shift; fi
+                    else
+                        LANGUAGE_OPTION=${arg#*=}
+                    fi
+                    if [[ -z $LANGUAGE_OPTION || $LANGUAGE_OPTION == -* ]]; then
+                        die "Usage: plusemu-update --language <code>, with code one of: $LANGUAGES"
+                    fi
+                fi
                 ;;
             *) die "Unknown option: $arg. Usage: plusemu-update [--check] [--yes] [--assets] [--rollback] [--setup-backups] [--install-camera] [--install-manager] [--update-manager] [--with-air] [--language <code>] [--themes] [--rust]" ;;
         esac
     done
+    if [[ $check == 1 && -n $action && $action != --assets ]]; then
+        die "Run --check without $action. Use --check alone or with --assets."
+    fi
+    case "$action" in
+        --install-camera) camera_main; return ;;
+        --with-air) air_main; return ;;
+        --themes) client_themes_main; return ;;
+        --language) language_main; return ;;
+    esac
     MODE=update
     LOG=$UPDATE_LOG
     trap 'on_error $LINENO' ERR
@@ -5868,15 +6014,15 @@ update_main() {
     trap 'exit 143' TERM
     trap 'finish_update; activity_stop' EXIT
 
-    if [ "$switch" = 1 ]; then
+    if [ "$action" = --rust ]; then
         switch_to_rust
         return
     fi
-    if [ "$rollback" = 1 ]; then
+    if [ "$action" = --rollback ]; then
         rollback_update
         return
     fi
-    if [ "$assets_only" = 1 ]; then
+    if [ "$action" = --assets ]; then
         add_hotel_files "$check"
         if [ "$check" = 0 ]; then
             use_current_habbicons "$HOTEL_ROOT/client"
@@ -6107,6 +6253,11 @@ main() {
         [ -f "$STATE_FILE" ] || die "Install the hotel before running --setup-backups."
         exec 9> "$LOCK_FILE"
         flock -n 9 || die "An update or a backup is running. Try again in a few minutes."
+        TOTAL_STEPS=1
+        { set +x; } 2> /dev/null
+        # shellcheck disable=SC1090
+        . "$STATE_FILE"
+        step "Setting up backups" > /dev/null
         choose_backups
         if [ "$use_r2" = yes ]; then
             provision_r2 || die "Backup settings unchanged. Retry with: sudo plusemu-update --setup-backups"
@@ -6116,7 +6267,7 @@ main() {
         if [ -f "$HEALTH_COMMAND" ]; then install_health_check; fi
         return
     fi
-    local option
+    local option option_count=$#
     for option in "$@"; do
         if [ "$option" = --install-manager ] || [ "$option" = --update-manager ]; then
             if [ "$#" != 1 ] && ! { [ "$#" = 2 ] && [ "$1" = update ]; }; then
@@ -6129,6 +6280,8 @@ main() {
     if [ "${1:-}" = update ]; then
         shift
         update_main "$@"
+        # An update writes the Manager's folders and files as root, so they get the Manager's access back.
+        if [ -f "$MANAGER_DIR/.plusemu-installer" ] && [[ " $* " != *" --check "* ]]; then manager_files; fi
         return
     fi
     while [ "$#" -gt 0 ]; do
@@ -6166,6 +6319,7 @@ main() {
                 shift 2
                 ;;
             --install-camera)
+                [ "$option_count" = 1 ] || die "Run --install-camera on its own."
                 camera_main
                 return
                 ;;
@@ -6180,6 +6334,7 @@ main() {
         esac
     done
     if [ -n "${REMOTE_DATABASE_OPTION:-}" ] && [ -f "$STATE_FILE" ]; then
+        [ "$option_count" = 2 ] || die "On an installed hotel, run --remote-database on its own."
         remote_database_main
         return
     fi
@@ -6207,12 +6362,13 @@ main() {
     fi
     say "  Admin and database passwords are saved in $STATE_FILE. Retrieve them with: sudo cat $STATE_FILE"
     derive_settings
+    if air_on; then TOTAL_STEPS=$((TOTAL_STEPS + 2)); fi
+    if rust_on; then TOTAL_STEPS=$((TOTAL_STEPS + 1)); fi
+    if [ "$INSTALL_MANAGER" = yes ]; then TOTAL_STEPS=$((TOTAL_STEPS + 1)); fi
     if [ "$SETUP_SSH" = yes ]; then
         TOTAL_STEPS=$((TOTAL_STEPS + 1))
         setup_ssh_key
     fi
-    if air_on; then TOTAL_STEPS=$((TOTAL_STEPS + 2)); fi
-    if rust_on; then TOTAL_STEPS=$((TOTAL_STEPS + 1)); fi
     install_packages
     install_toolchains
     download_releases
@@ -6234,20 +6390,20 @@ main() {
     install_update_command
     if ! is_local; then
         connect_cloudflare "$offer_r2"
-    elif [ "$offer_r2" = yes ]; then
-        say "  Your setup guide: http://localhost/$GUIDE_TOKEN/"
-        choose_backups
+    else
+        open_guide "http://localhost/$GUIDE_TOKEN/"
+        if [ "$offer_r2" = yes ]; then choose_backups; fi
         if [ "$use_r2" = yes ]; then
             provision_r2 || say "  Backups stay local. Retry with: sudo plusemu-update --setup-backups"
         fi
     fi
     if air_on; then check_air; fi
-    finish
     if [ "$INSTALL_MANAGER" = yes ]; then
         install_manager optional
         INSTALL_MANAGER=no
         save_state
     fi
+    finish
 }
 
 main "$@"

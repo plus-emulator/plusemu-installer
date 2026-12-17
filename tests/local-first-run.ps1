@@ -29,7 +29,7 @@ try {
     $script:Calls = [Collections.Generic.List[string]]::new()
     foreach ($name in 'Get-InstallerFiles', 'Get-EmulatorRelease', 'Get-Derived', 'Install-WebServer', 'Install-Toolchains', 'Install-Database', 'Get-Releases', 'Initialize-HotelDatabase',
                       'Get-HotelFiles', 'Start-Emulator', 'Write-ClientConfig', 'Install-Cms', 'Set-IisSite', 'Protect-Server', 'Write-Guide', 'Write-UpdateCommand',
-                      'Connect-Cloudflare', 'Open-LocalGuide', 'Complete-Install') {
+                      'Connect-Cloudflare', 'Open-SetupGuide', 'Complete-Install') {
         . ([scriptblock]::Create("function $name { `$script:Calls.Add('$name') }"))
     }
 

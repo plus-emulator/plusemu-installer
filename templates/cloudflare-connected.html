@@ -10,6 +10,7 @@
         <li><b>Rate limit:</b> 10 sign-in, registration and password reset requests per 10 seconds per visitor. Over the limit, Cloudflare blocks that visitor for 10 seconds.</li>
         <li><b>Firewall rules:</b> the game connection works only from <code>https://{{DOMAIN}}</code>, and visitors to housekeeping get a Cloudflare check first.</li>
     </ul>
+    <p>If you chose Plus Manager, wait for the installer to check <code>https://manager.{{DOMAIN}}/login</code>. AIR uses the server IP or a DNS-only record at <code>game.{{DOMAIN}}</code>.</p>
     <h3>Check it now</h3>
     <ol>
         <li>Open <a href="https://{{DOMAIN}}" target="_blank" rel="noopener">https://{{DOMAIN}}</a>. The website loads over HTTPS.</li>
