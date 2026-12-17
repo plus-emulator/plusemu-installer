@@ -96,9 +96,10 @@ try {
         throw "The system helper must run as LocalSystem and start with Windows: $($helper | Format-List Name, StartName, State, StartMode | Out-String)"
     }
     $config = Get-Content "$StateDir/manager/.env" -Raw
-    foreach ($line in "SYSTEM_HELPER_PIPE='\\.\pipe\plus-manager-system'", 'MAINTENANCE_ENABLED=true', 'FIREWALL_PROTECTED_PORTS=3389') {
+    foreach ($line in "SYSTEM_HELPER_PIPE='\\.\pipe\plus-manager-system'", 'MAINTENANCE_ENABLED=true') {
         if ($config -notmatch "(?m)^$([regex]::Escape($line))\r?$") { throw "The Manager settings miss $line" }
     }
+    if ($config -notmatch '(?m)^FIREWALL_PROTECTED_PORTS=([0-9,]*,)?3389(,[0-9,]*)?\r?$') { throw 'The panel must never block the remote desktop port.' }
     $pipe = New-Object IO.Pipes.NamedPipeClientStream('.', 'plus-manager-system', [IO.Pipes.PipeDirection]::InOut)
     $pipe.Connect(15000)
     $writer = New-Object IO.StreamWriter($pipe)
