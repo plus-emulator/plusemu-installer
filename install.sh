@@ -1931,6 +1931,7 @@ manager_access() { # manager_access <variable>: gives Plus Manager the access it
     local -a missing=() added=()
     command -v sudo > /dev/null || missing+=(sudo)
     command -v python3 > /dev/null || missing+=(python3)
+    command -v setfacl > /dev/null || missing+=(acl)
     if [ "${#missing[@]}" -gt 0 ]; then
         DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get install -o DPkg::Lock::Timeout=300 -y --no-install-recommends "${missing[@]}" ||
             die "Could not install ${missing[*]}, which Plus Manager needs."
@@ -1991,7 +1992,8 @@ manager_access() { # manager_access <variable>: gives Plus Manager the access it
 # with group write. It replaces a file through a new one that keeps the old owner, so those files belong to the Manager.
 manager_files() {
     local figure=$HOTEL_ROOT/emulator/manager/figuredata.xml link=$HOTEL_ROOT/emulator/Config/figuredata.xml path
-    local -a roots=("$HOTEL_ROOT"/hotel-files/{assets/furniture,assets/figure,c_images/hof_furni/icons,c_images/catalogue,c_images/album1584,gamedata}
+    local -a uploads=("$HOTEL_ROOT"/hotel-files/{assets/furniture,assets/figure,c_images/hof_furni/icons,c_images/catalogue,c_images/album1584})
+    local -a roots=("${uploads[@]}" "$HOTEL_ROOT/hotel-files/gamedata"
         "$HOTEL_ROOT"/client/{configuration,themes,plugins} "$HOTEL_ROOT/emulator/plugins" "${figure%/*}") folders=() files=()
     for path in "${roots[@]}"; do
         [ "$(realpath -m "$path")" = "$path" ] || die "Check the linked Manager folder $path."
@@ -2009,6 +2011,10 @@ manager_files() {
     done
     chown -h ":$MANAGER_USER" "${folders[@]}"
     chmod g+w "${folders[@]}"
+    # Manager keeps a private umask. Only public uploads need to inherit read access for nginx.
+    if ! command -v setfacl > /dev/null || ! find "${uploads[@]}" -name '.*' -prune -o -type d -exec setfacl -P -d -m u:www-data:rx {} +; then
+        say "  nginx may not be able to read new Manager uploads. Check filesystem ACL support and run sudo plusemu-update --install-manager."
+    fi
     if [ "${#files[@]}" -gt 0 ]; then chown -h "$MANAGER_USER:$MANAGER_USER" "${files[@]}"; fi
     if [ -f "$figure" ]; then chmod a+r "$figure"; fi
 }

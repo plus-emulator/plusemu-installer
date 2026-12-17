@@ -928,6 +928,18 @@ STUB
 
     (main --install-manager)
     converged '<figuredata stock/>'
+    if command -v getfacl > /dev/null; then
+        for path in hotel-files/{assets/furniture/sub,assets/figure,c_images/hof_furni/icons,c_images/catalogue,c_images/album1584}; do
+            (umask 077; python3 -c 'import os,sys; os.close(os.open(sys.argv[1], os.O_CREAT, 0o644))' "$h/$path/upload.png")
+            if ! getfacl -cpE "$h/$path/upload.png" | grep -qx 'user:www-data:r-x' ||
+                ! getfacl -cpE "$h/$path/upload.png" | grep -q '^mask::r'; then
+                fail "nginx cannot read a new Manager upload in $path"
+            fi
+        done
+        for path in "$MANAGER_DIR" "$h/emulator/manager" "$h/client/configuration" "$h/cms"; do
+            if getfacl -cpE "$path" | grep -q '^default:user:www-data:'; then fail "Unexpected default grant on $path"; fi
+        done
+    fi
     files_state >"$tmp/access/files"
     cp "$env_file" "$tmp/access/env"
     (main --install-manager)
