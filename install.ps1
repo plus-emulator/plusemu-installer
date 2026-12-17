@@ -39,6 +39,20 @@
 
 param([string]$GuideMode, [switch]$Local, [switch]$Update, [switch]$Check, [switch]$Yes, [switch]$Rollback, [switch]$Assets, [switch]$WithAssets, [switch]$InstallManager, [switch]$UpdateManager, [switch]$InstallCamera, [switch]$WithAir, [string]$Language, [switch]$Themes, [switch]$Rust, [switch]$SetupBackups)
 
+if ($args.Count) { throw "Unknown option: $($args[0])" }
+if ($PSBoundParameters.ContainsKey('Language') -and (-not $Language -or $Language.StartsWith('-'))) {
+    throw 'Give -Language a language code, for example -Language de.'
+}
+if (-not $Update -and ($Check -or $Assets -or $Rollback -or $Themes -or $Yes -or $WithAssets)) {
+    throw 'Use these update options with plusemu-update or run install.ps1 -Update.'
+}
+if ($Update -or $InstallManager -or $UpdateManager -or $InstallCamera -or $SetupBackups) {
+    if ($Local -or $GuideMode) { throw 'Use -Local and -GuideMode only when installing the hotel.' }
+    $actions = @($InstallManager, $UpdateManager, $InstallCamera, $SetupBackups, $Rollback, $Assets, $Rust, $WithAir, $Themes, $Language | Where-Object { $_ })
+    if ($actions.Count -gt 1) { throw 'Run each hotel action separately.' }
+    if ($Check -and $actions.Count -and -not $Assets) { throw 'Use -Check alone or with -Assets.' }
+}
+
 function Get-Setting($Name, $Default) {
     $value = [Environment]::GetEnvironmentVariable($Name)
     if ($value) { return $value } else { return $Default }
@@ -200,8 +214,10 @@ function Write-Log($Text) { Add-Content -Path $script:Log -Value $Text -Encoding
 function Say($Text, $Color = 'Gray') { Write-Host $Text -ForegroundColor $Color; Write-Log $Text }
 function Step($Text) {
     $script:Step++
+    $count = [Math]::Min(20, [int][Math]::Floor(20 * $script:Step / $script:TotalSteps))
+    $bar = ('#' * $count).PadRight(20, '-')
     Write-Host ''
-    Write-Host "[$script:Step/$script:TotalSteps] " -ForegroundColor Cyan -NoNewline
+    Write-Host "[$bar] [$script:Step/$script:TotalSteps] " -ForegroundColor Cyan -NoNewline
     Write-Host $Text -ForegroundColor White
     Write-Log "`n[$script:Step/$script:TotalSteps] $Text"
     Resume-Activity
@@ -717,6 +733,9 @@ function Invoke-SetClientThemes {
             Say '  Your Volt client has no themes to choose from yet. Get the newest client first: plusemu-update'
             return
         }
+        $script:Step = 0
+        $script:TotalSteps = 1
+        Step 'Setting up Volt themes'
         Select-ClientThemes $shipped | Out-Null
         Install-ClientThemes $shipped (Join-Path $HotelRoot 'client')
         Save-State
@@ -784,9 +803,11 @@ function Get-InstallerFiles {
     $tmp = Join-Path $env:TEMP "plusemu-installer"
     if (Test-Path $tmp) { Remove-Item $tmp -Recurse -Force }
     New-Item -ItemType Directory -Path $tmp | Out-Null
+    Resume-Activity
     Download "https://codeload.github.com/$InstallerRepo/zip/$InstallerRef" "$tmp\installer.zip"
     Expand-Archive "$tmp\installer.zip" $tmp
     $script:Templates = (Get-ChildItem $tmp -Directory | Select-Object -First 1).FullName + '\templates'
+    if ($script:Step -eq 0) { Stop-Activity }
 }
 
 function Test-DiscordWebhook($Url) { return "$Url" -cmatch '^https://(discord|discordapp)\.com/api/webhooks/[A-Za-z0-9._~/?=&-]+$' }
@@ -840,7 +861,7 @@ function Resolve-Backend($Saved = '') {
     if (-not $choice) {
         Write-Host '  Website: 1) PHP (Atom CMS)  2) Rust (Atom Nuxt and atom-rust, with their source code to change).'
         while (-not $choice) {
-            $answer = "$(Ask 'Website (1 or 2)' '1')".ToLowerInvariant()
+            $answer = if ($env:PLUSEMU_YES -eq '1') { '1' } else { "$(Ask 'Website (1 or 2)' '2')".ToLowerInvariant() }
             if ($answer -in '1', 'php') { $choice = 'php' }
             elseif ($answer -in '2', 'rust') { $choice = 'rust' }
             else { Write-Host '  Type 1 or 2.' -ForegroundColor Yellow }
@@ -1013,7 +1034,7 @@ function Assert-FreePorts {
 
 function Get-Derived {
     $rest = $state.WsUrl.Substring($state.WsUrl.IndexOf('://') + 3)
-    $script:WsHost = $rest.Split('/')[0]
+    $script:WsHost = $rest.Split('/')[0].ToLowerInvariant()
     $script:WsPath = if ($rest.Contains('/')) { $rest.Substring($rest.IndexOf('/') + 1) } else { '' }
     if ($state.Local) { $script:ServerIp = '127.0.0.1'; return }
     try { $script:ServerIp = (Invoke-RestMethod -Uri 'https://api.ipify.org' -TimeoutSec 10).Trim() }
@@ -1372,6 +1393,7 @@ function Get-NodeExe {
 
 # The camera service runs from its own copy of the emulator's CameraRenderer folder, so an update can move the emulator folder.
 function Install-CameraService {
+    $script:AvatarReady = $false
     $source = Join-Path (Join-Path $HotelRoot 'emulator') 'CameraRenderer'
     $root = Join-Path $HotelRoot 'camera-service'
     $app = Join-Path $root 'app'
@@ -1399,7 +1421,20 @@ function Install-CameraService {
     $photos = Join-Path $HotelRoot 'camera'
     New-Item -ItemType Directory -Force -Path $photos | Out-Null
     $configuration = Join-Path (Join-Path $HotelRoot 'client') 'configuration'
+    $avatars = Join-Path $HotelRoot 'avatars'
+    $secret = ''
+    if (Test-Path (Join-Path $app 'avatar.mjs')) {
+        New-Item -ItemType Directory -Force -Path $avatars | Out-Null
+        if (Test-Path $envFile) { $secret = Get-EnvValue $envFile 'AVATAR_IMAGER_SECRET' }
+        if ($secret -cnotmatch '^[A-Za-z0-9]{48}$') { $secret = New-Secret 48 }
+    }
+    if (-not (Test-Path $envFile)) { New-Item -ItemType File -Path $envFile | Out-Null }
+    Run icacls.exe $envFile /inheritance:r /grant:r '*S-1-5-32-544:F' '*S-1-5-18:F' /Q
     Write-Utf8 $envFile (@(
+        if ($secret) {
+            "AVATAR_IMAGER_SECRET=$secret"
+            "AVATAR_IMAGER_ROOT=$avatars"
+        }
         "CAMERA_RENDERER_SECRET=$bearer"
         'CAMERA_ASSET_LAYOUT=hotel-files'
         "CAMERA_ASSET_ROOT=$(Join-Path $HotelRoot 'hotel-files')"
@@ -1411,24 +1446,23 @@ function Install-CameraService {
         'CAMERA_FURNIDATA_URL=http://127.0.0.1:8080/api/gamedata/furnidata'
         "PLAYWRIGHT_BROWSERS_PATH=$browsers"
     ) -join "`n")
-    # The file holds the camera password: only administrators and the service may read it.
-    Run icacls.exe $envFile /inheritance:r /grant:r '*S-1-5-32-544:F' '*S-1-5-18:F' /Q
     $shawl = Join-Path $root 'shawl.exe'
     Copy-Item (Join-Path (Join-Path (Join-Path $HotelRoot 'emulator') 'service') 'shawl.exe') $shawl -Force
     if (-not (Get-Service PlusEMUCamera -ErrorAction SilentlyContinue)) {
         Run $shawl add --name PlusEMUCamera --cwd $app '--' $node "--env-file=$envFile" server.mjs
-        Run sc.exe config PlusEMUCamera start= auto DisplayName= 'PlusEMU camera (draws the photos)'
     }
+    Run sc.exe config PlusEMUCamera start= auto DisplayName= 'PlusEMU camera (draws the photos)'
     Start-Service PlusEMUCamera
     for ($i = 0; $i -lt 30; $i++) {
         try { Invoke-WebRequest 'http://127.0.0.1:3921/effects' -UseBasicParsing -TimeoutSec 2 | Out-Null; $up = $true } catch { $up = $null -ne $_.Exception.Response }
-        if ($up) { return }
+        if ($up) { $script:AvatarReady = [bool]$secret; return }
         Start-Sleep 1
     }
     throw 'The camera service did not start.'
 }
 
 function Install-Camera {
+    $script:AvatarReady = $false
     Step 'Setting up the camera'
     if (-not (Test-Path (Join-Path (Join-Path (Join-Path $HotelRoot 'emulator') 'CameraRenderer') 'server.mjs'))) {
         Ok 'Skipped: this PlusEMU release has no camera service yet. Get it later with: plusemu-update'
@@ -1451,6 +1485,8 @@ function Update-CameraService {
             Stop-Service PlusEMUCamera
             Run sc.exe config PlusEMUCamera start= disabled
         }
+        $script:AvatarReady = $false
+        Set-AvatarWebsite
         return
     }
     try {
@@ -1834,6 +1870,49 @@ function Get-WebsiteSource {
     if ((Test-Path (Join-Path $root 'atom-rust\.git')) -and (Test-Path (Join-Path $root 'atom-nuxt\.git'))) { Ok "Your copy of the source code is in $root. How to build and use it: see `"Change the Rust website`" in the installer README" }
 }
 
+function Set-AvatarWebsite {
+    $cms = Join-Path $HotelRoot 'cms'
+    $envFile = Join-Path $cms '.env'
+    if (-not (Test-Path $envFile)) { return }
+    $secret = ''
+    $current = Get-EnvValue $envFile 'AVATAR_IMAGER_SECRET'
+    if ($script:AvatarReady -and (Test-Path (Join-Path $cms 'app/Http/Controllers/Api/AvatarImageController.php'))) {
+        $secret = Get-EnvValue (Join-Path $HotelRoot 'camera-service/camera.env') 'AVATAR_IMAGER_SECRET'
+    }
+    if (-not $secret -and -not $current) { return }
+
+    Import-Module WebAdministration
+    $apphost = 'MACHINE/WEBROOT/APPHOST'
+    $rules = 'system.webServer/rewrite/globalRules'
+    $rule = "$rules/rule[@name='PlusEMU avatars']"
+    if (Get-WebConfiguration -PSPath $apphost -Filter $rule) { Clear-WebConfiguration -PSPath $apphost -Filter $rule }
+    if ($secret) {
+        # The camera verifies each signature and caches the image. Its rule must run before Nuxt.
+        Add-WebConfigurationProperty -PSPath $apphost -Filter $rules -Name '.' -AtIndex 0 -Value @{ name = 'PlusEMU avatars'; stopProcessing = 'True' }
+        Set-WebConfigurationProperty -PSPath $apphost -Filter "$rule/match" -Name 'url' -Value '^avatars/v[0-9]+/[a-z0-9.-]+/[a-f0-9]{16}\.[a-z0-9-]+\.png$'
+        Add-WebConfigurationProperty -PSPath $apphost -Filter "$rule/conditions" -Name '.' -Value @{ input = '{HTTP_HOST}'; pattern = "^$([regex]::Escape($state.Domain))$" }
+        Add-WebConfigurationProperty -PSPath $apphost -Filter "$rule/conditions" -Name '.' -Value @{ input = '{HTTP_REFERER}'; pattern = "^($|$([regex]::Escape((Get-SiteUrl)))/)" }
+        Set-WebConfigurationProperty -PSPath $apphost -Filter "$rule/action" -Name 'type' -Value 'Rewrite'
+        Set-WebConfigurationProperty -PSPath $apphost -Filter "$rule/action" -Name 'url' -Value 'http://127.0.0.1:3921/{R:0}'
+    }
+    $official = 'https://www.habbo.com/habbo-imaging/avatarimage?figure='
+    $route = "$(Get-SiteUrl)/api/avatar-image?figure="
+    $imager = "$(Sql "SELECT value FROM website_settings WHERE ``key`` = 'avatar_imager'" 'plus')".Trim()
+    Push-Location $cms
+    try {
+        $rust = Join-Path $HotelRoot 'atom-rust/.env'
+        if ($current -cne $secret -or ((Test-Path $rust) -and (Get-EnvValue $rust 'AVATAR_IMAGER_SECRET') -cne $secret)) {
+            Set-WebsiteSetting 'AVATAR_IMAGER_SECRET' $secret
+            if (Test-Path 'bootstrap/cache/config.php') { Run "$PhpDir\php.exe" artisan config:cache }
+        }
+        if (($secret -and $imager -eq $official) -or (-not $secret -and $imager -eq $route)) {
+            $value = if ($secret) { $route } else { $official }
+            Sql "UPDATE website_settings SET value = '$value' WHERE ``key`` = 'avatar_imager'" 'plus' | Out-Null
+            Run "$PhpDir\php.exe" artisan cache:forget website_settings
+        }
+    } finally { Pop-Location }
+}
+
 # Camera photos and room thumbnails, written by the emulator, at /camera/. Only PNG files are served.
 function Set-CameraWebsite {
     Import-Module WebAdministration
@@ -1851,6 +1930,7 @@ function Set-CameraWebsite {
 </configuration>
 '@
     Run icacls.exe $photos /grant '*S-1-5-32-568:(OI)(CI)RX' '*S-1-5-17:(OI)(CI)RX' /Q
+    Set-AvatarWebsite
 }
 
 # The website part of a Rust hotel, after the hotel's own rules. Global rules run before Atom's web.config and IIS's
@@ -2198,6 +2278,7 @@ function Set-LogCleanup {
 foreach (`$pattern in '$HotelRoot\emulator\service\*.log', '$HotelRoot\atom-services\*.log', '$HotelRoot\cms\storage\logs\*.log', "`$env:SystemDrive\inetpub\logs\LogFiles\$iisLogs\*.log") {
     Get-ChildItem `$pattern -File -ErrorAction SilentlyContinue | Where-Object LastWriteTime -lt `$limit | Remove-Item -Force -ErrorAction SilentlyContinue
 }
+Get-ChildItem '$HotelRoot\avatars\v*\*\*.png' -File -ErrorAction SilentlyContinue | Where-Object LastAccessTime -lt ((Get-Date).AddDays(-60)) | Remove-Item -Force -ErrorAction SilentlyContinue
 "@
     $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$CleanupScript`""
     $trigger = New-ScheduledTaskTrigger -Daily -At '03:30'
@@ -2324,13 +2405,16 @@ secret_access_key = $secret
     Ok "Backups will upload to $bucket/plusemu. Delete the temporary setup token in Cloudflare. Keep the $bucket token."
 }
 
-function Send-BackupToR2($Target) {
+function Send-BackupToR2($Target, [switch]$Retry) {
     $config = Join-Path $StateDir 'r2.conf'
     if (-not (Test-Path $config)) { return }
     if ((Get-Content $config -TotalCount 1) -cnotmatch '^# bucket = ([a-z0-9][a-z0-9-]{1,61}[a-z0-9])$') {
         throw 'Invalid R2 bucket name.'
     }
     $bucket = $Matches[1]
+    $pending = Join-Path $Target 'r2.pending'
+    if ((Test-Path $pending) -and (Get-Content $pending -TotalCount 1) -cne $bucket) { return }
+    Set-Content $pending $bucket -Encoding ASCII
     $archive = Join-Path $NightlyRoot 'upload.tar'
     $id = Split-Path $Target -Leaf
     $size = (Get-ChildItem $Target -File | Measure-Object Length -Sum).Sum
@@ -2342,12 +2426,18 @@ function Send-BackupToR2($Target) {
             throw 'Could not pack the backup for R2.'
         }
         Invoke-Rclone $config @('copyto', $archive, "r2:$bucket/plusemu/$id.tar", '--immutable')
-        Set-Content (Join-Path $StateDir 'r2.last') $id
+        Remove-Item $pending
+        if (-not $Retry) { Set-Content (Join-Path $StateDir 'r2.last') $id }
         Write-Log "$(Get-Date -Format s) Uploaded $id to R2"
     } finally { Remove-Item $archive -ErrorAction SilentlyContinue }
 }
 
-# Saves what a download cannot bring back: the database, the settings, the website's uploads and the hotel's texts.
+function Copy-ManagerDatabase($Source, $Destination) {
+    $snapshot = '$db = new PDO(''sqlite:'' . $argv[1]); $db->prepare(''VACUUM INTO ?'')->execute([$argv[2]]);'
+    & "$PhpDir\php.exe" -n -d "extension_dir=$PhpDir\ext" -d extension=pdo_sqlite -r $snapshot -- $Source $Destination
+    if ($LASTEXITCODE -or -not (Test-Path $Destination)) { throw 'Could not back up the Manager database.' }
+}
+
 function Invoke-NightlyBackup {
     $nightly = $NightlyRoot
     New-Item -ItemType Directory -Force -Path $nightly | Out-Null
@@ -2376,13 +2466,21 @@ function Invoke-NightlyBackup {
         $zip = New-Object IO.Compression.GZipStream($out, [IO.Compression.CompressionMode]::Compress)
         try { $in.CopyTo($zip) } finally { $zip.Dispose(); $out.Dispose(); $in.Dispose() }
         Remove-Item $sql
-        $files = @('emulator/Config', 'emulator/plugins', 'client/configuration', 'client/plugins', 'client/themes', 'cms/.env', 'cms/storage/app', 'atom-rust/.env', 'hotel-files/gamedata', 'camera') |
+        $files = @('emulator/Config', 'emulator/manager', 'emulator/plugins', 'client/configuration', 'client/plugins', 'client/themes', 'cms/.env', 'cms/storage/app', 'atom-rust/.env', 'hotel-files/gamedata', 'camera') |
             Where-Object { Test-Path (Join-Path $HotelRoot $_) }
         # Exit code 1 only means a file changed while it was read. The staged plugin copies are the emulator's own cache.
         $code = Invoke-Tar (@('-C', $HotelRoot, '--exclude=emulator/plugins/.staging', '-czf', (Join-Path $partial 'hotel.tar.gz')) + $files)
         if ($code -notin 0, 1) { throw "Backing up the hotel files failed (tar exit code $code)." }
         $settings = @('hotel.json', 'versions.json') | Where-Object { Test-Path (Join-Path $StateDir $_) }
+        $db = Join-Path $StateDir 'manager/storage/app/manager.sqlite'
+        if ((Test-Path "$StateDir/manager/.plusemu-installer") -and (Test-Path $db)) {
+            New-Item -ItemType Directory "$partial/manager" | Out-Null
+            Copy-Item "$StateDir/manager/.env" "$partial/manager/.env"
+            Copy-ManagerDatabase $db "$partial/manager/manager.sqlite"
+            $settings = @($settings) + @('-C', $partial, 'manager')
+        }
         if ((Invoke-Tar (@('-C', $StateDir, '-czf', (Join-Path $partial 'settings.tar.gz')) + $settings)) -ne 0) { throw 'Backing up the settings failed.' }
+        if (Test-Path "$partial/manager") { Remove-Item "$partial/manager" -Recurse -Force }
         Move-Item $partial $target
         Get-ChildItem $nightly -Directory -Filter '*.partial' | Remove-Item -Recurse -Force
         $backups = @(Get-ChildItem $nightly -Directory | Where-Object { $_.Name -match '^\d{8}-\d{6}-\d{3}$' })
@@ -2391,6 +2489,9 @@ function Invoke-NightlyBackup {
             Where-Object { $_.LastWriteTimeUtc -le $limit } | Remove-Item -Recurse -Force
         Write-Log "$(Get-Date -Format s) Backup saved in $target"
         Send-BackupToR2 $target
+        foreach ($backup in $backups) {
+            if (Test-Path (Join-Path $backup.FullName 'r2.pending')) { Send-BackupToR2 $backup.FullName -Retry }
+        }
     } finally {
         $lock.Dispose()
     }
@@ -2400,18 +2501,20 @@ function Invoke-NightlyBackup {
 function Write-BackupCommand {
     $text = "# Installed by the PlusEMU installer. The `"PlusEMU nightly backup`" task runs this every six hours.`r`n"
     $text += "`$ErrorActionPreference = 'Stop'`r`n"
+    $text += "`$PhpDir = '$PhpDir'`r`n"
     foreach ($name in 'HotelRoot', 'StateDir', 'StateFile', 'NightlyRoot', 'LockFile', 'KeepNightly', 'BackupLockWait') {
         $text += "`$$name = '$((Get-Variable $name).Value)'`r`n"
     }
     $text += "`$script:Log = '$BackupLog'`r`n"
-    foreach ($name in 'Write-Log', 'Find-MariaDb', 'Get-MariaDb', 'Sql', 'Invoke-DatabaseDump', 'Invoke-Tar', 'Invoke-Rclone', 'Send-BackupToR2', 'Invoke-NightlyBackup') {
+    foreach ($name in 'Write-Log', 'Find-MariaDb', 'Get-MariaDb', 'Sql', 'Invoke-DatabaseDump', 'Invoke-Tar', 'Invoke-Rclone', 'Send-BackupToR2', 'Copy-ManagerDatabase', 'Invoke-NightlyBackup') {
         $text += "function $name {$((Get-Item "function:$name").Definition)}`r`n"
     }
     $text += "try { Invoke-NightlyBackup } catch { Write-Log `"`$(Get-Date -Format s) Backup failed: `$_`"; exit 1 }`r`n"
     Write-Utf8 $BackupScript $text
     $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$BackupScript`""
     $trigger = foreach ($time in '04:00', '10:00', '16:00', '22:00') { New-ScheduledTaskTrigger -Daily -At $time }
-    Register-ScheduledTask -TaskName 'PlusEMU nightly backup' -Action $action -Trigger $trigger -User 'SYSTEM' -RunLevel Highest -Force | Out-Null
+    $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable
+    Register-ScheduledTask -TaskName 'PlusEMU nightly backup' -Settings $settings -Action $action -Trigger $trigger -User 'SYSTEM' -RunLevel Highest -Force | Out-Null
     Ok "Backups every six hours in $NightlyRoot (kept for at least seven days)"
 }
 
@@ -2654,6 +2757,12 @@ function Test-AirClient {
 # The AIR client's game connection is plain TCP, which Cloudflare's proxy does not carry, so this record is DNS only.
 function Set-CloudflareGameDns {
     $name = "game.$($state.Domain)"
+    if ($WsHost -eq $name) {
+        $state | Add-Member NoteProperty AirGameHost '' -Force
+        Save-State
+        Say "  $name stays proxied for the WebSocket. AIR will use the server IP."
+        return
+    }
     $records = @((Invoke-Cloudflare GET "/zones/$CloudflareZone/dns_records?name=$name&per_page=100").result | Where-Object { $_ })
     if ($records | Where-Object { $_.type -eq 'CNAME' }) { Stop-Cloudflare "$name has a CNAME record. Delete it in Cloudflare (DNS > Records) and run the installer again." }
     $a = @($records | Where-Object { $_.type -eq 'A' })
@@ -3092,12 +3201,16 @@ function Invoke-SetLanguage {
 
 # ---------------------------------------------------------------- health check
 
-# Each check: its name (the function Test-Health<Name>), what it checks, the command that shows more,
-# and Server when only a server install has the thing it checks, Air when only a hotel with the AIR client has it,
-# or Rust when only a hotel with the Rust website has it.
-function Get-HealthChecks {
+# Manager and the camera can be installed after the health script is written.
+function Get-HealthChecks([switch]$IncludeOptional) {
     return @(
         @{ Name = 'Emulator'; Label = 'The emulator service'; Look = "Get-Content $HotelRoot\emulator\service\shawl_for_PlusEMU_rCURRENT.log -Tail 100" }
+        if ($IncludeOptional -or (Test-Path "$HotelRoot/emulator/CameraRenderer/server.mjs")) {
+            @{ Name = 'Camera'; Label = 'The camera service'; Look = 'Get-Service PlusEMUCamera' }
+        }
+        if ($IncludeOptional -or (Test-Path "$StateDir/manager/.plusemu-installer")) {
+            @{ Name = 'Manager'; Label = 'Plus Manager'; Look = 'Get-Service PlusManager' }
+        }
         @{ Name = 'GamePort'; Label = 'The game connection (port 2096)'; Look = "Get-Content $HotelRoot\emulator\service\shawl_for_PlusEMU_rCURRENT.log -Tail 100" }
         @{ Name = 'ApiPort'; Label = 'The emulator API (port 8080)'; Look = "Get-Content $HotelRoot\emulator\service\shawl_for_PlusEMU_rCURRENT.log -Tail 100" }
         @{ Name = 'WebServer'; Label = 'The web server (IIS)'; Look = 'Get-Service W3SVC' }
@@ -3134,6 +3247,14 @@ function Test-PortAnswers($Port) {
 function Get-FreeMegabytes($Path) { return [int64]((New-Object IO.DriveInfo ([IO.Path]::GetPathRoot($Path))).AvailableFreeSpace / 1MB) }
 
 function Test-HealthEmulator { if ((Get-Service PlusEMU -ErrorAction SilentlyContinue).Status -ne 'Running') { return 'The PlusEMU service is not running.' } }
+function Test-HealthService($Name, $Port) {
+    $service = Get-Service $Name -ErrorAction SilentlyContinue
+    if ($service.Status -ne 'Running') { return "The $Name service is not running." }
+    if ($service.StartType -ne 'Automatic') { return "$Name will not start automatically after a restart." }
+    if (-not (Test-PortAnswers $Port)) { return "The $Name service does not answer on port $Port." }
+}
+function Test-HealthCamera { Test-HealthService PlusEMUCamera 3921 }
+function Test-HealthManager { Test-HealthService PlusManager 8000 }
 function Test-HealthGamePort { if (-not (Test-PortAnswers 2096)) { return 'Nothing answers on port 2096.' } }
 function Test-HealthApiPort { if (-not (Test-PortAnswers 8080)) { return 'Nothing answers on port 8080.' } }
 function Test-HealthWebServer { if ((Get-Service W3SVC -ErrorAction SilentlyContinue).Status -ne 'Running') { return 'The IIS service (W3SVC) is not running.' } }
@@ -3272,24 +3393,27 @@ function Invoke-HealthCheck {
     return ($failed.Count -eq 0)
 }
 
-# Writes plusemu-health.ps1 from the installer's own functions and runs it every 5 minutes.
-function Write-HealthCommand {
+function Write-HealthScript {
     $text = "# Installed by the PlusEMU installer. The `"PlusEMU health check`" task runs this every 5 minutes. Run it by hand in Administrator PowerShell: & '$HealthScript'`r`n"
     $text += "`$ErrorActionPreference = 'Stop'`r`n"
     $text += "`$ProgressPreference = 'SilentlyContinue'`r`n"
     $text += "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12`r`n"
-    foreach ($name in 'HotelRoot', 'StateFile', 'NightlyRoot', 'BackupScript', 'BackupLog', 'CloudflareLog', 'LockFile', 'HealthScript', 'HealthLog', 'HealthState') {
+    foreach ($name in 'HotelRoot', 'StateDir', 'StateFile', 'NightlyRoot', 'BackupScript', 'BackupLog', 'CloudflareLog', 'LockFile', 'HealthScript', 'HealthLog', 'HealthState') {
         $text += "`$$name = '$((Get-Variable $name).Value)'`r`n"
     }
     $text += "`$script:Log = '$HealthLog'`r`n"
     $text += "Import-Module WebAdministration -ErrorAction SilentlyContinue`r`n"
     $functions = @('Write-Log', 'Write-Utf8', 'Find-MariaDb', 'Get-MariaDb', 'Sql', 'Get-SiteUrl', 'Get-HotelCertificate', 'Get-ProbeResult', 'Test-PortAnswers', 'Get-FreeMegabytes',
-                   'Get-HealthChecks', 'Send-Discord', 'Write-HealthLine', 'Invoke-HealthCheck') + @(Get-HealthChecks | ForEach-Object { "Test-Health$($_.Name)" })
+                   'Get-HealthChecks', 'Test-HealthService', 'Send-Discord', 'Write-HealthLine', 'Invoke-HealthCheck') + @(Get-HealthChecks -IncludeOptional | ForEach-Object { "Test-Health$($_.Name)" })
     foreach ($name in $functions) {
         $text += "function $name {$((Get-Item "function:$name").Definition)}`r`n"
     }
     $text += "if (-not (Invoke-HealthCheck)) { exit 1 }`r`n"
     Write-Utf8 $HealthScript $text
+}
+
+function Write-HealthCommand {
+    Write-HealthScript
     $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$HealthScript`""
     $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 5)
     Register-ScheduledTask -TaskName 'PlusEMU health check' -Action $action -Trigger $trigger -User 'SYSTEM' -RunLevel Highest -Force | Out-Null
@@ -3622,12 +3746,7 @@ function Connect-Cloudflare([switch]$OfferR2, $Token = (Read-SetupToken)) {
     Step 'Connecting your hotel to Cloudflare'
     $interactive = (Get-Setting 'PLUSEMU_YES' '0') -ne '1'
     $script:CloudflareError = ''
-    if ($interactive) {
-        try { Start-Process (Join-Path (Join-Path $HotelRoot 'setup-guide') 'index.html') } catch { Write-Log "$_" }
-        Say '  Your setup guide is open in your browser (also on your desktop: "Hotel setup guide").'
-    } else {
-        Say "  Your setup guide: $HotelRoot\setup-guide\index.html (also on your desktop: `"Hotel setup guide`")."
-    }
+    Open-SetupGuide
     Say '  To let the installer set up Cloudflare for you, follow the guide''s section "Connect Cloudflare automatically".'
     $useR2 = $OfferR2 -and $interactive -and (Confirm-R2Backup)
     if ($useR2) { Say '  Include the optional R2 permissions in the same setup token. See the setup guide.' }
@@ -3681,10 +3800,15 @@ function Write-Guide {
 }
 
 # The command that starts every service of the hotel by hand.
-function Get-StartAllCommand {
+function Get-StartAllCommand([switch]$Stop) {
     $names = @('MariaDB', 'W3SVC', 'PlusEMU')
     if (Test-Path (Join-Path $HotelRoot 'camera-service')) { $names += 'PlusEMUCamera' }
     if (Test-RustBackend) { $names += 'AtomRust', 'AtomNuxt' }
+    if ($state.Manager) { $names += 'PlusManager' }
+    if ($Stop) {
+        [array]::Reverse($names)
+        return "Stop-Service $($names -join ', ')"
+    }
     return "Start-Service $($names -join ', ')"
 }
 
@@ -3696,7 +3820,7 @@ function Write-LocalGuide($Guide) {
         START_COMMAND = 'Start-Service PlusEMU'; STOP_COMMAND = 'Stop-Service PlusEMU'; RESTART_COMMAND = 'Restart-Service PlusEMU'
         LOG_COMMAND = "Get-Content $HotelRoot\emulator\service\shawl_for_PlusEMU_rCURRENT.log -Tail 50 -Wait"
         START_ALL_COMMAND = Get-StartAllCommand
-        STOP_ALL_COMMAND = "Stop-Service $(if (Test-RustBackend) { 'AtomNuxt, AtomRust, ' })PlusEMU, W3SVC, MariaDB"; HEALTH_RUN = "& '$HealthScript'"; UPDATE_RUN = 'plusemu-update'
+        STOP_ALL_COMMAND = Get-StartAllCommand -Stop; HEALTH_RUN = "& '$HealthScript'"; UPDATE_RUN = 'plusemu-update'
         BACKUP_RUN = "Start-ScheduledTask 'PlusEMU nightly backup'"; BACKUP_DIR = $NightlyRoot
         SERVER_INSTALL = "irm https://raw.githubusercontent.com/$InstallerRepo/main/install.ps1 | iex"
     })
@@ -3723,7 +3847,7 @@ function Write-GuideFile {
     if ($script:CloudflareError) { $status += [IO.File]::ReadAllText((Join-Path $Templates 'cloudflare-failed.html')) }
     if ($WsHost -notin $state.Domain, "www.$($state.Domain)") { $gameAddress = ", the game address <code>$WsHost</code>" }
     $wsRow = ''
-    if ($WsHost -ne $state.Domain) {
+    if ($WsHost -notin $state.Domain, "www.$($state.Domain)") {
         $label = if ($WsHost.EndsWith(".$($state.Domain)")) { $WsHost.Substring(0, $WsHost.Length - $state.Domain.Length - 1) } else { $WsHost }
         $wsRow = "<tr><td>A</td><td><code>$label</code></td><td><code>$ServerIp</code></td><td>Proxied (orange cloud)</td></tr>"
     }
@@ -3750,12 +3874,12 @@ function Invoke-InstallHealthCheck {
     foreach ($problem in $script:HealthProblems) { Write-Host "    $problem" }
 }
 
-function Open-LocalGuide {
+function Open-SetupGuide {
+    $guide = Join-Path $HotelRoot 'setup-guide/index.html'
+    Say "  Your setup guide: $guide"
     if ((Get-Setting 'PLUSEMU_YES' '0') -ne '1') {
-        try { Start-Process (Join-Path (Join-Path $HotelRoot 'setup-guide') 'index.html') } catch { Write-Log "$_" }
-        Say '  Your guide is open in your browser (also on your desktop: "Hotel setup guide").'
-    } else {
-        Say "  Your guide: $HotelRoot\setup-guide\index.html (also on your desktop: `"Hotel setup guide`")."
+        try { Start-Process $guide -ErrorAction Stop }
+        catch { Say "  Open $guide in your browser." 'Yellow' }
     }
 }
 
@@ -4143,10 +4267,14 @@ function Update-HotelFiles([switch]$Check) {
     if ($Check) { Say ''; Say '  Install with: plusemu-update -Assets'; return }
     $free = (New-Object IO.DriveInfo $HotelRoot).AvailableFreeSpace / 1GB
     if ($free -lt 3) { throw "Not enough disk space: $([int]$free) GB free, at least 3 GB needed." }
+    $script:Step = 0
+    $script:TotalSteps = 2
+    Step 'Downloading the hotel files'
     $hotelFiles = Join-Path $HotelRoot 'hotel-files'
     $archive = Join-Path $Downloads 'hotel-files.tar.gz'
     $pack = Get-PackLocation
     if (-not (Get-CheckedDownload $pack.Base $pack.Name $archive)) { throw 'Could not download the hotel files. Nothing was changed. Try again later.' }
+    Step 'Installing the hotel files'
     New-Item -ItemType Directory -Force -Path $hotelFiles | Out-Null
     # gamedata is the index of the stock content, so the pack's copy replaces it. The old copy stays for edited texts.
     $gamedata = Join-Path $hotelFiles 'gamedata'
@@ -4226,6 +4354,7 @@ function Update-Hotel([switch]$Check) {
         if (-not $Check) {
             Use-CurrentHabbicons (Join-Path $HotelRoot 'client')
             if (Test-Path $BackupScript) { Write-BackupCommand }
+            if ($HealthScript -and (Test-Path $HealthScript)) { Write-HealthScript }
             if (Select-ClientThemes $shipped) {
                 Install-ClientThemes $shipped (Join-Path $HotelRoot 'client')
                 Save-State
@@ -4389,6 +4518,7 @@ function Update-Hotel([switch]$Check) {
     Remove-OldSnapshots
     Write-UpdateCommand
     if (Test-Path $BackupScript) { Write-BackupCommand }
+    if ($HealthScript -and (Test-Path $HealthScript)) { Write-HealthScript }
 
     Say ''
     Say 'Your hotel is up to date.' 'Green'
@@ -4490,6 +4620,8 @@ function Invoke-Update([switch]$Check, [switch]$Yes, [switch]$Rollback, [switch]
         $script:AssumeYes = [bool]$Yes
         $script:state = Get-Content $StateFile -Raw -Encoding UTF8 | ConvertFrom-Json
         if ($SetupBackups) {
+            $script:TotalSteps = 1
+            Step 'Setting up backups'
             Select-BackupDestination
             Sync-ManagerR2
             Write-BackupCommand
@@ -4515,6 +4647,8 @@ function Invoke-Update([switch]$Check, [switch]$Yes, [switch]$Rollback, [switch]
         } finally {
             Complete-Update
         }
+        $manager = Join-Path $StateDir 'manager'
+        if (-not $Check -and (Test-Path "$manager/.plusemu-installer")) { Grant-ManagerAccess $manager }
     } finally {
         $lock.Dispose()
     }
@@ -4528,7 +4662,10 @@ function Resolve-Manager([switch]$Fresh) {
     if ($env:PLUSEMU_MANAGER -eq '0') { return $false }
     if ($env:PLUSEMU_MANAGER) { throw 'Set PLUSEMU_MANAGER to 1 or 0.' }
     if (-not $Fresh -and $null -ne $state.PSObject.Properties['Manager']) { return [bool]$state.Manager }
-    return (Ask 'Install Plus Manager, the optional hotel control panel? (yes/no)' 'no') -in 'y', 'yes'
+    if ($env:PLUSEMU_YES -eq '1') { return $false }
+    do { $answer = Ask 'Install Plus Manager? Server installs publish its sign-in page through Cloudflare (yes/no)' 'yes' }
+    until ($answer -in 'y', 'yes', 'n', 'no')
+    return $answer -in 'y', 'yes'
 }
 
 function Set-ManagerDns {
@@ -4695,7 +4832,14 @@ function Expand-ManagerPackage($Version, $Dir) {
 }
 
 # The Windows services Plus Manager may control.
-function Get-ManagerServices { return [ordered]@{ PlusEMU = 'Emulator'; W3SVC = 'Web server'; MariaDB = 'Database' } }
+function Get-ManagerServices {
+    $services = [ordered]@{ PlusEMU = 'Emulator'; W3SVC = 'Web server'; MariaDB = 'Database' }
+    $optional = [ordered]@{ PlusEMUCamera = 'Camera'; AtomRust = 'Website API'; AtomNuxt = 'Website' }
+    foreach ($name in $optional.Keys) {
+        if (Get-CimInstance Win32_Service -Filter "Name='$name'") { $services[$name] = $optional[$name] }
+    }
+    return $services
+}
 
 # The settings Manager reads. Every Manager setup adds the ones .env lacks and keeps the present ones.
 function Get-ManagerSettings {
@@ -4703,11 +4847,11 @@ function Get-ManagerSettings {
     $services = Get-ManagerServices
     return @(
         "HOTEL_FILES_PATH=$hotel/hotel-files"
-        "FIGURE_XML_PATH=$hotel/emulator/Config/figuredata.xml"
+        "FIGURE_XML_PATH=$hotel/emulator/manager/figuredata.xml"
         "CLIENT_PATH=$hotel/client"
         "CLIENT_UI_CONFIG=$hotel/client/configuration/ui-config.json"
         "EMULATOR_PLUGINS_PATH=$hotel/emulator/plugins"
-        "ASSET_ROOTS=`"Catalogue images=$hotel/hotel-files/c_images/catalogue,Furniture=$hotel/hotel-files/c_images/hof_furni,Badges=$hotel/hotel-files/c_images/album1584,Clothing=$hotel/hotel-files/assets/figure`""
+        "ASSET_ROOTS=`"Catalogue images=$hotel/hotel-files/c_images/catalogue,Furniture=$hotel/hotel-files/c_images/hof_furni,Badges=$hotel/hotel-files/c_images/album1584,Clothing=$hotel/hotel-files/assets/figure,Furniture bundles=$hotel/hotel-files/assets/furniture`""
         'EMULATOR_SERVICE=PlusEMU'
         "SERVICES=`"$(@($services.Keys | ForEach-Object { "$_=$($services[$_])" }) -join ',')`""
         'SERVICES_KEEP_RUNNING=W3SVC,MariaDB'
@@ -4731,7 +4875,7 @@ GRANT SELECT ON plus.acl_permissions TO $Account;
 GRANT SELECT (role_id) ON plus.user_roles TO $Account;
 GRANT SELECT (required_permission) ON plus.navigator_categories TO $Account;
 GRANT SELECT (required_permission) ON plus.room_models TO $Account;
-GRANT SELECT, UPDATE ON plus.server_settings TO $Account;
+GRANT SELECT, INSERT, UPDATE ON plus.server_settings TO $Account;
 "@
 }
 
@@ -4826,7 +4970,7 @@ function Send-SecretSql($Text) {
     } finally { Remove-Item Env:MYSQL_PWD -ErrorAction SilentlyContinue }
 }
 
-# Creates the read-only database browser account. Returns its BROWSER_DATABASE_URL line.
+# Creates the separate database browser account. Returns its BROWSER_DATABASE_URL line.
 function New-ManagerBrowser {
     $password = New-Secret 64
     Send-SecretSql @"
@@ -4855,11 +4999,32 @@ function Set-ManagerAccess($Dir) {
     if ($config -match '(?m)^HOTEL_DATABASE_URL=mysql://(manager_[A-Za-z0-9]+):') {
         $null = Sql (Get-ManagerGrants "'$($Matches[1])'@'127.0.0.1'")
     }
-    $added = @(Get-ManagerSettings | Where-Object { $config -notmatch "(?m)^$([regex]::Escape($_.Split('=')[0]))=" })
+    $original = $config
+    $hotel = $HotelRoot.Replace('\','/')
+    $config = $config.Replace("FIGURE_XML_PATH=$hotel/emulator/Config/figuredata.xml", "FIGURE_XML_PATH=$hotel/emulator/manager/figuredata.xml")
+    $settings = Get-ManagerSettings
+    [string]$roots = $settings -like 'ASSET_ROOTS=*'
+    $config = $config.Replace($roots.Replace(",Furniture bundles=$hotel/hotel-files/assets/furniture", ''), $roots)
+    [string]$services = $settings -like 'SERVICES=*'
+    $config = $config.Replace('SERVICES="PlusEMU=Emulator,W3SVC=Web server,MariaDB=Database"', $services)
+    $added = @($settings | Where-Object { $config -notmatch "(?m)^$([regex]::Escape($_.Split('=')[0]))=" })
+    $converter = Join-Path $Dir 'hab-converter.exe'
+    if ($config -notmatch '(?m)^HAB_CONVERTER=' -or $config.Contains("HAB_CONVERTER=$($converter.Replace('\','/'))")) {
+        if (-not (Test-Path $converter -PathType Leaf)) {
+            try {
+                if (Get-CheckedDownload 'https://github.com/plus-emulator/hab-converter/releases/download/v0.1.1' 'hab-converter-windows-amd64.exe' "$converter.new" -RequireHash) {
+                    Move-Item "$converter.new" $converter
+                }
+            } catch { Write-Log "Converter download failed. $_" }
+        }
+        if (-not (Test-Path $converter -PathType Leaf)) { Say '  Asset conversion is unavailable. Retry with plusemu-update -InstallManager.' 'Yellow' }
+        elseif ($config -notmatch '(?m)^HAB_CONVERTER=') { $added += "HAB_CONVERTER=$($converter.Replace('\','/'))" }
+    }
     if ($config -notmatch '(?m)^BROWSER_DATABASE_URL=') { $added += New-ManagerBrowser }
-    if ($added.Count) { Write-Utf8 "$Dir/.env" ($config.TrimEnd() + "`n" + ($added -join "`n") + "`n") }
+    if ($added.Count) { $config = $config.TrimEnd() + "`n" + ($added -join "`n") + "`n" }
+    if ($config -cne $original) { Write-Utf8 "$Dir/.env" $config }
     foreach ($name in (Get-ManagerServices).Keys) { Grant-ManagerServiceControl $name }
-    return $added.Count -gt 0
+    return $config -cne $original
 }
 
 function Install-ManagerService($Url) {
@@ -4909,6 +5074,25 @@ function Grant-ManagerAccess($Dir) {
     Run icacls.exe "$Dir\storage" /grant:r "${identity}:(OI)(CI)M" /Q
     foreach ($folder in 'hotel-files','client') {
         Run icacls.exe (Join-Path $HotelRoot $folder) /grant:r "${identity}:(OI)(CI)RX" /Q
+    }
+    foreach ($folder in 'hotel-files/assets/furniture','hotel-files/assets/figure','hotel-files/c_images/catalogue',
+        'hotel-files/c_images/hof_furni','hotel-files/c_images/album1584','hotel-files/gamedata',
+        'client/configuration','client/themes','client/plugins','emulator/manager') {
+        $path = Join-Path $HotelRoot $folder
+        if (-not (Test-Path $path)) { New-Item -ItemType Directory -Path $path -Force | Out-Null }
+        if ((Get-Item $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Check the linked Manager folder $path." }
+        Run icacls.exe $path /grant:r "${identity}:(OI)(CI)M" /Q
+    }
+    $link = Join-Path $HotelRoot 'emulator/Config/figuredata.xml'
+    $figure = Join-Path $HotelRoot 'emulator/manager/figuredata.xml'
+    if ((Get-Item $figure -Force -ErrorAction SilentlyContinue).LinkType) { throw "Check the linked Manager file $figure." }
+    if ((Test-Path $link -PathType Leaf) -and -not (Get-Item $link -Force).LinkType) {
+        Copy-Item $link $figure -Force
+        Remove-Item $link -Force
+    }
+    if ((Test-Path $figure -PathType Leaf) -and -not (Test-Path $link)) {
+        try { New-Item -ItemType SymbolicLink -Path $link -Target $figure -ErrorAction Stop | Out-Null }
+        catch { Copy-Item $figure $link -Force; throw }
     }
 }
 
@@ -5024,6 +5208,7 @@ function Invoke-UpdateManager {
         if (-not $latest) { throw 'Could not find the newest Plus Manager release. Check the internet connection and try again.' }
         $url = if ((Get-Content "$dir/.env" -Raw) -match '(?m)^APP_URL="?([^"\r\n]+)') { "$($Matches[1])/login" } else { 'http://127.0.0.1:8000/login' }
         if ($current -eq $latest) {
+            Grant-ManagerAccess $dir
             if ((Set-ManagerAccess $dir) -and (Get-CimInstance Win32_Service -Filter "Name='PlusManager'").State -eq 'Running') {
                 Stop-Manager $dir
                 Start-Manager $dir
@@ -5053,6 +5238,7 @@ function Show-ManagerUpdate {
 }
 
 function Install-Manager {
+    Step 'Setting up Plus Manager'
     $url = if ($state.Local) { 'http://127.0.0.1:8000' } else { "https://manager.$($state.Domain)" }
     try {
         Install-ManagerService $url
@@ -5089,6 +5275,8 @@ function Invoke-InstallManager {
         Get-Derived
         $state | Add-Member NoteProperty Manager $true -Force
         Save-State
+        $script:Step = 0
+        $script:TotalSteps = 1
         Install-Manager
     } finally { $lock.Dispose() }
 }
@@ -5153,7 +5341,9 @@ function Install-Hotel($SetupToken = (Read-SetupToken)) {
     }
     if ($state.Air) { $script:TotalSteps += 2 }
     if (Test-RustBackend) { $script:TotalSteps += 1 }
+    if ($state.Manager) { $script:TotalSteps += 1 }
     Say "  Admin and database passwords are saved in $StateFile. Retrieve them in Administrator PowerShell: Get-Content $StateFile"
+    Resume-Activity
     Get-EmulatorRelease
     Get-Derived
     Install-WebServer
@@ -5176,7 +5366,7 @@ function Install-Hotel($SetupToken = (Read-SetupToken)) {
     Write-Guide
     Write-UpdateCommand
     if ($state.Local) {
-        Open-LocalGuide
+        Open-SetupGuide
         if ($offerR2) {
             try { Select-BackupDestination -Token $SetupToken }
             catch { Say "  R2 setup failed. Backups stay local. Run plusemu-update -SetupBackups to try again. $_" 'Yellow' }
@@ -5192,14 +5382,8 @@ function Install-Hotel($SetupToken = (Read-SetupToken)) {
 
 try {
     if ($SetupBackups) {
-        if ($InstallManager -or $UpdateManager -or $Check -or $Rollback -or $Assets -or $InstallCamera -or $WithAir -or $Themes -or $Language -or $Rust) {
-            throw 'Run -SetupBackups separately.'
-        }
         Invoke-Update -SetupBackups
     } elseif ($InstallManager -or $UpdateManager) {
-        if ($Check -or $Rollback -or $WithAir -or $Themes -or $Language -or $Rust -or $Assets -or $InstallCamera -or ($InstallManager -and $UpdateManager)) {
-            throw "Run plusemu-update -$(if ($UpdateManager) { 'UpdateManager' } else { 'InstallManager' }) on its own."
-        }
         if ($UpdateManager) { Invoke-UpdateManager } else { Invoke-InstallManager }
     } elseif ($InstallCamera) {
         Invoke-InstallCamera

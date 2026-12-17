@@ -139,7 +139,7 @@
 
         <h3>D. What the installer does with the token</h3>
         <ul>
-            <li>Adds or updates the <b>A</b> records for <code>{{DOMAIN}}</code>{{GAME_ADDRESS_ITEM}} and <code>www.{{DOMAIN}}</code>, pointing to <code>{{SERVER_IP}}</code>, proxied. It changes no other records.</li>
+            <li>Adds or updates the <b>A</b> records for <code>{{DOMAIN}}</code>{{GAME_ADDRESS_ITEM}} and <code>www.{{DOMAIN}}</code>, pointing to <code>{{SERVER_IP}}</code>, proxied. If you selected Plus Manager, setup also adds a proxied <code>manager</code> record. AIR uses a DNS-only <code>game</code> record or the server IP.</li>
             <li>Requests a Cloudflare <b>Origin CA certificate</b> for <code>{{DOMAIN}}</code> and <code>*.{{DOMAIN}}</code>, valid for 15 years. The private key is made on this server and never leaves it. The installer checks the certificate before it replaces the temporary one. On Windows, it also adds Cloudflare's Origin CA root certificate to the trusted root certificates, so Windows accepts the new certificate.</li>
             <li>Turns on <b>Full (strict)</b>, <b>Always Use HTTPS</b>, TLS 1.2 or newer, <b>WebSockets</b>, <b>Browser Integrity Check</b>, security level <b>medium</b> and <b>Bot Fight Mode</b>. When <b>I'm Under Attack</b> mode is on, it stays on.</li>
             <li>Adds a <b>rate limiting rule</b>: 10 requests per 10 seconds per visitor to the sign-in, registration and password reset pages. Over the limit, Cloudflare blocks that visitor for 10 seconds. The Free plan allows one such rule.</li>
@@ -172,7 +172,9 @@
             <tr><td>A</td><td><code>www</code></td><td><code>{{SERVER_IP}}</code></td><td>Proxied (orange cloud)</td></tr>
             {{WS_DNS_ROW}}
         </table>
-        <div class="warn">Keep these records <b>orange (Proxied)</b>. Visitors connect through Cloudflare; browsers do not directly trust the origin certificate installed below. The server accepts the hotel only from Cloudflare, so a grey (DNS only) record makes the hotel unreachable.</div>
+        <p>For Plus Manager, add a proxied <b>A</b> record for <code>manager</code> with the same IPv4 address. Include <code>manager.{{DOMAIN}}</code> in your origin certificate.</p>
+        <p>For the optional AIR launcher, <code>game.{{DOMAIN}}</code> uses a separate DNS-only A record. This reveals the server IP. If the WebSocket already uses that name, keep it proxied. AIR will use the server IP directly.</p>
+        <div class="warn">Keep the website, WebSocket and Manager records <b>orange (Proxied)</b>. Visitors connect through Cloudflare; browsers do not directly trust the origin certificate installed below. The server accepts the hotel only from Cloudflare, so a grey (DNS only) record makes the hotel unreachable.</div>
     </div>
 </div>
 
