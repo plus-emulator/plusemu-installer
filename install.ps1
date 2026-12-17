@@ -4858,7 +4858,7 @@ function Get-ManagerSettings {
         "SERVICES=`"$(@($services.Keys | ForEach-Object { "$_=$($services[$_])" }) -join ',')`""
         'SERVICES_KEEP_RUNNING=W3SVC,MariaDB'
         if (Get-Service $ManagerHelper -ErrorAction SilentlyContinue) {
-            "SYSTEM_HELPER_PIPE=$ManagerHelperPipe"
+            "SYSTEM_HELPER_PIPE='$ManagerHelperPipe'"
             'MAINTENANCE_ENABLED=true'
             "FIREWALL_PROTECTED_PORTS=$((Get-ProtectedPorts) -join ',')"
         }

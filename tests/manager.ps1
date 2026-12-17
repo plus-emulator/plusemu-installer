@@ -420,8 +420,8 @@ GRANT SELECT ON plus_manager_guard.row_tables TO 'plus_browser'@'127.0.0.1';
     Assert ($helperRuns[0] -eq $expected) "The helper service must run as LocalSystem with logs and sites in the installer folder, got: $($helperRuns[0])"
     Assert ($helperRuns[1] -eq 'sc.exe config PlusManagerSystem start= auto' -and $helper -eq 'Running') 'The helper service must start now and with Windows'
     $settings = Get-ManagerSettings
-    foreach ($line in '\\.\pipe\plus-manager-system', 'MAINTENANCE_ENABLED=true', 'FIREWALL_PROTECTED_PORTS=3390') {
-        Assert (@($settings | Where-Object { $_ -eq $line -or $_ -eq "SYSTEM_HELPER_PIPE=$line" }).Count -eq 1) "The Manager settings miss $line"
+    foreach ($line in "SYSTEM_HELPER_PIPE='\\.\pipe\plus-manager-system'", 'MAINTENANCE_ENABLED=true', 'FIREWALL_PROTECTED_PORTS=3390') {
+        Assert (@($settings | Where-Object { $_ -eq $line }).Count -eq 1) "The Manager settings miss $line"
     }
     $script:helperRuns = @()
     Install-ManagerHelper $managerDir

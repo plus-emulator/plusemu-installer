@@ -96,7 +96,7 @@ try {
         throw "The system helper must run as LocalSystem and start with Windows: $($helper | Format-List Name, StartName, State, StartMode | Out-String)"
     }
     $config = Get-Content "$StateDir/manager/.env" -Raw
-    foreach ($line in 'SYSTEM_HELPER_PIPE=\\.\pipe\plus-manager-system', 'MAINTENANCE_ENABLED=true', 'FIREWALL_PROTECTED_PORTS=3389') {
+    foreach ($line in "SYSTEM_HELPER_PIPE='\\.\pipe\plus-manager-system'", 'MAINTENANCE_ENABLED=true', 'FIREWALL_PROTECTED_PORTS=3389') {
         if ($config -notmatch "(?m)^$([regex]::Escape($line))\r?$") { throw "The Manager settings miss $line" }
     }
     $pipe = New-Object IO.Pipes.NamedPipeClientStream('.', 'plus-manager-system', [IO.Pipes.PipeDirection]::InOut)
