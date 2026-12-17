@@ -2376,7 +2376,7 @@ function Invoke-NightlyBackup {
         $zip = New-Object IO.Compression.GZipStream($out, [IO.Compression.CompressionMode]::Compress)
         try { $in.CopyTo($zip) } finally { $zip.Dispose(); $out.Dispose(); $in.Dispose() }
         Remove-Item $sql
-        $files = @('emulator/Config', 'emulator/plugins', 'client/configuration', 'client/plugins', 'client/themes', 'cms/.env', 'cms/storage/app', 'atom-rust/.env', 'hotel-files/gamedata', 'camera') |
+        $files = @('emulator/Config', 'emulator/manager', 'emulator/plugins', 'client/configuration', 'client/plugins', 'client/themes', 'cms/.env', 'cms/storage/app', 'atom-rust/.env', 'hotel-files/gamedata', 'camera') |
             Where-Object { Test-Path (Join-Path $HotelRoot $_) }
         # Exit code 1 only means a file changed while it was read. The staged plugin copies are the emulator's own cache.
         $code = Invoke-Tar (@('-C', $HotelRoot, '--exclude=emulator/plugins/.staging', '-czf', (Join-Path $partial 'hotel.tar.gz')) + $files)
@@ -4703,7 +4703,7 @@ function Get-ManagerSettings {
     $services = Get-ManagerServices
     return @(
         "HOTEL_FILES_PATH=$hotel/hotel-files"
-        "FIGURE_XML_PATH=$hotel/emulator/Config/figuredata.xml"
+        "FIGURE_XML_PATH=$hotel/emulator/manager/figuredata.xml"
         "CLIENT_PATH=$hotel/client"
         "CLIENT_UI_CONFIG=$hotel/client/configuration/ui-config.json"
         "EMULATOR_PLUGINS_PATH=$hotel/emulator/plugins"
@@ -4855,11 +4855,17 @@ function Set-ManagerAccess($Dir) {
     if ($config -match '(?m)^HOTEL_DATABASE_URL=mysql://(manager_[A-Za-z0-9]+):') {
         $null = Sql (Get-ManagerGrants "'$($Matches[1])'@'127.0.0.1'")
     }
+    $hotel = $HotelRoot.Replace('\','/')
+    $oldFigure = "(?m)^$([regex]::Escape("FIGURE_XML_PATH=$hotel/emulator/Config/figuredata.xml"))(?=\r?$)"
+    $moved = $config -match $oldFigure
+    if ($moved) { $config = $config -replace $oldFigure, "FIGURE_XML_PATH=$hotel/emulator/manager/figuredata.xml" }
     $added = @(Get-ManagerSettings | Where-Object { $config -notmatch "(?m)^$([regex]::Escape($_.Split('=')[0]))=" })
     if ($config -notmatch '(?m)^BROWSER_DATABASE_URL=') { $added += New-ManagerBrowser }
     if ($added.Count) { Write-Utf8 "$Dir/.env" ($config.TrimEnd() + "`n" + ($added -join "`n") + "`n") }
+    elseif ($moved) { Write-Utf8 "$Dir/.env" $config }
     foreach ($name in (Get-ManagerServices).Keys) { Grant-ManagerServiceControl $name }
-    return $added.Count -gt 0
+    Grant-ManagerAccess $Dir
+    return $added.Count -gt 0 -or $moved
 }
 
 function Install-ManagerService($Url) {
@@ -4897,12 +4903,12 @@ function Install-ManagerService($Url) {
         throw
     }
     $changed = Set-ManagerAccess $dir
-    Grant-ManagerAccess $dir
     Sync-ManagerR2
     if ($changed -and $service.State -eq 'Running') { Stop-Manager $dir }
     Start-Manager $dir
 }
 
+# Plus Manager reads the hotel files and the client, and adds, replaces and removes files in its own folders of them.
 function Grant-ManagerAccess($Dir) {
     $identity = 'NT SERVICE\PlusManager'
     Run icacls.exe $Dir /grant:r "${identity}:(OI)(CI)RX" /Q
@@ -4910,6 +4916,28 @@ function Grant-ManagerAccess($Dir) {
     foreach ($folder in 'hotel-files','client') {
         Run icacls.exe (Join-Path $HotelRoot $folder) /grant:r "${identity}:(OI)(CI)RX" /Q
     }
+    Use-ManagerFiguredata
+    foreach ($folder in 'hotel-files/assets/furniture', 'hotel-files/assets/figure', 'hotel-files/c_images/catalogue', 'hotel-files/c_images/hof_furni',
+        'hotel-files/c_images/album1584', 'hotel-files/gamedata', 'client/configuration', 'client/themes', 'client/plugins', 'emulator/plugins', 'emulator/manager') {
+        $path = [IO.Path]::GetFullPath((Join-Path $HotelRoot $folder))
+        New-Item -ItemType Directory -Force -Path $path | Out-Null
+        Run icacls.exe $path /grant:r "${identity}:(OI)(CI)M" /Q
+    }
+}
+
+# The emulator reads Config\figuredata.xml, and Plus Manager may not write in Config. So the Manager edits the copy in
+# emulator\manager, and Config has a link to it. A regular file in Config is the newest copy: from the first setup or an update.
+function Use-ManagerFiguredata {
+    $emulator = Join-Path $HotelRoot 'emulator'
+    $link = Join-Path (Join-Path $emulator 'Config') 'figuredata.xml'
+    $file = [IO.Path]::GetFullPath((Join-Path $emulator 'manager/figuredata.xml'))
+    New-Item -ItemType Directory -Force -Path (Split-Path $file) | Out-Null
+    $item = Get-Item $link -Force -ErrorAction SilentlyContinue
+    if ($item -and -not $item.LinkType) {
+        Move-Item $link $file -Force
+        $item = $null
+    }
+    if (-not $item -and (Test-Path $file -PathType Leaf)) { New-Item -ItemType SymbolicLink -Path $link -Target $file | Out-Null }
 }
 
 function Start-Manager($Dir) {
@@ -4967,7 +4995,6 @@ function Update-ManagerFiles($Current, $Latest) {
         finally { Pop-Location }
         $null = Set-ManagerAccess $dir
         Write-Utf8 "$dir/.plusemu-installer" $Latest
-        Grant-ManagerAccess $dir
         Ok 'Updated the Manager database and hotel access.'
 
         Step "Starting Plus Manager $Latest"
@@ -5201,16 +5228,15 @@ try {
             throw "Run plusemu-update -$(if ($UpdateManager) { 'UpdateManager' } else { 'InstallManager' }) on its own."
         }
         if ($UpdateManager) { Invoke-UpdateManager } else { Invoke-InstallManager }
-    } elseif ($InstallCamera) {
-        Invoke-InstallCamera
-    } elseif ($Update -and $WithAir) {
-        Invoke-InstallAir
-    } elseif ($Update -and $Themes) {
-        Invoke-SetClientThemes
-    } elseif ($Update -and $Language) {
-        Invoke-SetLanguage
-    } elseif ($Update) {
-        Invoke-Update -Check:$Check -Yes:$Yes -Rollback:$Rollback -Assets:$Assets -Rust:$Rust
+    } elseif ($InstallCamera -or $Update) {
+        if ($InstallCamera) { Invoke-InstallCamera }
+        elseif ($WithAir) { Invoke-InstallAir }
+        elseif ($Themes) { Invoke-SetClientThemes }
+        elseif ($Language) { Invoke-SetLanguage }
+        else { Invoke-Update -Check:$Check -Yes:$Yes -Rollback:$Rollback -Assets:$Assets -Rust:$Rust }
+        # An update puts new folders and files in place without the Manager's rights.
+        $manager = Join-Path $StateDir 'manager'
+        if (-not $Check -and (Test-Path "$manager/.plusemu-installer")) { Grant-ManagerAccess $manager }
     } else {
         $setupToken = Read-SetupToken
         Test-Prerequisites

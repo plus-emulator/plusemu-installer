@@ -1693,7 +1693,7 @@ manager_settings() { # the settings Manager reads; every Manager setup adds the 
     local ports
     cat <<EOF
 HOTEL_FILES_PATH=$HOTEL_ROOT/hotel-files
-FIGURE_XML_PATH=$HOTEL_ROOT/emulator/Config/figuredata.xml
+FIGURE_XML_PATH=$HOTEL_ROOT/emulator/manager/figuredata.xml
 CLIENT_PATH=$HOTEL_ROOT/client
 CLIENT_UI_CONFIG=$HOTEL_ROOT/client/configuration/ui-config.json
 EMULATOR_PLUGINS_PATH=$HOTEL_ROOT/emulator/plugins
@@ -1914,6 +1914,11 @@ manager_access() { # manager_access <variable>: gives Plus Manager the access it
     manager_sudoers
     manager_nginx_files
 
+    if grep -Fxq "FIGURE_XML_PATH=$HOTEL_ROOT/emulator/Config/figuredata.xml" "$env_file"; then
+        runuser -u "$MANAGER_USER" -- env -i -C "$MANAGER_DIR" PATH=/usr/bin:/bin \
+            sed -i "s|^FIGURE_XML_PATH=.*|FIGURE_XML_PATH=$HOTEL_ROOT/emulator/manager/figuredata.xml|" .env || die "Could not update the Plus Manager settings."
+        outcome=yes
+    fi
     if grep -qx 'SERVICES=plusemu=Emulator' "$env_file"; then
         runuser -u "$MANAGER_USER" -- env -i -C "$MANAGER_DIR" PATH=/usr/bin:/bin \
             sed -i "s/^SERVICES=plusemu=Emulator\$/SERVICES=\"$(manager_services)\"/" .env || die "Could not update the Plus Manager settings."
@@ -1932,8 +1937,37 @@ manager_access() { # manager_access <variable>: gives Plus Manager the access it
         systemctl daemon-reload
         outcome=yes
     fi
+    manager_files
     printf -v "$1" '%s' "$outcome"
     ok "Plus Manager can control the hotel services, the web server and the database."
+}
+
+# Plus Manager adds, replaces and removes files in these hotel folders. It replaces a file through a new one that keeps
+# the old owner, so those files belong to the Manager. The Manager can swap the entries of its folders for links at any
+# time, so root changes them only with chown -h, and the Manager changes the mode of its own subfolders.
+manager_files() {
+    local figure=$HOTEL_ROOT/emulator/manager/figuredata.xml link=$HOTEL_ROOT/emulator/Config/figuredata.xml path
+    local -a roots=("$HOTEL_ROOT"/hotel-files/{assets/furniture,assets/figure,c_images/hof_furni/icons,gamedata}
+        "$HOTEL_ROOT"/client/{configuration,themes,plugins} "$HOTEL_ROOT/emulator/plugins" "${figure%/*}") folders=() owned=()
+    for path in "${roots[@]}"; do
+        if [ ! -d "$path" ]; then install -d -m 755 "$path"; fi
+        # Dot folders such as the emulator's plugins/.staging are not the Manager's.
+        mapfile -t -O "${#folders[@]}" folders < <(find "$path" -mindepth 1 -name '.*' -prune -o -type d -print)
+    done
+    # The emulator reads Config/figuredata.xml, and the Manager may not write in Config. A regular file there is the newest
+    # copy: from the first setup or from an update.
+    if [ -f "$link" ] && [ ! -L "$link" ]; then
+        chmod a+r "$link"
+        mv -fT "$link" "$figure"
+    fi
+    if [ -f "$figure" ] && [ ! -e "$link" ] && [ ! -L "$link" ]; then ln -s ../manager/figuredata.xml "$link"; fi
+    for path in "$HOTEL_ROOT"/hotel-files/gamedata/{FigureData,FigureMap,ClothingPending}.json "$HOTEL_ROOT/client/configuration/ui-config.json" "$figure"; do
+        if [ -f "$path" ] && [ ! -L "$path" ]; then owned+=("$path"); fi
+    done
+    chown -h ":$MANAGER_USER" "${roots[@]}"
+    chmod g+w "${roots[@]}"
+    if [ "${#folders[@]}" -gt 0 ] || [ "${#owned[@]}" -gt 0 ]; then chown -h "$MANAGER_USER:$MANAGER_USER" "${folders[@]}" "${owned[@]}"; fi
+    if [ "${#folders[@]}" -gt 0 ]; then runuser -u "$MANAGER_USER" -- chmod g+w "${folders[@]}"; fi
 }
 
 # The plus-manager-system command. Plus Manager runs it as root through sudo, so it allows only what the Manager
@@ -4105,7 +4139,7 @@ nightly_backup() {
         archive_files+=(database.sql.gz)
     fi
     if [ "$scope" != database ]; then
-        for path in emulator/Config emulator/plugins client/configuration client/plugins client/themes cms/.env cms/storage/app atom-rust/.env hotel-files/gamedata camera; do
+        for path in emulator/Config emulator/manager emulator/plugins client/configuration client/plugins client/themes cms/.env cms/storage/app atom-rust/.env hotel-files/gamedata camera; do
             if [ -e "$HOTEL_ROOT/$path" ]; then saved+=("$path"); fi
         done
         # Exit code 1 only means a file changed while it was read. The staged plugin copies are the emulator's own cache.
@@ -6129,6 +6163,8 @@ main() {
     if [ "${1:-}" = update ]; then
         shift
         update_main "$@"
+        # An update writes the Manager's folders and files as root, so they get the Manager's access back.
+        if [ -f "$MANAGER_DIR/.plusemu-installer" ] && [[ " $* " != *" --check "* ]]; then manager_files; fi
         return
     fi
     while [ "$#" -gt 0 ]; do
