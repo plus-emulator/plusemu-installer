@@ -22,6 +22,8 @@ $StateDir = $testDir
 $HotelRoot = Join-Path $testDir 'Hotel'
 $StateFile = Join-Path $StateDir 'hotel.json'
 $LockFile = Join-Path $StateDir 'update.lock'
+$ManagerHelper = 'PlusManagerSystem'
+$ManagerHelperPipe = '\\.\pipe\plus-manager-system'
 $Downloads = Join-Path $testDir 'downloads'
 $script:Log = Join-Path $StateDir 'log'
 New-Item -ItemType Directory -Path "$HotelRoot/emulator/service" -Force | Out-Null
@@ -394,6 +396,38 @@ GRANT SELECT ON plus_manager_guard.row_tables TO 'plus_browser'@'127.0.0.1';
     $script:icacls = @()
     Grant-ManagerAccess $managerDir
     Assert-ManagerFiles '<figuredata release/>'
+
+    foreach ($name in 'Install-ManagerHelper', 'Test-ManagerHelperVersion', 'Get-ManagerSettings', 'Get-ProtectedPorts') {
+        . ([scriptblock]::Create(($ast.EndBlock.Statements | Where-Object { $_.Name -eq $name }).Extent.Text))
+    }
+    $script:helper = $null; $script:helperRuns = @(); $script:helperStarts = 0
+    function Get-CimInstance { if ($script:helper) { return @{ PathName = "`"$(Join-Path $managerDir 'shawl.exe')`" run --name PlusManagerSystem" } } }
+    function Get-Service($Name) { if ($Name -eq 'PlusManagerSystem' -and $script:helper) { return @{ Status = $script:helper } } }
+    function Start-Service($Name) { Assert ($Name -eq 'PlusManagerSystem') "Unexpected start of $Name"; $script:helper = 'Running'; $script:helperStarts++ }
+    function Get-ItemProperty { return @{ PortNumber = 3390 } }
+    function Run {
+        param([string]$Exe, [Parameter(ValueFromRemainingArguments = $true)][string[]]$Arguments)
+        $script:helperRuns += "$Exe $($Arguments -join ' ')"
+        if ($Arguments[0] -eq 'add') { $script:helper = 'Stopped' }
+    }
+    Set-Content "$managerDir/.plusemu-installer" 'v0.12.0'
+    Install-ManagerHelper $managerDir
+    Assert ($helperRuns.Count -eq 0 -and -not $helper) 'Plus Manager before 0.13.0 has no system helper, so none may be installed'
+    Assert (-not ((Get-ManagerSettings) -match '^SYSTEM_HELPER_PIPE=')) 'The Manager must not use a helper that is not installed'
+    Set-Content "$managerDir/.plusemu-installer" 'v0.13.0'
+    Install-ManagerHelper $managerDir
+    $expected = "$(Join-Path $managerDir 'shawl.exe') add --name PlusManagerSystem --cwd $managerDir --log-dir $(Join-Path $StateDir 'manager-system') -- $managerDir\plus-manager.exe system-helper --allow S-1-5-80-1111-2222-3333 --pipe \\.\pipe\plus-manager-system --state-dir $StateDir --sites-dir $(Join-Path $StateDir 'manager-sites')"
+    Assert ($helperRuns[0] -eq $expected) "The helper service must run as LocalSystem with logs and sites in the installer folder, got: $($helperRuns[0])"
+    Assert ($helperRuns[1] -eq 'sc.exe config PlusManagerSystem start= auto' -and $helper -eq 'Running') 'The helper service must start now and with Windows'
+    $settings = Get-ManagerSettings
+    foreach ($line in "SYSTEM_HELPER_PIPE='\\.\pipe\plus-manager-system'", 'MAINTENANCE_ENABLED=true', 'FIREWALL_PROTECTED_PORTS=3390') {
+        Assert (@($settings | Where-Object { $_ -eq $line }).Count -eq 1) "The Manager settings miss $line"
+    }
+    $script:helperRuns = @()
+    Install-ManagerHelper $managerDir
+    Assert ($helperRuns.Count -eq 0 -and $helperStarts -eq 1) 'A second run must keep the running helper service'
+    function Get-CimInstance { return @{ PathName = 'C:\other\service.exe' } }
+    Assert-Throws { Install-ManagerHelper $managerDir } 'A different PlusManagerSystem service already exists'
 
     Remove-Item $managerDir -Recurse -Force
     Assert-Throws { Invoke-UpdateManager } 'Plus Manager is not installed'

@@ -91,6 +91,26 @@ try {
     if ($guardCode) { throw "The database browser account cannot read its guard view: $guard" }
     Write-Host "The guard view listed $guard tables in $($timer.ElapsedMilliseconds) ms."
     if ((Get-CimInstance Win32_Service -Filter "Name='PlusManager'").StartName -ne 'NT SERVICE\PlusManager') { throw 'Wrong service identity.' }
+    $helper = Get-CimInstance Win32_Service -Filter "Name='PlusManagerSystem'"
+    if (-not $helper -or $helper.StartName -ne 'LocalSystem' -or $helper.State -ne 'Running' -or $helper.StartMode -ne 'Auto') {
+        throw "The system helper must run as LocalSystem and start with Windows: $($helper | Format-List Name, StartName, State, StartMode | Out-String)"
+    }
+    $config = Get-Content "$StateDir/manager/.env" -Raw
+    foreach ($line in "SYSTEM_HELPER_PIPE='\\.\pipe\plus-manager-system'", 'MAINTENANCE_ENABLED=true') {
+        if ($config -notmatch "(?m)^$([regex]::Escape($line))\r?$") { throw "The Manager settings miss $line" }
+    }
+    if ($config -notmatch '(?m)^FIREWALL_PROTECTED_PORTS=([0-9,]*,)?3389(,[0-9,]*)?\r?$') { throw 'The panel must never block the remote desktop port.' }
+    $pipe = New-Object IO.Pipes.NamedPipeClientStream('.', 'plus-manager-system', [IO.Pipes.PipeDirection]::InOut)
+    $pipe.Connect(15000)
+    $writer = New-Object IO.StreamWriter($pipe)
+    $writer.WriteLine('{"request":"maintenance_status"}')
+    $writer.Flush()
+    $answer = (New-Object IO.StreamReader($pipe)).ReadLine()
+    $pipe.Dispose()
+    if ($answer -notlike '{"ok":*"actions":*') { throw "The system helper did not answer: $answer" }
+    foreach ($folder in "$StateDir/manager-system") {
+        if ((Get-Acl $folder).Access | Where-Object { $_.IdentityReference -like '*PlusManager' }) { throw "Plus Manager must not have rights on $folder" }
+    }
     if (-not (Test-ManagerLogin 'https://manager.hotel.test')) { throw 'Login or redirect failed.' }
     $asset = Get-ProbeResult @('-fsS','https://manager.hotel.test/manager.svg')
     if ($asset.Code -ne 0 -or $asset.Output -notmatch '<svg') { throw 'Static files did not load.' }
@@ -110,8 +130,15 @@ try {
     if ($signIn.Output -ne '302 https://manager.hotel.test/') { throw "The first login did not sign in: $($signIn.Output)" }
     $page = Get-ProbeResult @('-sS','-b',$jar,'-o','NUL','-w','%{http_code}','https://manager.hotel.test/')
     if ($page.Output -ne '200') { throw "The dashboard did not load after sign-in: $($page.Output)" }
+    foreach ($path in 'firewall', 'maintenance', 'web-server') {
+        $page = Get-ProbeResult @('-fsS','-b',$jar,"https://manager.hotel.test/$path")
+        if ($page.Code -ne 0 -or $page.Output -notmatch '&quot;component&quot;|"component"' -or $page.Output -match 'system helper (could not|did not|gave)') {
+            throw "The $path page did not use the system helper: $($page.Code) $($page.Output)"
+        }
+    }
 } catch {
-    Get-Service PlusManager -ErrorAction SilentlyContinue
+    Get-Service PlusManager, PlusManagerSystem -ErrorAction SilentlyContinue
+    Get-ChildItem "$StateDir/manager-system/*.log" -ErrorAction SilentlyContinue | ForEach-Object { Get-Content $_ -Tail 20 }
     Get-ChildItem "$StateDir/manager/storage/logs/*.log" -ErrorAction SilentlyContinue | ForEach-Object { Get-Content $_ -Tail 6 }
     curl.exe -sS -o NUL -w '%{http_code} %{redirect_url}' https://manager.hotel.test/
     throw
