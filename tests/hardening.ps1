@@ -28,6 +28,12 @@ try {
     $script:Log = $BackupLog
     $script:Step = 0; $TotalSteps = 11
     $nightly = $NightlyRoot
+    $PhpDir = Join-Path $testDir 'php'
+    New-Item -ItemType Directory -Force "$StateDir/manager/storage/app" | Out-Null
+    New-Item -ItemType File "$StateDir/manager/.plusemu-installer" | Out-Null
+    Set-Content "$StateDir/manager/.env" 'APP_KEY=test'
+    Set-Content "$StateDir/manager/storage/app/manager.sqlite" 'admin'
+    function Copy-ManagerDatabase($Source, $Destination) { Copy-Item $Source $Destination }
 
     # External programs are replaced; everything else is the real installer code.
     function Sql([string]$Query, [string]$Database = '') { return '1' }
@@ -35,6 +41,7 @@ try {
     function Invoke-Tar([string[]]$Arguments) { & tar @Arguments 2>&1 | Out-Null; return $LASTEXITCODE }
     function New-ScheduledTaskAction { return 'action' }
     function New-ScheduledTaskTrigger([switch]$Daily, $At) { if ($Daily) { return $At } }
+    function New-ScheduledTaskSettingsSet([switch]$StartWhenAvailable) { $script:CatchUp = $StartWhenAvailable; return 'settings' }
     function Register-ScheduledTask([string]$TaskName, $Trigger) { $script:Registered = $TaskName; $script:Times = $Trigger }
 
     foreach ($file in @('emulator/Config/config.json', 'emulator/Plus Emulator.exe', 'emulator/backups/old.sql', 'client/configuration/ui-config.json',
@@ -80,6 +87,7 @@ try {
         Assert ($files -notcontains $left) "Backed up a downloadable file: $left"
     }
     $settings = @(& tar -tzf (Join-Path $latest 'settings.tar.gz'))
+    Assert (($settings -contains 'manager/.env') -and ($settings -contains 'manager/manager.sqlite')) 'Missing Manager recovery files'
     Assert (($settings -contains 'hotel.json') -and ($settings -contains 'versions.json')) 'The settings backup misses the state files'
     Assert (Test-Path (Join-Path $BackupRoot '20260101-000000-000')) 'Pruning removed an update snapshot'
     Remove-OldSnapshots
@@ -124,6 +132,7 @@ try {
         if ($script:FailR2) { throw 'R2 unavailable' }
         if ($Arguments[0] -eq 'copyto') {
             $script:Destination = $Arguments[2]
+            $script:Uploads += @($Arguments[2])
             Copy-Item $Arguments[1] (Join-Path $testDir 'upload.tar')
         }
     }
@@ -213,6 +222,12 @@ try {
     try { Invoke-NightlyBackup } catch { $failed = $true }
     Assert ($failed -and (Get-Nightly).Count -eq 12) 'Failed upload must report failure and keep the local backup'
     Assert (-not (Get-ChildItem $nightly -File)) 'Upload left temporary files'
+    $missed = (Get-Nightly | Sort-Object Name | Select-Object -Last 1).Name
+    $script:FailR2 = $false
+    $script:Uploads = @()
+    Invoke-NightlyBackup
+    Assert ($script:Uploads -contains "r2:$workingBucket/plusemu/$missed.tar") 'A failed R2 upload was never retried'
+    Assert $script:CatchUp 'Missed backups must run after startup'
     $script:Answers.Enqueue('local')
     Select-BackupDestination
     Assert (-not (Test-Path $config)) 'Local storage still uses R2'

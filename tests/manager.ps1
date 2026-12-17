@@ -29,8 +29,9 @@ try {
     function Read-Host($Prompt) {
         Assert ($Prompt -like '*Plus Manager*') 'Missing question'
         $script:asked++
-        return 'y'
+        return ''
     }
+    Assert ((Get-ManagerGrants 'test') -match 'GRANT SELECT, INSERT, UPDATE ON plus.server_settings TO test') 'Manager cannot analyze server_settings'
     $script:asked = 0
     $state = [pscustomobject]@{ Domain = 'example.com'; Local = $false; WsUrl = 'wss://example.com/ws' }
     Save-State
@@ -42,7 +43,7 @@ try {
     $env:PLUSEMU_MANAGER = '0'
     Assert (-not (Resolve-Manager)) 'Explicit skip'
     Remove-Item Env:PLUSEMU_MANAGER, Env:PLUSEMU_YES
-    Assert (Resolve-Manager) 'Interactive opt-in'
+    Assert (Resolve-Manager) 'Enter should include Manager'
     Assert ($asked -eq 1) 'Expected exactly one question'
     $state | Add-Member NoteProperty Manager $false
     Assert (-not (Resolve-Manager)) 'Remember a previous no'
@@ -165,6 +166,11 @@ try {
     Set-Content "$managerDir/storage/app/manager.sqlite" 'player-data'
     function Get-CimInstance { return @{ Name = 'PlusManager' } }
     function Get-ReleaseVersion($Repo) { Assert ($Repo -eq 'plus-emulator/plus-manager') 'Wrong repository'; return $script:release }
+    function Get-CheckedDownload($Base, $Asset, $File, [switch]$RequireHash) {
+        Assert ($RequireHash -and $Asset -eq 'hab-converter-windows-amd64.exe') 'Unverified converter'
+        Set-Content $File converter
+        return $true
+    }
     function Expand-ManagerPackage($Version, $Dir) {
         if ($script:badDownload) { throw 'The download of plus-manager-windows-x86_64.zip does not match its published checksum.' }
         New-Item -ItemType Directory -Force "$Dir/public", "$Dir/storage/app" | Out-Null
@@ -272,6 +278,10 @@ GRANT SELECT ON plus_manager_guard.row_tables TO 'plus_browser'@'127.0.0.1';
         Assert ($at -ge 2 -and $granted.LastIndexOf($ace) -eq $at -and ($end -lt 0 -or $at -lt $end) -and $granted.Remove($at, $ace.Length) -ceq $originalSddl[$name]) "Wrong Manager rights on ${name}: $granted"
     }
     Assert (@($services | Where-Object { $_ -in 'start', 'restart' }).Count -eq 1) 'The repaired Manager must restart one time'
+    Assert ($config -match '(?m)^HAB_CONVERTER=(.+)\r?$' -and (Test-Path $Matches[1].Trim())) 'Missing converter'
+    Assert ($config.Contains("Furniture bundles=$hotel/hotel-files/assets/furniture")) 'Missing furniture bundles'
+    Assert ($access -eq 1) 'An up-to-date Manager did not get its access to the hotel files'
+    Assert ($config -match "(?m)^FIGURE_XML_PATH=$([regex]::Escape("$hotel/emulator/manager/figuredata.xml"))\r?$") 'FIGURE_XML_PATH must name the copy of figuredata.xml in emulator/manager'
 
     $config = Get-Content "$managerDir/.env" -Raw
     $browserRuns = Get-BrowserRuns
@@ -284,6 +294,7 @@ GRANT SELECT ON plus_manager_guard.row_tables TO 'plus_browser'@'127.0.0.1';
     Assert ((Get-GrantRuns) -eq 2) 'A repeated up-to-date run did not apply the Manager grants'
     Assert (-not ($shown + $again + (Get-Content $script:Log -Raw)).Contains($browserPassword)) 'The browser password was shown or logged'
 
+    $script:access = 0
     $script:release = 'v0.12.0'
     $shown = Invoke-UpdateManager *>&1 | Out-String
     Assert ((Get-Content "$managerDir/.plusemu-installer" -Raw).Trim() -eq 'v0.12.0') 'Version not saved'
@@ -333,6 +344,57 @@ GRANT SELECT ON plus_manager_guard.row_tables TO 'plus_browser'@'127.0.0.1';
     Assert ((Get-BrowserRuns) -eq $browserRuns) 'A repeated Manager install created the browser account again'
     Assert ($sdset.Count -eq 2) 'A repeated Manager install set service rights again'
     Assert (@($services | Where-Object { $_ -in 'start', 'restart' }).Count -eq 1) 'A repeated Manager install must start the Manager one time'
+    $config = Get-Content "$managerDir/.env" -Raw
+    Write-Utf8 "$managerDir/.env" ($config -replace '(?m)^FIGURE_XML_PATH=.*$', "FIGURE_XML_PATH=$hotel/emulator/Config/figuredata.xml")
+    $null = Set-ManagerAccess $managerDir
+    $config = Get-Content "$managerDir/.env" -Raw
+    Assert ($config -match "(?m)^FIGURE_XML_PATH=$([regex]::Escape("$hotel/emulator/manager/figuredata.xml"))\r?$" -and
+        ([regex]::Matches($config, '(?m)^FIGURE_XML_PATH=')).Count -eq 1) 'The old FIGURE_XML_PATH was not moved to emulator/manager'
+    Write-Utf8 "$managerDir/.env" ($config -replace '(?m)^FIGURE_XML_PATH=.*$', 'FIGURE_XML_PATH=D:/own/figuredata.xml')
+    $null = Set-ManagerAccess $managerDir
+    Assert ((Get-Content "$managerDir/.env" -Raw) -match '(?m)^FIGURE_XML_PATH=D:/own/figuredata.xml\r?$') 'A FIGURE_XML_PATH the owner chose was replaced'
+
+    . ([scriptblock]::Create(($ast.EndBlock.Statements | Where-Object { $_.Name -eq 'Grant-ManagerAccess' }).Extent.Text))
+    function Run {
+        param([string]$Exe, [Parameter(ValueFromRemainingArguments = $true)][string[]]$Arguments)
+        Assert ($Exe -eq 'icacls.exe') "Unexpected command $Exe $Arguments"
+        $script:icacls += , @($Arguments)
+    }
+    $emulator = Join-Path $HotelRoot 'emulator'
+    New-Item -ItemType Directory -Force "$emulator/Config", "$HotelRoot/cms", "$HotelRoot/client", "$HotelRoot/hotel-files" | Out-Null
+    Set-Content "$emulator/Config/figuredata.xml" '<figuredata stock/>'
+    Set-Content "$emulator/Config/config.json" '{}'
+    Set-Content "$HotelRoot/cms/.env" 'APP_KEY=secret'
+    $identity = 'NT SERVICE\PlusManager'
+    $figure = [IO.Path]::GetFullPath((Join-Path $emulator 'manager/figuredata.xml'))
+    $folders = @('hotel-files/assets/furniture', 'hotel-files/assets/figure', 'hotel-files/c_images/catalogue', 'hotel-files/c_images/hof_furni',
+        'hotel-files/c_images/album1584', 'hotel-files/gamedata', 'client/configuration', 'client/themes', 'client/plugins',
+        'emulator/manager') | ForEach-Object { [IO.Path]::GetFullPath((Join-Path $HotelRoot $_)) } | Sort-Object
+    function Assert-ManagerFiles($Content) {
+        $link = Get-Item (Join-Path $emulator 'Config/figuredata.xml') -Force
+        Assert ((Test-Path $figure -PathType Leaf) -and -not (Get-Item $figure -Force).LinkType -and (Get-Content $figure) -eq $Content) "emulator/manager/figuredata.xml must be a file with $Content"
+        Assert ($link.LinkType -eq 'SymbolicLink' -and [IO.Path]::GetFullPath(@($link.Target)[0]) -eq $figure) 'The emulator must read Config/figuredata.xml through a link to the copy that Plus Manager edits'
+        $modify = @($icacls | Where-Object { $_ -contains "${identity}:(OI)(CI)M" -and $_ -contains '/grant:r' } | ForEach-Object { [IO.Path]::GetFullPath($_[0]) } |
+            Where-Object { $_.StartsWith([IO.Path]::GetFullPath($HotelRoot)) } | Sort-Object)
+        Assert (($modify -join '|') -eq ($folders -join '|')) "Plus Manager must get Modify on exactly its folders, got: $($modify -join ', ')"
+        foreach ($folder in $folders) { Assert (Test-Path $folder -PathType Container) "Missing the Manager folder $folder" }
+        $other = @($icacls | Where-Object { ($_ -join ' ') -match '(?i)config[/\\]|config\.json|cms|\.env' })
+        Assert ($other.Count -eq 0) "Plus Manager got rights on emulator settings or the website: $(($other | ForEach-Object { $_ -join ' ' }) -join '; ')"
+    }
+    $script:icacls = @()
+    Grant-ManagerAccess $managerDir
+    Assert-ManagerFiles '<figuredata stock/>'
+    $first = ($icacls | ForEach-Object { $_ -join ' ' }) -join "`n"
+    $script:icacls = @()
+    Grant-ManagerAccess $managerDir
+    Assert-ManagerFiles '<figuredata stock/>'
+    Assert ((($icacls | ForEach-Object { $_ -join ' ' }) -join "`n") -eq $first) 'A second run granted other rights'
+    Remove-Item (Join-Path $emulator 'Config/figuredata.xml') -Force
+    Set-Content (Join-Path $emulator 'Config/figuredata.xml') '<figuredata release/>'
+    $script:icacls = @()
+    Grant-ManagerAccess $managerDir
+    Assert-ManagerFiles '<figuredata release/>'
+
     Remove-Item $managerDir -Recurse -Force
     Assert-Throws { Invoke-UpdateManager } 'Plus Manager is not installed'
     Assert ($ast.ParamBlock.Parameters.Name.VariablePath.UserPath -contains 'UpdateManager') 'Missing UpdateManager switch'

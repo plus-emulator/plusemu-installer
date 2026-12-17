@@ -117,7 +117,7 @@ try {
     # ---------------------------------------------------------------- fake services and Discord
 
     $Fake = @{ Down = New-Object Collections.Generic.HashSet[string]; Website = '200'; FreeMb = 40000; DiscordStatus = 0; Messages = New-Object Collections.ArrayList; Uris = New-Object Collections.ArrayList }
-    function Get-Service($Name) { if ($Fake.Down.Contains($Name)) { return [pscustomobject]@{ Status = 'Stopped' } } else { return [pscustomobject]@{ Status = 'Running' } } }
+    function Get-Service($Name) { if ($Fake.Down.Contains($Name)) { return [pscustomobject]@{ Status = 'Stopped' } } else { return [pscustomobject]@{ Status = 'Running'; StartType = if ($Fake.Down.Contains("disabled-$Name")) { 'Manual' } else { 'Automatic' } } } }
     function Test-PortAnswers($Port) { return -not $Fake.Down.Contains("$Port") }
     function curl.exe {
         $global:LASTEXITCODE = 0
@@ -319,6 +319,29 @@ try {
     Assert-Ok
     Assert ($Fake.Messages.Count -eq $before) 'A hotel without a webhook sent a message'
 
+    [void]$Fake.Down.Add('PlusEMUCamera')
+    [void]$Fake.Down.Add('PlusManager')
+    Assert-Ok
+    New-Item -ItemType Directory -Force "$HotelRoot/emulator/CameraRenderer", "$StateDir/manager" | Out-Null
+    New-Item -ItemType File "$HotelRoot/emulator/CameraRenderer/server.mjs", "$StateDir/manager/.plusemu-installer" | Out-Null
+    Assert-Problem 'The PlusEMUCamera service is not running.'
+    Assert-Problem 'The PlusManager service is not running.'
+    $Fake.Down.Clear()
+    [void]$Fake.Down.Add('3921')
+    [void]$Fake.Down.Add('8000')
+    Assert-Problem 'port 3921'
+    Assert-Problem 'port 8000'
+    $Fake.Down.Clear()
+    [void]$Fake.Down.Add('disabled-PlusEMUCamera')
+    [void]$Fake.Down.Add('disabled-PlusManager')
+    Assert-Problem 'PlusEMUCamera will not start automatically'
+    Assert-Problem 'PlusManager will not start automatically'
+    $Fake.Down.Clear()
+    Assert-Ok
+    foreach ($name in 'Test-HealthCamera','Test-HealthManager') {
+        Assert ($command.Contains("function $name {")) "The generated health check misses $name"
+    }
+
     # The first message fails: the installer warns and goes on.
     $Fake.DiscordStatus = 404
     Invoke-Answers -Environment @{ PLUSEMU_DISCORD_WEBHOOK = $Webhook }
@@ -330,6 +353,18 @@ try {
     [void]$Fake.Down.Add('PlusEMU')
     $output = Invoke-InstallHealthCheck 6>&1 | Out-String
     Assert ($output.Contains('Health check: something does not work yet:') -and $output.Contains('The emulator service: The PlusEMU service is not running.')) "Output: $output"
+    function Get-ReleaseVersion { 'v1' }
+    function Get-PackVersion { 'v1' }
+    function Show-ManagerUpdate {}
+    function Use-CurrentHabbicons {}
+    function Write-BackupCommand {}
+    function Select-ClientThemes { $false }
+    $script:Versions = @{ EmulatorVersion = 'v1'; ClientVersion = 'v1'; AssetsVersion = 'v1' }
+    Set-Content $HealthScript '# old check'
+    Update-Hotel -Check *> $null
+    Assert ((Get-Content $HealthScript) -eq '# old check') 'Checking versions changed health monitoring'
+    Update-Hotel *> $null
+    Assert ((Get-Content $HealthScript -Raw).Contains('function Test-HealthManager')) 'An update kept the old health script'
     Write-Host 'PowerShell health check checks passed'
 } finally {
     foreach ($name in 'PLUSEMU_DOMAIN', 'PLUSEMU_WS_URL', 'PLUSEMU_HOTEL_NAME', 'PLUSEMU_ADMIN_USER', 'PLUSEMU_ADMIN_EMAIL', 'PLUSEMU_YES', 'PLUSEMU_GUIDE_MODE', 'PLUSEMU_DISCORD_WEBHOOK') {

@@ -201,7 +201,8 @@ expect_terminal '2) Rust'
 printf '1\n' > "$answer"
 [ "$(chosen)" = php ]
 : > "$answer"
-[ "$(chosen)" = php ]
+[ "$(chosen)" = rust ]
+[ "$(PLUSEMU_YES=1 chosen)" = php ]
 # The options still choose without a question.
 printf '2\n' > "$answer"
 : > "$TEST_DIR/terminal"

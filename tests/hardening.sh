@@ -177,6 +177,16 @@ export PATH=$TEST_DIR/fakebin:$PATH
 backups() { find "$NIGHTLY_ROOT" -mindepth 1 -maxdepth 1 -type d | sort; }
 
 # The installed command runs on its own, as cron runs it.
+MANAGER_DIR=$TEST_DIR/manager
+mkdir -p "$MANAGER_DIR/storage/app"
+touch "$MANAGER_DIR/.plusemu-installer"
+echo APP_KEY=test > "$MANAGER_DIR/.env"
+python3 - "$MANAGER_DIR/storage/app/manager.sqlite" <<'PYTHON'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute('create table users (name text)')
+    db.execute("insert into users values ('admin')")
+PYTHON
 install_backup_command
 [ -x "$BACKUP_COMMAND" ]
 grep -Fq "0 4,10,16,22 * * * root $BACKUP_COMMAND" "$BACKUP_CRON"
@@ -198,6 +208,12 @@ for left in 'emulator/Plus Emulator' emulator/backups/old.sql client/assets/inde
     if grep -qx "$left" <<< "$files"; then echo "backed up a downloadable file: $left"; exit 1; fi
 done
 settings=$(tar -tzf "$latest/settings.tar.gz")
+[ "$(tar -xOf "$latest/settings.tar.gz" manager/.env)" = APP_KEY=test ]
+tar -xOf "$latest/settings.tar.gz" manager/manager.sqlite > "$TEST_DIR/restore.db"
+python3 - "$TEST_DIR/restore.db" <<'PYTHON'
+import sqlite3, sys
+assert sqlite3.connect(sys.argv[1]).execute('select name from users').fetchone() == ('admin',)
+PYTHON
 for kept in "${STATE_FILE#/}" "${VERSIONS_FILE#/}" "${SSL_DIR#/}/cert.pem"; do
     grep -qx "$kept" <<< "$settings" || { echo "missing from the settings backup: $kept"; exit 1; }
 done
@@ -225,7 +241,7 @@ echo "$*" >> "$UPLOAD_DIR/calls"
 [ ! -e "$UPLOAD_DIR/fail" ] || exit 1
 case "$3" in
     lsf) exit 0 ;;
-    copyto) cp "$4" "$UPLOAD_DIR/archive.tar" ;;
+    copyto) cp "$4" "$UPLOAD_DIR/archive.tar"; cp "$4" "$UPLOAD_DIR/${5##*/}" ;;
     *) exit 1 ;;
 esac
 FAKE
@@ -265,7 +281,9 @@ cf_api() {
         *) return 1 ;;
     esac
 }
-ask() { printf -v "$1" '%s' "${CHOICE:-yes}"; }
+ask() {
+    if [ "$1" = link ]; then printf -v "$1" no; else printf -v "$1" '%s' "${CHOICE:-yes}"; fi
+}
 unset PLUSEMU_YES
 export PLUSEMU_CLOUDFLARE_TOKEN=temporary-setup-token
 config=$(dirname "$STATE_FILE")/r2.conf
@@ -298,6 +316,7 @@ tar -xOf "$UPLOAD_DIR/archive.tar" database.sql.gz | gzip -dc | grep -q 'CREATE 
 touch "$UPLOAD_DIR/fail"
 if "$BACKUP_COMMAND" >> "$BACKUP_LOG" 2>&1; then echo 'upload failure ignored'; exit 1; fi
 [ "$(backups | wc -l)" = 12 ]
+missed=$(basename "$(backups | tail -1)")
 [ -s "$(backups | tail -1)/database.sql.gz" ]
 (CHOICE=new; main --setup-backups) || true
 [ -f "$UPLOAD_DIR/revoked" ]
@@ -308,11 +327,12 @@ stage=$(mktemp -d "$BACKUP_ROOT/manager-XXXXXXXX")
 echo assets > "$stage/manager-assets.zip"
 uploads=$(grep -c ' copyto ' "$UPLOAD_DIR/calls")
 "$BACKUP_COMMAND" --manager-assets "${stage##*/}" >> "$BACKUP_LOG" 2>&1
-if [ "$(tar -xOf "$UPLOAD_DIR/archive.tar" manager-assets.zip)" != assets ]; then
+[ -s "$UPLOAD_DIR/$missed.tar" ]
+if [ "$(tar -xOf "$UPLOAD_DIR/$(basename "$(backups | tail -1)").tar" manager-assets.zip)" != assets ]; then
     echo 'R2 archive missing Manager assets'
     exit 1
 fi
-[ "$(grep -c ' copyto ' "$UPLOAD_DIR/calls")" = "$((uploads + 1))" ]
+[ "$(grep -c ' copyto ' "$UPLOAD_DIR/calls")" = "$((uploads + 2))" ]
 [ "$(cat "$(backups | tail -1)/manager-assets.zip")" = assets ]
 [ ! -e "$stage/manager-assets.zip" ]
 if "$BACKUP_COMMAND" --manager-assets 'manager-../other' 2> "$TEST_DIR/asset-error"; then
@@ -356,6 +376,10 @@ else
     [ "$?" = 74 ]
 fi
 [ "$(cat "$(backups | tail -1)/manager-assets.zip")" = retry-assets ]
+pending=$(backups | tail -1)
+rm "$UPLOAD_DIR/fail"
+"$BACKUP_COMMAND" >> "$BACKUP_LOG" 2>&1
+[ "$(grep -cF "/plusemu/${pending##*/}.tar" "$UPLOAD_DIR/calls")" = 2 ]
 CHOICE=local
 (main --setup-backups)
 [ ! -e "$config" ]

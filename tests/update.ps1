@@ -50,6 +50,7 @@ $script:Calls = [Collections.Generic.List[string]]::new()
 # External programs and Windows-only steps are replaced; everything else is the real installer code.
 function Assert-Administrator { }
 function New-ScheduledTaskAction { return 'action' }
+function New-ScheduledTaskSettingsSet { return 'settings' }
 function New-ScheduledTaskTrigger { return 'trigger' }
 function Register-ScheduledTask { $Calls.Add("task $args") }
 function Run($Exe, $Argument) {

@@ -214,6 +214,10 @@ try {
         $script:CloudflareCalls.Add("$Method $Path $(if ($Body) { $Body | ConvertTo-Json -Compress })")
         return [pscustomobject]@{ success = $true; result = $script:Records }
     }
+    $WsHost = 'game.example.com'
+    Set-CloudflareGameDns 6> $null
+    Assert (-not $script:CloudflareCalls.Count -and -not $state.AirGameHost) 'AIR changed the WebSocket name'
+    $WsHost = $state.Domain
     Set-CloudflareGameDns 6> $null
     Assert ($script:CloudflareCalls -match '^POST /zones/zone1/dns_records .*"proxied":false') "Calls: $($script:CloudflareCalls -join '; ')"
     Assert ((Get-Content $StateFile -Raw | ConvertFrom-Json).AirGameHost -eq 'game.example.com') 'The game address was not saved'
