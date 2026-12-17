@@ -1708,14 +1708,14 @@ ASSET_ROOTS="Catalogue images=$HOTEL_ROOT/hotel-files/c_images/catalogue,Furnitu
 EMULATOR_SERVICE=plusemu
 SERVICES="$(manager_services)"
 SERVICES_KEEP_RUNNING=$MANAGER_KEEP_RUNNING
-SERVICE_CONTROL_COMMAND=/usr/bin/sudo -n $MANAGER_SYSTEM_COMMAND service
+SERVICE_CONTROL_COMMAND="/usr/bin/sudo -n $MANAGER_SYSTEM_COMMAND service"
 NGINX_CONFIG=$MANAGER_DIR/storage/app/nginx/sites.conf
-NGINX_CONTROL_COMMAND=/usr/bin/sudo -n $MANAGER_SYSTEM_COMMAND nginx
+NGINX_CONTROL_COMMAND="/usr/bin/sudo -n $MANAGER_SYSTEM_COMMAND nginx"
 HAB_CONVERTER=$HAB_CONVERTER
 EOF
     if ! is_local && [ -x "$UFW" ]; then
         ports=$({ echo 22; (sshd -T 2> /dev/null || true) | awk '/^port / {print $2}'; } | awk '!seen[$0]++' | paste -sd,)
-        printf 'FIREWALL_COMMAND=/usr/bin/sudo -n %s firewall\nFIREWALL_PROTECTED_PORTS=%s\n' "$MANAGER_SYSTEM_COMMAND" "$ports"
+        printf 'FIREWALL_COMMAND="/usr/bin/sudo -n %s firewall"\nFIREWALL_PROTECTED_PORTS=%s\n' "$MANAGER_SYSTEM_COMMAND" "$ports"
     fi
     if [ -e "$MANAGER_MAINTENANCE_COMMAND" ]; then echo MAINTENANCE_ENABLED=true; fi
 }
@@ -1910,6 +1910,22 @@ manager_converter() (
     install -m 755 "$tmp/converter" "$HAB_CONVERTER"
 )
 
+manager_quote_commands() {
+    local pair key value
+    local -a replacements=()
+    for pair in SERVICE_CONTROL_COMMAND=service NGINX_CONTROL_COMMAND=nginx FIREWALL_COMMAND=firewall; do
+        key=${pair%=*}
+        value="/usr/bin/sudo -n $MANAGER_SYSTEM_COMMAND ${pair#*=}"
+        if grep -Fxq "$key=$value" "$MANAGER_DIR/.env"; then
+            replacements+=(-e "s|^$key=$value\$|$key=\"$value\"|")
+        fi
+    done
+    [ "${#replacements[@]}" -gt 0 ] || return 0
+    runuser -u "$MANAGER_USER" -- env -i -C "$MANAGER_DIR" PATH=/usr/bin:/bin \
+        sed -i "${replacements[@]}" .env || die "Could not quote the Plus Manager commands."
+    printf -v "$1" '%s' yes
+}
+
 manager_access() { # manager_access <variable>: gives Plus Manager the access it needs; sets <variable> to yes when .env or the unit changed
     local env_file=$MANAGER_DIR/.env unit=$UNIT_DIR/plus-manager.service user line outcome=no
     local -a missing=() added=()
@@ -1935,6 +1951,7 @@ manager_access() { # manager_access <variable>: gives Plus Manager the access it
     manager_sudoers
     manager_nginx_files
 
+    manager_quote_commands outcome
     local key previous base="plusemu=Emulator,nginx=Web server,mariadb=Database,php$PHP-fpm=PHP"
     local -a replacements=()
     while IFS= read -r line; do
@@ -2446,6 +2463,7 @@ manager_replace() ( # manager_replace <installed tag> <new tag>: puts in the new
     "${run[@]}" mkdir -p storage/app storage/logs || die "Could not prepare the Plus Manager storage folder."
     ok "Kept your settings, accounts and uploads."
     say "      Updating the Manager database."
+    manager_quote_commands access_changed
     "${run[@]}" ./plus-manager migrate --force || die "The Manager database update failed."
     printf '%s\n' "$latest" > "$MANAGER_DIR/.plusemu-installer" || die "Could not save the Plus Manager version."
     manager_access access_changed
