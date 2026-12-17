@@ -4921,6 +4921,8 @@ function Grant-ManagerAccess($Dir) {
         'hotel-files/c_images/album1584', 'hotel-files/gamedata', 'client/configuration', 'client/themes', 'client/plugins', 'emulator/plugins', 'emulator/manager') {
         $path = [IO.Path]::GetFullPath((Join-Path $HotelRoot $folder))
         New-Item -ItemType Directory -Force -Path $path | Out-Null
+        # icacls follows links, and a junction here would give the Manager rights on its target.
+        if ((Get-Item $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "$path is a link. Remove it and run the setup again." }
         Run icacls.exe $path /grant:r "${identity}:(OI)(CI)M" /Q
     }
 }
