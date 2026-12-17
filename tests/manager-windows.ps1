@@ -131,8 +131,10 @@ try {
     $page = Get-ProbeResult @('-sS','-b',$jar,'-o','NUL','-w','%{http_code}','https://manager.hotel.test/')
     if ($page.Output -ne '200') { throw "The dashboard did not load after sign-in: $($page.Output)" }
     foreach ($path in 'firewall', 'maintenance', 'web-server') {
-        $page = Get-ProbeResult @('-fsS','-b',$jar,'https://manager.hotel.test/' + $path)
-        if ($page.Code -ne 0 -or $page.Output -match 'system helper') { throw "The $path page did not use the system helper: $($page.Output)" }
+        $page = Get-ProbeResult @('-fsS','-b',$jar,"https://manager.hotel.test/$path")
+        if ($page.Code -ne 0 -or $page.Output -notmatch '&quot;component&quot;|"component"' -or $page.Output -match 'system helper (could not|did not|gave)') {
+            throw "The $path page did not use the system helper: $($page.Code) $($page.Output)"
+        }
     }
 } catch {
     Get-Service PlusManager, PlusManagerSystem -ErrorAction SilentlyContinue
