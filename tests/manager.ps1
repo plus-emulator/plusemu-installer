@@ -175,19 +175,114 @@ try {
     function Stop-Service { $script:services += 'stop' }
     function Start-Manager($Dir) { $script:services += 'start' }
     function Grant-ManagerAccess($Dir) { $script:access++ }
-    function Sql($Query) { $script:grants += $Query }
+    function Sql($Query) {
+        Assert ($Query -notmatch 'IDENTIFIED BY') 'A password went to Sql, which puts it on the command line and its errors in the log'
+        $script:grants += $Query
+    }
+    function Send-SecretSql($Text) { $script:grants += $Text }
     function Run {
         param([string]$Exe, [Parameter(ValueFromRemainingArguments = $true)][string[]]$Arguments)
+        if ($Exe -eq 'sc.exe') { $null = & sc.exe @Arguments; return }
         Assert (($Arguments -join ' ') -eq 'migrate --force') "Unexpected command $Exe $Arguments"
         if ($script:failMigrate) { throw 'migrate failed' }
         $script:migrated++
     }
     $script:services = @(); $script:grants = @(); $script:access = 0; $script:migrated = 0
+    function Restart-Service { $script:services += 'restart' }
+    function Get-ManagerSid { return 'S-1-5-80-1111-2222-3333' }
+    $ace = '(A;;CCLCSWRPWPLORC;;;S-1-5-80-1111-2222-3333)'
+    $originalSddl = @{
+        PlusEMU = 'D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)S:(AU;FA;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;WD)'
+        MariaDB = 'D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;IU)'
+    }
+    $script:sddl = @{} + $originalSddl
+    $script:sdset = @()
+    function sc.exe {
+        $global:LASTEXITCODE = 0
+        $name = $args[1]
+        switch ($args[0]) {
+            'sdshow' {
+                if ($script:sddl.ContainsKey($name)) { return '', $script:sddl[$name] }
+                $global:LASTEXITCODE = 1060
+                return '[SC] OpenService FAILED 1060:'
+            }
+            'sdset' { $script:sdset += $name; $script:sddl[$name] = $args[2]; return '[SC] SetServiceObjectSecurity SUCCESS' }
+            'query' {
+                if ($script:sddl.ContainsKey($name)) { return "SERVICE_NAME: $name" }
+                $global:LASTEXITCODE = 1060
+                return '[SC] EnumQueryServicesStatus:OpenService FAILED 1060:'
+            }
+        }
+    }
+    function Get-Service {
+        param([Parameter(Position = 0)][string[]]$Name)
+        foreach ($item in $Name) {
+            if ($item -eq 'PlusManager' -or $script:sddl.ContainsKey($item)) { [pscustomobject]@{ Name = $item; Status = 'Running' } }
+            else { Write-Error "Cannot find any service with service name '$item'." }
+        }
+    }
+    function Get-CimInstance {
+        param([Parameter(Position = 0)]$ClassName, $Filter)
+        if ($Filter -match "Name='([^']+)'" -and ($Matches[1] -eq 'PlusManager' -or $script:sddl.ContainsKey($Matches[1]))) {
+            return [pscustomobject]@{ Name = $Matches[1]; State = 'Running'; PathName = "`"$(Join-Path $managerDir 'shawl.exe')`" run --name $($Matches[1])" }
+        }
+    }
+    function Get-GrantRuns { return @($script:grants | Where-Object { "$_" -like "*GRANT SELECT ON plus.catalog_page_texts TO 'manager_abc'@'127.0.0.1';*" }).Count }
+    function Get-BrowserRuns { return @($script:grants | Where-Object { "$_" -like '*plus_browser*' }).Count }
+    $guard = (@'
+CREATE DATABASE IF NOT EXISTS plus_manager_guard;
+CREATE SQL SECURITY DEFINER VIEW IF NOT EXISTS plus_manager_guard.row_tables AS
+SELECT t.TABLE_SCHEMA AS db_name, t.TABLE_NAME AS table_name
+FROM information_schema.TABLES t
+WHERE t.TABLE_SCHEMA = 'plus' AND t.TABLE_TYPE='BASE TABLE' AND t.ENGINE='InnoDB'
+AND NOT EXISTS (
+    SELECT 1 FROM information_schema.TRIGGERS g
+    WHERE g.EVENT_OBJECT_SCHEMA=t.TABLE_SCHEMA AND g.EVENT_OBJECT_TABLE=t.TABLE_NAME)
+AND NOT EXISTS (
+    SELECT 1 FROM information_schema.KEY_COLUMN_USAGE k
+    WHERE k.REFERENCED_TABLE_SCHEMA=t.TABLE_SCHEMA AND k.REFERENCED_TABLE_NAME=t.TABLE_NAME);
+GRANT SELECT ON plus_manager_guard.row_tables TO 'plus_browser'@'127.0.0.1';
+'@) -replace "`r", ''
 
     $script:release = 'v0.11.0'
+    Add-Content "$managerDir/.env" 'SERVICES_KEEP_RUNNING=MariaDB'
     $shown = Invoke-UpdateManager *>&1 | Out-String
     Assert ($shown -like '*already the newest version*') 'Up-to-date Manager was not reported'
-    Assert ($services.Count -eq 0) 'Up-to-date Manager was stopped'
+    $config = Get-Content "$managerDir/.env" -Raw
+    $hotel = $HotelRoot.Replace('\', '/')
+    foreach ($line in 'EMULATOR_SERVICE=PlusEMU', 'SERVICES="PlusEMU=Emulator,W3SVC=Web server,MariaDB=Database"', 'SERVICES_KEEP_RUNNING=MariaDB', "EMULATOR_PLUGINS_PATH=$hotel/emulator/plugins") {
+        Assert ($config -match "(?m)^$([regex]::Escape($line))\r?$") "An up-to-date Manager did not get $line"
+    }
+    Assert (([regex]::Matches($config, '(?m)^SERVICES_KEEP_RUNNING=')).Count -eq 1) 'A present Manager setting was overwritten'
+    Assert ($config -notmatch '(?m)^(NGINX_|FIREWALL_|MAINTENANCE_|SERVICE_CONTROL_COMMAND)') 'Windows got Linux-only Manager settings'
+    Assert ($config -match '(?m)^BROWSER_DATABASE_URL=mysql://plus_browser:([A-Za-z0-9]{40,})@127\.0\.0\.1:3306/plus\r?$') 'Missing the database browser setting'
+    $browserPassword = $Matches[1]
+    $sqlText = ($grants -join "`n") -replace "`r", ''
+    foreach ($statement in "CREATE USER IF NOT EXISTS 'plus_browser'@'127.0.0.1' IDENTIFIED BY '$browserPassword' WITH MAX_USER_CONNECTIONS 3 MAX_STATEMENT_TIME 3;",
+        "ALTER USER 'plus_browser'@'127.0.0.1' IDENTIFIED BY '$browserPassword';",
+        'GRANT SELECT, UPDATE ON `plus`.* TO ''plus_browser''@''127.0.0.1'';', $guard.TrimEnd()) {
+        Assert ($sqlText.Contains($statement)) "Missing browser account SQL: $(($statement -split ' IDENTIFIED')[0])"
+    }
+    Assert ((Get-GrantRuns) -eq 1) 'An up-to-date Manager did not get the Manager grants'
+    Assert ((($sdset | Sort-Object) -join ',') -eq 'MariaDB,PlusEMU') "Expected one sdset for PlusEMU and MariaDB, got: $($sdset -join ',')"
+    foreach ($name in 'PlusEMU', 'MariaDB') {
+        $granted = $sddl[$name]
+        $at = $granted.IndexOf($ace)
+        $end = $granted.IndexOf('S:')
+        Assert ($at -ge 2 -and $granted.LastIndexOf($ace) -eq $at -and ($end -lt 0 -or $at -lt $end) -and $granted.Remove($at, $ace.Length) -ceq $originalSddl[$name]) "Wrong Manager rights on ${name}: $granted"
+    }
+    Assert (@($services | Where-Object { $_ -in 'start', 'restart' }).Count -eq 1) 'The repaired Manager must restart one time'
+
+    $config = Get-Content "$managerDir/.env" -Raw
+    $browserRuns = Get-BrowserRuns
+    $script:services = @()
+    $again = Invoke-UpdateManager *>&1 | Out-String
+    Assert ((Get-Content "$managerDir/.env" -Raw) -ceq $config) 'A repeated up-to-date run changed the Manager settings'
+    Assert ($services.Count -eq 0) 'Up-to-date Manager restarted although nothing changed'
+    Assert ($sdset.Count -eq 2) 'Service rights were set again although they were there'
+    Assert ((Get-BrowserRuns) -eq $browserRuns) 'The browser account was created again'
+    Assert ((Get-GrantRuns) -eq 2) 'A repeated up-to-date run did not apply the Manager grants'
+    Assert (-not ($shown + $again + (Get-Content $script:Log -Raw)).Contains($browserPassword)) 'The browser password was shown or logged'
 
     $script:release = 'v0.12.0'
     $shown = Invoke-UpdateManager *>&1 | Out-String
@@ -225,6 +320,19 @@ try {
 
     $shown = Show-ManagerUpdate *>&1 | Out-String
     Assert ($shown -like '*v0.12.0 -> v0.13.0*plusemu-update -UpdateManager*') 'Hotel update did not mention the new Manager'
+
+    $config = Get-Content "$managerDir/.env" -Raw
+    Write-Utf8 "$managerDir/.env" ($config -replace '(?m)^SERVICES_KEEP_RUNNING=.*\r?\n', '')
+    $script:services = @()
+    $grantRuns = Get-GrantRuns
+    $browserRuns = Get-BrowserRuns
+    . ([scriptblock]::Create(($ast.EndBlock.Statements | Where-Object { $_.Name -eq 'Install-ManagerService' }).Extent.Text))
+    Install-ManagerService 'https://manager.example.com' *> $null
+    Assert ((Get-Content "$managerDir/.env" -Raw) -match '(?m)^SERVICES_KEEP_RUNNING=W3SVC,MariaDB\r?$') 'A repeated Manager install did not add a missing setting'
+    Assert ((Get-GrantRuns) -eq $grantRuns + 1) 'A repeated Manager install did not apply the Manager grants'
+    Assert ((Get-BrowserRuns) -eq $browserRuns) 'A repeated Manager install created the browser account again'
+    Assert ($sdset.Count -eq 2) 'A repeated Manager install set service rights again'
+    Assert (@($services | Where-Object { $_ -in 'start', 'restart' }).Count -eq 1) 'A repeated Manager install must start the Manager one time'
     Remove-Item $managerDir -Recurse -Force
     Assert-Throws { Invoke-UpdateManager } 'Plus Manager is not installed'
     Assert ($ast.ParamBlock.Parameters.Name.VariablePath.UserPath -contains 'UpdateManager') 'Missing UpdateManager switch'

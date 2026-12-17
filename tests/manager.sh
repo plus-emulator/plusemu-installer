@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC2034
+# shellcheck disable=SC2016,SC2030,SC2031,SC2034,SC2317 # subshells keep each case apart; the stubs are called by install.sh
 set -Eeuo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 tmp=$(mktemp -d)
@@ -17,7 +17,94 @@ MANAGER_CREDENTIALS=$tmp/credentials
 LOG=$tmp/log
 UPDATE_LOG=$tmp/update.log
 TTY=$tmp/answers
-mkdir -p "$UNIT_DIR" "$HOTEL_ROOT"/{emulator,hotel-files,client}
+MANAGER_SYSTEM_COMMAND=$tmp/sbin/plus-manager-system
+MANAGER_MAINTENANCE_COMMAND=$tmp/sbin/plus-manager-maintenance
+MANAGER_SUDOERS=$tmp/sudoers.d/plus-manager
+MANAGER_NGINX_SITES=$tmp/etc-nginx/plus-manager/sites.conf
+MANAGER_NGINX_INCLUDE=$tmp/etc-nginx/conf.d/plus-manager-sites.conf
+UFW=$tmp/bin/ufw
+mkdir -p "$UNIT_DIR" "$HOTEL_ROOT"/{emulator,hotel-files,client} "$tmp/bin" "$tmp/sbin" "$tmp/sudoers.d" "$tmp/etc-nginx/conf.d"
+printf '#!/usr/bin/env bash\n' >"$UFW"
+chmod +x "$UFW"
+ufw() { echo "$*" >>"$tmp/ufw"; }
+sshd() { if [ "$1" = -T ]; then printf 'port 2222\nport 22\npasswordauthentication no\n'; fi; }
+nginx() { echo "$*" >>"$tmp/nginx-calls"; [ ! -e "$tmp/nginx-fails" ]; }
+visudo() {
+    echo "$*" >>"$tmp/visudo"
+    if [ "$1" = -cf ]; then cat "$2" >"$tmp/visudo-checked"; fi
+    [ ! -e "$tmp/visudo-fails" ]
+}
+apt-get() { echo "$*" >>"$tmp/apt"; }
+install() { # like coreutils install, but records the owner instead of setting it
+    local -a args=()
+    echo "$*" >>"$tmp/installs"
+    while [ "$#" -gt 0 ]; do
+        case $1 in
+            -o | -g) shift 2 ;;
+            --owner=* | --group=*) shift ;;
+            *) args+=("$1"); shift ;;
+        esac
+    done
+    command install "${args[@]}"
+}
+maintenance_download() { # serves scripts/maintenance.py of the tag in the address, or fails like an unreachable GitHub
+    local out='' previous='' url='' tag arg
+    for arg in "$@"; do
+        case $previous in -o | --output) out=$arg ;; esac
+        case $arg in https://*) url=$arg ;; esac
+        previous=$arg
+    done
+    echo "$url" >>"$tmp/maintenance-downloads"
+    [ ! -e "$tmp/maintenance-offline" ] || return 22
+    tag=${url#https://raw.githubusercontent.com/plus-emulator/plus-manager/}
+    if [ -n "$out" ]; then
+        printf '#!/usr/bin/env python3\n# maintenance %s\n' "${tag%%/*}" >"$out"
+    else
+        printf '#!/usr/bin/env python3\n# maintenance %s\n' "${tag%%/*}"
+    fi
+}
+old_unit() { # the unit that installers before the sudo helpers wrote
+    cat <<EOF
+[Unit]
+Description=Plus Manager
+After=network.target mariadb.service
+
+[Service]
+User=plus-manager
+WorkingDirectory=$MANAGER_DIR
+ExecStart=$MANAGER_DIR/plus-manager serve --host 127.0.0.1 --port 8000
+Restart=on-failure
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=full
+ReadOnlyPaths=$MANAGER_DIR
+ReadWritePaths=$MANAGER_DIR/storage
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+windows_grants() { # windows_grants <account>: the statements of Get-ManagerGrants in install.ps1 for that account
+    tr -d '\r' <"$ROOT/install.ps1" | sed -n '/^function Get-ManagerGrants/,/^"@$/p' | grep '^GRANT ' | sed "s/[$]Account/$1/"
+}
+granted_again() { # granted_again <copy of the grants log>: since that copy, the Manager account got its grants again and nothing else ran
+    local added
+    added=$(tail -n +"$(($(wc -l <"$1") + 1))" "$tmp/grants")
+    if ! diff <(sort -u <<<"$added") <(windows_grants "'$manager_user'@'127.0.0.1'" | sort -u); then
+        echo 'A repeated Manager setup did not apply the Manager grants again' >&4; exit 1
+    fi
+    if grep -v "^GRANT .* TO '$manager_user'@'127.0.0.1';\$" <<<"$added"; then
+        echo 'A repeated Manager setup ran other SQL than the Manager grants' >&4; exit 1
+    fi
+}
+status_of() { # status_of <command...>: sets status to its exit code; errors stop the command as in a real run
+    set +e
+    (set -e; "$@")
+    status=$?
+    set -e
+}
 preflight() { :; }
 require_free_space() { :; }
 port_listener() { :; }
@@ -26,9 +113,13 @@ id() { echo 123; }
 chown() { :; }
 systemctl() { echo "$*" >>"$tmp/services"; }
 sql() {
-    local statement
+    local statement browser_secret="^(CREATE|ALTER) USER .*'plus_browser'@'127.0.0.1' IDENTIFIED BY '([^']*)'"
     while IFS= read -r statement; do
         echo "$statement" >>"$tmp/grants"
+        if [[ $statement =~ $browser_secret ]]; then
+            echo "${BASH_REMATCH[2]}" >>"$tmp/browser-secrets"
+        fi
+        if [ "${FAIL_BROWSER:-0}" = 1 ] && [[ $statement == *plus_browser* ]]; then return 1; fi
         if [ "${FAIL_GRANT:-0}" = 1 ]; then
             case "$statement" in
                 'CREATE USER '*) touch "$tmp/account" ;;
@@ -48,6 +139,7 @@ curl() {
     case "$*" in
         *127.0.0.1:8000/login*) manager_answers "$@" ;;
         *plus-manager-linux-*) echo 404 ;; # releases without a Linux package are built on the server
+        *raw.githubusercontent.com/plus-emulator/plus-manager/*/scripts/maintenance.py*) maintenance_download "$@" ;;
         *) return 1 ;;
     esac
 }
@@ -101,18 +193,135 @@ grep -q one-time-secret "$MANAGER_CREDENTIALS"
 [ "$(cat "$MANAGER_DIR/.plusemu-installer")" = v0.12.0 ]
 grep -q 'plus.furniture' "$tmp/grants"
 if grep -Ei 'GRANT ALL|DROP |TRUNCATE |hotel-secret' "$tmp/grants" "$env_file"; then exit 1; fi
+manager_user=$(env_value "$env_file" HOTEL_DATABASE_URL | sed -n 's|^mysql://\(manager_[A-Za-z0-9]*\):.*|\1|p')
+if [ "$(windows_grants x | wc -l)" -lt 15 ]; then echo 'Could not read Get-ManagerGrants from install.ps1' >&4; exit 1; fi
+if ! diff <(windows_grants "'$manager_user'@'127.0.0.1'" | sort -u) <(grep -F "TO '$manager_user'@'127.0.0.1';" "$tmp/grants" | sort -u); then
+    echo 'The Linux Manager grants differ from Get-ManagerGrants in install.ps1' >&4; exit 1
+fi
+browser=$(env_value "$env_file" BROWSER_DATABASE_URL)
+if [[ ! $browser =~ ^mysql://plus_browser:([0-9a-f]{64})@127\.0\.0\.1:3306/plus$ ]]; then
+    echo 'BROWSER_DATABASE_URL is missing or is not mysql://plus_browser:<64 hex>@127.0.0.1:3306/plus' >&4; exit 1
+fi
+browser_password=${BASH_REMATCH[1]}
+for statement in \
+    "CREATE USER IF NOT EXISTS 'plus_browser'@'127.0.0.1' IDENTIFIED BY '$browser_password' WITH MAX_USER_CONNECTIONS 3 MAX_STATEMENT_TIME 3;" \
+    "ALTER USER 'plus_browser'@'127.0.0.1' IDENTIFIED BY '$browser_password';" \
+    "GRANT SELECT, UPDATE ON \`plus\`.* TO 'plus_browser'@'127.0.0.1';"; do
+    if [ "$(grep -Fxc "$statement" "$tmp/grants")" != 1 ]; then
+        echo "The browser account SQL must run one time: ${statement%% IDENTIFIED*}" >&4; exit 1
+    fi
+done
+guard=$(cat <<'EOF'
+CREATE DATABASE IF NOT EXISTS plus_manager_guard;
+CREATE SQL SECURITY DEFINER VIEW IF NOT EXISTS plus_manager_guard.row_tables AS
+SELECT t.TABLE_SCHEMA AS db_name, t.TABLE_NAME AS table_name
+FROM information_schema.TABLES t
+WHERE t.TABLE_SCHEMA = 'plus' AND t.TABLE_TYPE='BASE TABLE' AND t.ENGINE='InnoDB'
+AND NOT EXISTS (
+    SELECT 1 FROM information_schema.TRIGGERS g
+    WHERE g.EVENT_OBJECT_SCHEMA=t.TABLE_SCHEMA AND g.EVENT_OBJECT_TABLE=t.TABLE_NAME)
+AND NOT EXISTS (
+    SELECT 1 FROM information_schema.KEY_COLUMN_USAGE k
+    WHERE k.REFERENCED_TABLE_SCHEMA=t.TABLE_SCHEMA AND k.REFERENCED_TABLE_NAME=t.TABLE_NAME);
+GRANT SELECT ON plus_manager_guard.row_tables TO 'plus_browser'@'127.0.0.1';
+EOF
+)
+if [[ $(<"$tmp/grants") != *"$guard"* ]]; then echo 'The browser guard view differs from browser-grants.py' >&4; exit 1; fi
+services="plusemu=Emulator,nginx=Web server,mariadb=Database,php$PHP-fpm=PHP"
+for line in "SERVICES=\"$services\"" 'SERVICES_KEEP_RUNNING=nginx,mariadb' \
+    "SERVICE_CONTROL_COMMAND=/usr/bin/sudo -n $MANAGER_SYSTEM_COMMAND service" \
+    "NGINX_CONFIG=$MANAGER_DIR/storage/app/nginx/sites.conf" \
+    "NGINX_CONTROL_COMMAND=/usr/bin/sudo -n $MANAGER_SYSTEM_COMMAND nginx" \
+    "FIREWALL_COMMAND=/usr/bin/sudo -n $MANAGER_SYSTEM_COMMAND firewall" \
+    'MAINTENANCE_ENABLED=true'; do
+    if [ "$(grep -Fxc "$line" "$env_file")" != 1 ]; then echo "Manager setting ${line%%=*} is missing or wrong" >&4; exit 1; fi
+done
+if [ "$(env_value "$env_file" FIREWALL_PROTECTED_PORTS | tr ',' '\n' | sort)" != $'22\n2222' ]; then
+    echo 'FIREWALL_PROTECTED_PORTS must list 22 and every SSH port one time' >&4; exit 1
+fi
+if grep -qx 'NoNewPrivileges=true' "$unit"; then echo 'The Manager unit still blocks sudo' >&4; exit 1; fi
+for line in 'User=plus-manager' 'UMask=0077' 'PrivateTmp=true' 'ProtectHome=true' 'ProtectSystem=full' \
+    "ReadOnlyPaths=$MANAGER_DIR" "ReadWritePaths=$MANAGER_DIR/storage -${MANAGER_NGINX_SITES%/*} -/etc/ufw" \
+    "ExecStart=$MANAGER_DIR/plus-manager serve --host 127.0.0.1 --port 8000"; do
+    if ! grep -Fxq "$line" "$unit"; then echo "The Manager unit lacks $line" >&4; exit 1; fi
+done
+sudoers="plus-manager ALL=(root) NOPASSWD: $MANAGER_SYSTEM_COMMAND
+plus-manager ALL=(root) NOPASSWD: $MANAGER_MAINTENANCE_COMMAND status, $MANAGER_MAINTENANCE_COMMAND start *"
+if [ "$(cat "$MANAGER_SUDOERS")" != "$sudoers" ] || [ "$(stat -c %a "$MANAGER_SUDOERS")" != 440 ]; then
+    echo 'The Manager sudoers file has the wrong content or mode' >&4; exit 1
+fi
+if [ "$(cut -d' ' -f1 "$tmp/visudo")" != -cf ] || [ "$(cat "$tmp/visudo-checked")" != "$sudoers" ] ||
+    [ "$(cut -d' ' -f2 "$tmp/visudo")" = "$MANAGER_SUDOERS" ]; then
+    echo 'The sudoers file was not checked with visudo -cf before it was put in place' >&4; exit 1
+fi
+if [ ! -x "$MANAGER_SYSTEM_COMMAND" ] || [ "$(stat -c %a "$MANAGER_SYSTEM_COMMAND")" != 755 ]; then
+    echo 'Missing the Manager system helper' >&4; exit 1
+fi
+if [ "$(cat "$MANAGER_NGINX_INCLUDE")" != "include $MANAGER_NGINX_SITES;" ] || [ "$(stat -c %a "$MANAGER_NGINX_INCLUDE")" != 644 ]; then
+    echo 'The nginx include for Manager sites is missing or wrong' >&4; exit 1
+fi
+if [ ! -f "$MANAGER_NGINX_SITES" ] || [ -s "$MANAGER_NGINX_SITES" ] || [ "$(stat -c %a "$MANAGER_NGINX_SITES")" != 644 ] ||
+    [ "$(stat -c %a "${MANAGER_NGINX_SITES%/*}")" != 755 ]; then
+    echo 'The published Manager sites file must start empty with mode 644 in a 755 folder' >&4; exit 1
+fi
+nginx_working=$MANAGER_DIR/storage/app/nginx/sites.conf
+if [ ! -f "$nginx_working" ] || [ -s "$nginx_working" ] || [ "$(stat -c %a "$nginx_working")" != 600 ] ||
+    [ "$(stat -c %a "${nginx_working%/*}")" != 700 ]; then
+    echo 'The Manager working copy of the sites must start empty with mode 600 in a 700 folder' >&4; exit 1
+fi
+if ! grep -qx -- -t "$tmp/nginx-calls" || ! grep -qx 'reload nginx' "$tmp/services"; then
+    echo 'nginx was not checked and reloaded after the Manager include was added' >&4; exit 1
+fi
+if ! grep -qx 'https://raw.githubusercontent.com/plus-emulator/plus-manager/v0.12.0/scripts/maintenance.py' "$tmp/maintenance-downloads"; then
+    echo 'The maintenance helper was not downloaded for the installed Manager version' >&4; exit 1
+fi
+if [ "$(cat "$MANAGER_MAINTENANCE_COMMAND")" != $'#!/usr/bin/env python3\n# maintenance v0.12.0' ] ||
+    [ "$(stat -c %a "$MANAGER_MAINTENANCE_COMMAND")" != 700 ]; then
+    echo 'The maintenance helper is missing or does not have mode 700' >&4; exit 1
+fi
+maintenance_install=" $(grep " $MANAGER_MAINTENANCE_COMMAND\$" "$tmp/installs" | tail -n 1) "
+if [[ $maintenance_install != *' -o root '* || $maintenance_install != *' -g root '* ]]; then
+    echo 'The maintenance helper was not installed for root:root' >&4; exit 1
+fi
 echo player-data >"$MANAGER_DIR/storage/app/manager.sqlite"
 cp "$env_file" "$tmp/config"
 cp "$tmp/grants" "$tmp/original-grants"
+old_unit >"$unit"
+echo '# changed by hand' >>"$MANAGER_SYSTEM_COMMAND"
+printf 'server {\n    listen 80;\n}\n' >"$MANAGER_NGINX_SITES"
+printf 'server {\n    listen 8080;\n}\n' >"$nginx_working"
+downloads=$(wc -l <"$tmp/maintenance-downloads")
+: >"$tmp/services"
 (main --install-manager)
 cmp "$tmp/config" "$env_file"
 cmp "$tmp/original" "$STATE_FILE"
-cmp "$tmp/original-grants" "$tmp/grants"
+granted_again "$tmp/original-grants"
+if grep -qx 'NoNewPrivileges=true' "$unit" || ! grep -qx 'daemon-reload' "$tmp/services"; then
+    echo 'An old Manager unit was not rewritten and reloaded' >&4; exit 1
+fi
+if grep -q 'changed by hand' "$MANAGER_SYSTEM_COMMAND"; then echo 'The Manager system helper was not written again' >&4; exit 1; fi
+if [ "$(cat "$MANAGER_NGINX_SITES")" != $'server {\n    listen 80;\n}' ] || [ "$(cat "$nginx_working")" != $'server {\n    listen 8080;\n}' ]; then
+    echo 'A repeated Manager setup replaced the Manager sites' >&4; exit 1
+fi
+if [ "$(wc -l <"$tmp/maintenance-downloads")" -le "$downloads" ]; then echo 'The maintenance helper was not refreshed' >&4; exit 1; fi
 grep -qx player-data "$MANAGER_DIR/storage/app/manager.sqlite"
 grep -q one-time-secret "$MANAGER_CREDENTIALS"
 [ "$(wc -l <"$tmp/builds")" = 1 ]
+rm -r "${nginx_working%/*}"
+cp "$tmp/grants" "$tmp/original-grants"
+(main --install-manager)
+if ! cmp -s "$MANAGER_NGINX_SITES" "$nginx_working" || [ "$(stat -c %a "$nginx_working")" != 600 ] ||
+    [ "$(stat -c %a "${nginx_working%/*}")" != 700 ]; then
+    echo 'A missing working copy was not made from the published Manager sites' >&4; exit 1
+fi
+granted_again "$tmp/original-grants"
+sed -i 's/^SERVICES=.*/SERVICES="plusemu=Emulator,mariadb=Database"/' "$env_file"
+(main --install-manager)
+if ! grep -qx 'SERVICES="plusemu=Emulator,mariadb=Database"' "$env_file"; then echo 'A repeated Manager setup replaced chosen services' >&4; exit 1; fi
+cp "$tmp/config" "$env_file"
 touch "$LOG" "$UPDATE_LOG"
 if grep -E 'one-time-secret|hotel-secret' "$tmp"/{terminal,output} "$tmp"/*.log; then exit 1; fi
+if grep -Fq "$browser_password" "$tmp"/{terminal,output} "$LOG" "$UPDATE_LOG"; then echo 'The browser password was shown or logged' >&4; exit 1; fi
 PLUSEMU_YES=1 select_manager
 [ "$INSTALL_MANAGER" = no ]
 PLUSEMU_MANAGER=1 select_manager
@@ -141,8 +350,87 @@ select_manager
     if [ "$INSTALL_MANAGER" != yes ]; then echo 'Manager choice lost on retry' >&4; exit 1; fi
 )
 (
+    rm "$MANAGER_SUDOERS"
+    touch "$tmp/visudo-fails"
+    status_of main --install-manager
+    if [ -e "$MANAGER_SUDOERS" ] || [ -n "$(ls -A "${MANAGER_SUDOERS%/*}")" ]; then
+        echo 'A sudoers file that visudo refused was put in place or left behind' >&4; exit 1
+    fi
+    rm "$tmp/visudo-fails"
+    (main --install-manager)
+    [ "$(cat "$MANAGER_SUDOERS")" = "$sudoers" ]
+)
+(
+    rm "$MANAGER_NGINX_INCLUDE"
+    touch "$tmp/nginx-fails"
+    : >"$tmp/terminal"
+    status_of main --install-manager
+    if [ "$status" = 0 ]; then echo 'Manager ignored that nginx -t refused the Manager include' >&4; exit 1; fi
+    if [ -e "$MANAGER_NGINX_INCLUDE" ]; then echo 'The Manager include stayed although nginx -t refused it' >&4; exit 1; fi
+    if ! grep -qi nginx "$tmp/terminal"; then echo 'Manager did not say that nginx refused the include' >&4; exit 1; fi
+    rm "$tmp/nginx-fails"
+    : >"$tmp/services"
+    (main --install-manager)
+    [ "$(cat "$MANAGER_NGINX_INCLUDE")" = "include $MANAGER_NGINX_SITES;" ]
+    grep -qx 'reload nginx' "$tmp/services"
+)
+(
+    sed -i '/^BROWSER_DATABASE_URL=/d' "$env_file"
+    cp "$env_file" "$tmp/no-browser"
+    FAIL_BROWSER=1
+    status_of main --install-manager
+    if ! cmp "$tmp/no-browser" "$env_file"; then echo 'A failed browser account changed the Manager settings' >&4; exit 1; fi
+    FAIL_BROWSER=0
+    (main --install-manager)
+    browser=$(env_value "$env_file" BROWSER_DATABASE_URL)
+    if [[ ! $browser =~ ^mysql://plus_browser:([0-9a-f]{64})@127\.0\.0\.1:3306/plus$ ]] ||
+        ! grep -Fxq "ALTER USER 'plus_browser'@'127.0.0.1' IDENTIFIED BY '${BASH_REMATCH[1]}';" "$tmp/grants"; then
+        echo 'A retry after a failed browser account did not set the account up' >&4; exit 1
+    fi
+    [ "$(grep -c '^BROWSER_DATABASE_URL=' "$env_file")" = 1 ]
+    cp "$tmp/config" "$env_file"
+)
+(
+    STATE_FILE=$tmp/local/hotel.env
+    UNIT_DIR=$tmp/local/systemd
+    MANAGER_DIR=$tmp/local/manager
+    MANAGER_CREDENTIALS=$tmp/local/manager-login
+    mkdir -p "$UNIT_DIR"
+    printf "DB_PASSWORD=hotel-secret\nLOCAL='yes'\n" >"$STATE_FILE"
+    touch "$UNIT_DIR/plusemu-camera.service" "$UNIT_DIR/atom-rust.service"
+    (main --install-manager)
+    env_file=$MANAGER_DIR/.env
+    if ! grep -Fxq "SERVICES=\"$services,plusemu-camera=Camera,atom-rust=Website API,atom-nuxt=Website\"" "$env_file"; then
+        echo 'SERVICES lacks the camera or the Rust website' >&4; exit 1
+    fi
+    if grep -q '^FIREWALL_' "$env_file"; then echo 'A local hotel got firewall settings' >&4; exit 1; fi
+    grep -Fxq "SERVICE_CONTROL_COMMAND=/usr/bin/sudo -n $MANAGER_SYSTEM_COMMAND service" "$env_file"
+    grep -Fxq "NGINX_CONTROL_COMMAND=/usr/bin/sudo -n $MANAGER_SYSTEM_COMMAND nginx" "$env_file"
+)
+(
+    UNIT_DIR=$tmp/no-maintenance/systemd
+    MANAGER_DIR=$tmp/no-maintenance/manager
+    MANAGER_CREDENTIALS=$tmp/no-maintenance/manager-login
+    MANAGER_MAINTENANCE_COMMAND=$tmp/no-maintenance/plus-manager-maintenance
+    mkdir -p "$UNIT_DIR"
+    touch "$tmp/maintenance-offline"
+    : >"$tmp/terminal"
+    status_of main --install-manager
+    if [ "$status" != 0 ]; then echo 'A failed maintenance download stopped the Manager install' >&4; exit 1; fi
+    if [ -e "$MANAGER_MAINTENANCE_COMMAND" ] || grep -q '^MAINTENANCE_ENABLED=' "$MANAGER_DIR/.env"; then
+        echo 'Maintenance was turned on without its helper' >&4; exit 1
+    fi
+    if ! grep -qi maintenance "$tmp/terminal"; then echo 'Manager did not warn that the maintenance helper is missing' >&4; exit 1; fi
+    echo '# existing helper' >"$MANAGER_MAINTENANCE_COMMAND"
+    (main --install-manager)
+    rm "$tmp/maintenance-offline"
+    if [ "$(cat "$MANAGER_MAINTENANCE_COMMAND")" != '# existing helper' ]; then echo 'A failed download replaced the maintenance helper' >&4; exit 1; fi
+    if ! grep -qx 'MAINTENANCE_ENABLED=true' "$MANAGER_DIR/.env"; then echo 'Maintenance stayed off although its helper exists' >&4; exit 1; fi
+)
+(
     cp "$tmp/grants" "$tmp/pre-upgrade-grants"
     cp "$tmp/builds" "$tmp/pre-upgrade-builds"
+    : >"$tmp/services"
     NGINX_DIR=$tmp/nginx
     SSL_DIR=$tmp/ssl
     REAL_IP_CONF=$NGINX_DIR/conf.d/cloudflare-real-ip.conf
@@ -165,6 +453,7 @@ select_manager
         case "$*" in
             *ipify.org*) echo 192.0.2.10 ;;
             *plus-manager-linux-*) echo 404 ;;
+            *raw.githubusercontent.com/plus-emulator/plus-manager/*/scripts/maintenance.py*) maintenance_download "$@" ;;
             *127.0.0.1:8000/login*) manager_answers "$@" ;;
             *https://manager.example.com/*)
                 if [ -e "$tmp/offline" ]; then
@@ -275,7 +564,7 @@ select_manager
     (PLUSEMU_CLOUDFLARE_TOKEN=hidden-token main --install-manager)
     cmp "$tmp/public-env" "$env_file"
     cmp "$tmp/public-site" "$site"
-    cmp "$tmp/pre-upgrade-grants" "$tmp/grants"
+    granted_again "$tmp/pre-upgrade-grants"
     grep -qx player-data "$MANAGER_DIR/storage/app/manager.sqlite"
     grep -q one-time-secret "$MANAGER_CREDENTIALS"
     cmp "$tmp/pre-upgrade-builds" "$tmp/builds"
@@ -418,6 +707,7 @@ select_manager
         done
         case "$*" in
             *127.0.0.1:8000/login*) manager_answers "$@" ;;
+            *raw.githubusercontent.com/plus-emulator/plus-manager/*/scripts/maintenance.py*) maintenance_download "$@" ;;
             *-sSIL*"$package"*)
                 if [ -e "$tmp/offline" ]; then echo 000; return 7; fi
                 if [ -f "$tmp/package.tar.gz" ]; then echo 200; else echo 404; fi ;;
@@ -436,12 +726,39 @@ select_manager
     }
     ldconfig() { echo 'libsqlite3.so.0 (libc6,x86-64) => /usr/lib/libsqlite3.so.0'; }
     env_file=$MANAGER_DIR/.env
-    touch "$UNIT_DIR/plus-manager.service"
+    old_unit >"$UNIT_DIR/plus-manager.service"
+    sed -i -E '/^(SERVICES|SERVICES_KEEP_RUNNING|SERVICE_CONTROL_COMMAND|NGINX_CONFIG|NGINX_CONTROL_COMMAND|FIREWALL_COMMAND|FIREWALL_PROTECTED_PORTS|MAINTENANCE_ENABLED|BROWSER_DATABASE_URL)=/d' "$env_file"
+    printf 'SERVICES=plusemu=Emulator\nSERVICES_KEEP_RUNNING=mariadb\n' >>"$env_file"
+    cp "$tmp/grants" "$tmp/before-repair"
     : >"$tmp/services"
     : >"$tmp/terminal"
     (RELEASE=v0.12.0 main update --update-manager)
     grep -q 'already the newest version' "$tmp/terminal"
-    if [ -s "$tmp/services" ]; then echo 'Manager stopped although it was up to date' >&4; exit 1; fi
+    if ! grep -Fxq "SERVICES=\"$services\"" "$env_file" || [ "$(grep -c '^SERVICES=' "$env_file")" != 1 ]; then
+        echo 'An up-to-date Manager kept the old default service list' >&4; exit 1
+    fi
+    if ! grep -qx 'SERVICES_KEEP_RUNNING=mariadb' "$env_file"; then echo 'An up-to-date Manager lost a chosen setting' >&4; exit 1; fi
+    for key in SERVICE_CONTROL_COMMAND NGINX_CONFIG NGINX_CONTROL_COMMAND FIREWALL_COMMAND FIREWALL_PROTECTED_PORTS MAINTENANCE_ENABLED BROWSER_DATABASE_URL; do
+        if [ "$(grep -c "^$key=" "$env_file")" != 1 ]; then echo "An up-to-date Manager did not get $key" >&4; exit 1; fi
+    done
+    if grep -qx 'NoNewPrivileges=true' "$UNIT_DIR/plus-manager.service" || ! grep -qx daemon-reload "$tmp/services"; then
+        echo 'An up-to-date Manager kept the old unit' >&4; exit 1
+    fi
+    if ! tail -n +"$(($(wc -l <"$tmp/before-repair") + 1))" "$tmp/grants" | grep -Fxq "GRANT SELECT ON plus.catalog_page_texts TO '$manager_user'@'127.0.0.1';"; then
+        echo 'An up-to-date Manager did not get the Manager grants' >&4; exit 1
+    fi
+    if [ "$(grep -c 'restart plus-manager$' "$tmp/services" || true)" != 1 ] || grep -qx 'stop plus-manager' "$tmp/services"; then
+        echo 'The repaired Manager must restart one time' >&4; exit 1
+    fi
+    cp "$env_file" "$tmp/repaired-env"
+    cp "$UNIT_DIR/plus-manager.service" "$tmp/repaired-unit"
+    cp "$tmp/grants" "$tmp/before-repeat"
+    : >"$tmp/services"
+    (RELEASE=v0.12.0 main update --update-manager)
+    cmp "$tmp/repaired-env" "$env_file"
+    cmp "$tmp/repaired-unit" "$UNIT_DIR/plus-manager.service"
+    granted_again "$tmp/before-repeat"
+    if grep -E '(start|stop) plus-manager|daemon-reload' "$tmp/services"; then echo 'Manager restarted although nothing changed' >&4; exit 1; fi
 
     : >"$MANAGER_DIR/.plusemu-installer"
     sed -i '/^EMULATOR_SERVICE=/d' "$env_file"
@@ -457,6 +774,10 @@ select_manager
     [ "$(grep -c '^EMULATOR_SERVICE=' "$env_file")" = 1 ]
     grep -qx 'APP_URL=https://manager.example.com' "$env_file"
     grep -q "plus.roles TO 'manager_" "$tmp/grants"
+    if ! grep -qx 'https://raw.githubusercontent.com/plus-emulator/plus-manager/v0.13.0/scripts/maintenance.py' "$tmp/maintenance-downloads" ||
+        [ "$(tail -n 1 "$MANAGER_MAINTENANCE_COMMAND")" != '# maintenance v0.13.0' ]; then
+        echo 'The maintenance helper does not match the updated Manager' >&4; exit 1
+    fi
     grep -q 'stop plus-manager' "$tmp/services"
     grep -q 'start plus-manager' "$tmp/services"
     grep -q 'updated to v0.13.0' "$tmp/terminal"
@@ -500,4 +821,7 @@ select_manager
     if (main update --update-manager --yes); then exit 1; fi
     grep -q 'Run --update-manager on its own' "$tmp/terminal"
 )
+while IFS= read -r secret; do
+    if grep -Fq "$secret" "$tmp/output" "$LOG" "$UPDATE_LOG"; then echo 'A browser password was shown or logged' >&4; exit 1; fi
+done <"$tmp/browser-secrets"
 echo 'Manager installation passed' >&4

@@ -791,7 +791,7 @@ If you do not have the update command, run `sudo bash install.sh --install-manag
 
 The installer downloads a ready-made Manager package. For an older release without a Linux package, it builds Manager on the server instead. The install needs 6 GB free under `/opt`, 2 GB of available memory including swap and a free port `8000`. A new hotel still installs if these resources are missing. Add Manager later with the command above. A `--local` hotel keeps [the local sign-in page](http://127.0.0.1:8000/login) and skips Cloudflare.
 
-Back up `/opt/plus-manager/.env` and `/opt/plus-manager/storage` separately. The service runs as `plus-manager`. It can edit hotel settings and catalogue data. Uploads need write access to the relevant hotel folders. The installer does not grant system service control, install `hab-converter` or enable backups from the panel. The systemd unit blocks `sudo` by default. See the [Manager setup guide](https://github.com/plus-emulator/plus-manager#connect-your-hotel) for asset imports and optional maintenance permissions.
+Back up `/opt/plus-manager/.env` and `/opt/plus-manager/storage` separately. The service runs as `plus-manager`. It can edit hotel settings and catalogue data. The installer also sets up the database browser, the service controls, the nginx sites, the firewall controls on a server and the maintenance helper. Plus Manager runs these root tasks through `sudo` with two helpers: `/usr/local/sbin/plus-manager-system` and `/usr/local/sbin/plus-manager-maintenance`. Plus Manager cannot stop nginx or MariaDB, but it can restart them. Uploads need write access to the relevant hotel folders. The installer does not install `hab-converter`. See the [Manager setup guide](https://github.com/plus-emulator/plus-manager#connect-your-hotel) for asset imports.
 
 ### Plus Manager on Windows
 
@@ -814,7 +814,7 @@ If Windows cannot find the update command, use the online installer directly.
 3. Read the first login in Administrator PowerShell with `Get-Content 'C:\ProgramData\PlusEMU\manager-login.txt'`. Store it privately and change the password after signing in.
 4. If DNS is still updating, wait and run the same command again. It keeps existing Manager accounts, settings and files. It does not update or restart the hotel.
 
-The `PlusManager` service runs under its own Windows account. Back up `C:\ProgramData\PlusEMU\manager\.env` and `C:\ProgramData\PlusEMU\manager\storage` separately. The installer connects the catalogue, furniture and hotel settings. It gives Manager read access to client and hotel files. See [Manager setup](https://github.com/plus-emulator/plus-manager#connect-your-hotel) for optional imports and database permissions. Linux service controls, nginx, firewall management and panel backups are unavailable on Windows.
+The `PlusManager` service runs under its own Windows account. Back up `C:\ProgramData\PlusEMU\manager\.env` and `C:\ProgramData\PlusEMU\manager\storage` separately. The installer connects the catalogue, furniture, hotel settings and the database browser. It gives Manager read access to client and hotel files. Manager can start, stop and restart the emulator, and restart IIS and MariaDB. See [Manager setup](https://github.com/plus-emulator/plus-manager#connect-your-hotel) for optional imports. nginx, firewall management, maintenance and panel backups are unavailable on Windows.
 
 ### Update Plus Manager
 
@@ -832,9 +832,9 @@ On Windows, use **PowerShell as Administrator**.
 
 The command shows each step and a progress bar for the download:
 
-1. It checks the newest Plus Manager release. If you already have it, it stops and changes nothing.
+1. It checks the newest Plus Manager release. If you already have it, it only adds missing settings, database access and system access, then stops. It restarts Plus Manager only when a setting changed.
 2. It downloads the new version and checks it against the published checksum.
-3. It saves a copy of the current Manager, puts in the new files and updates the Manager database. It keeps your `.env` settings, accounts, two-factor setup and uploads. It adds hotel settings and database access that the new version needs.
+3. It saves a copy of the current Manager, puts in the new files and updates the Manager database. It keeps your `.env` settings, accounts, two-factor setup and uploads. It adds the settings, database access and system access that Plus Manager needs.
 4. It starts Plus Manager and checks that the sign-in page answers.
 
 Plus Manager is offline for a few seconds during step 3. If any step fails, the command puts the previous version back and starts it again. Your accounts and settings stay as they were. The full log is in `/var/log/plusemu-update.log` on Linux.

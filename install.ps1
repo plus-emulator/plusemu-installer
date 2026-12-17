@@ -4694,15 +4694,23 @@ function Expand-ManagerPackage($Version, $Dir) {
     Remove-Item $zip
 }
 
-# The hotel paths Manager reads. An update adds the ones an older install lacks.
+# The Windows services Plus Manager may control.
+function Get-ManagerServices { return [ordered]@{ PlusEMU = 'Emulator'; W3SVC = 'Web server'; MariaDB = 'Database' } }
+
+# The settings Manager reads. Every Manager setup adds the ones .env lacks and keeps the present ones.
 function Get-ManagerSettings {
     $hotel = $HotelRoot.Replace('\','/')
+    $services = Get-ManagerServices
     return @(
         "HOTEL_FILES_PATH=$hotel/hotel-files"
         "FIGURE_XML_PATH=$hotel/emulator/Config/figuredata.xml"
         "CLIENT_PATH=$hotel/client"
         "CLIENT_UI_CONFIG=$hotel/client/configuration/ui-config.json"
+        "EMULATOR_PLUGINS_PATH=$hotel/emulator/plugins"
         "ASSET_ROOTS=`"Catalogue images=$hotel/hotel-files/c_images/catalogue,Furniture=$hotel/hotel-files/c_images/hof_furni,Badges=$hotel/hotel-files/c_images/album1584,Clothing=$hotel/hotel-files/assets/figure`""
+        'EMULATOR_SERVICE=PlusEMU'
+        "SERVICES=`"$(@($services.Keys | ForEach-Object { "$_=$($services[$_])" }) -join ',')`""
+        'SERVICES_KEEP_RUNNING=W3SVC,MariaDB'
     )
 }
 
@@ -4793,6 +4801,67 @@ function Sync-ManagerR2 {
     Move-Item "$dir/r2.new" "$dir/r2.conf" -Force
 }
 
+function Get-ManagerSid {
+    return ([Security.Principal.NTAccount]'NT SERVICE\PlusManager').Translate([Security.Principal.SecurityIdentifier]).Value
+}
+
+# Lets the Manager account query, start and stop one service. A service that does not exist is skipped.
+function Grant-ManagerServiceControl($Name) {
+    if (-not (Get-CimInstance Win32_Service -Filter "Name='$Name'")) { return }
+    $ace = "(A;;CCLCSWRPWPLORC;;;$(Get-ManagerSid))"
+    $sddl = (& sc.exe sdshow $Name) -join ''
+    if ($sddl.Contains($ace)) { return }
+    if ($sddl -notmatch '^D:[A-Z]*(\([^)]*\))*') { throw "Could not read the permissions of the $Name service." }
+    $granted = $sddl.Insert($Matches[0].Length, $ace)
+    Run sc.exe sdset $Name $granted
+}
+
+# Runs SQL that holds a password. stdin keeps it off the command line, and errors stay out of the log.
+function Send-SecretSql($Text) {
+    $maria = Get-MariaDb
+    $env:MYSQL_PWD = $state.DbRootPassword
+    try {
+        $null = $Text | & $maria -uroot --skip-ssl 2>$null
+        if ($LASTEXITCODE) { throw 'A database command failed. Check that MariaDB runs and the hotel schema exists.' }
+    } finally { Remove-Item Env:MYSQL_PWD -ErrorAction SilentlyContinue }
+}
+
+# Creates the read-only database browser account. Returns its BROWSER_DATABASE_URL line.
+function New-ManagerBrowser {
+    $password = New-Secret 64
+    Send-SecretSql @"
+CREATE USER IF NOT EXISTS 'plus_browser'@'127.0.0.1' IDENTIFIED BY '$password' WITH MAX_USER_CONNECTIONS 3 MAX_STATEMENT_TIME 3;
+ALTER USER 'plus_browser'@'127.0.0.1' IDENTIFIED BY '$password';
+GRANT SELECT, UPDATE ON ``plus``.* TO 'plus_browser'@'127.0.0.1';
+CREATE DATABASE IF NOT EXISTS plus_manager_guard;
+CREATE SQL SECURITY DEFINER VIEW IF NOT EXISTS plus_manager_guard.row_tables AS
+SELECT t.TABLE_SCHEMA AS db_name, t.TABLE_NAME AS table_name
+FROM information_schema.TABLES t
+WHERE t.TABLE_SCHEMA = 'plus' AND t.TABLE_TYPE='BASE TABLE' AND t.ENGINE='InnoDB'
+AND NOT EXISTS (
+    SELECT 1 FROM information_schema.TRIGGERS g
+    WHERE g.EVENT_OBJECT_SCHEMA=t.TABLE_SCHEMA AND g.EVENT_OBJECT_TABLE=t.TABLE_NAME)
+AND NOT EXISTS (
+    SELECT 1 FROM information_schema.KEY_COLUMN_USAGE k
+    WHERE k.REFERENCED_TABLE_SCHEMA=t.TABLE_SCHEMA AND k.REFERENCED_TABLE_NAME=t.TABLE_NAME);
+GRANT SELECT ON plus_manager_guard.row_tables TO 'plus_browser'@'127.0.0.1';
+"@
+    return "BROWSER_DATABASE_URL=mysql://plus_browser:$password@127.0.0.1:3306/plus"
+}
+
+# Gives Plus Manager the database access, settings and service rights it needs. Returns $true when .env changed.
+function Set-ManagerAccess($Dir) {
+    $config = Get-Content "$Dir/.env" -Raw
+    if ($config -match '(?m)^HOTEL_DATABASE_URL=mysql://(manager_[A-Za-z0-9]+):') {
+        $null = Sql (Get-ManagerGrants "'$($Matches[1])'@'127.0.0.1'")
+    }
+    $added = @(Get-ManagerSettings | Where-Object { $config -notmatch "(?m)^$([regex]::Escape($_.Split('=')[0]))=" })
+    if ($config -notmatch '(?m)^BROWSER_DATABASE_URL=') { $added += New-ManagerBrowser }
+    if ($added.Count) { Write-Utf8 "$Dir/.env" ($config.TrimEnd() + "`n" + ($added -join "`n") + "`n") }
+    foreach ($name in (Get-ManagerServices).Keys) { Grant-ManagerServiceControl $name }
+    return $added.Count -gt 0
+}
+
 function Install-ManagerService($Url) {
     $dir = Join-Path $StateDir 'manager'
     $login = Join-Path $StateDir 'manager-login.txt'
@@ -4827,8 +4896,10 @@ function Install-ManagerService($Url) {
         if (-not $service) { Run sc.exe delete PlusManager }
         throw
     }
+    $changed = Set-ManagerAccess $dir
     Grant-ManagerAccess $dir
     Sync-ManagerR2
+    if ($changed -and $service.State -eq 'Running') { Stop-Manager $dir }
     Start-Manager $dir
 }
 
@@ -4889,17 +4960,12 @@ function Update-ManagerFiles($Current, $Latest) {
             Move-Item $item.FullName $target
         }
         New-Item -ItemType Directory -Force -Path "$dir/storage/app","$dir/storage/logs" | Out-Null
-        $config = Get-Content "$dir/.env" -Raw
-        $missing = @(Get-ManagerSettings | Where-Object { $config -notmatch "(?m)^$([regex]::Escape($_.Split('=')[0]))=" })
-        if ($missing.Count) { Write-Utf8 "$dir/.env" ($config.TrimEnd() + "`n" + ($missing -join "`n") + "`n") }
         Ok 'Kept your settings, accounts and uploads.'
         Say '      Updating the Manager database.'
         Push-Location $dir
         try { Run "$dir\plus-manager.exe" migrate --force }
         finally { Pop-Location }
-        if ($config -match '(?m)^HOTEL_DATABASE_URL=mysql://(manager_[A-Za-z0-9]+):') {
-            $null = Sql (Get-ManagerGrants "'$($Matches[1])'@'127.0.0.1'")
-        }
+        $null = Set-ManagerAccess $dir
         Write-Utf8 "$dir/.plusemu-installer" $Latest
         Grant-ManagerAccess $dir
         Ok 'Updated the Manager database and hotel access.'
@@ -4958,8 +5024,12 @@ function Invoke-UpdateManager {
         if (-not $latest) { throw 'Could not find the newest Plus Manager release. Check the internet connection and try again.' }
         $url = if ((Get-Content "$dir/.env" -Raw) -match '(?m)^APP_URL="?([^"\r\n]+)') { "$($Matches[1])/login" } else { 'http://127.0.0.1:8000/login' }
         if ($current -eq $latest) {
+            if ((Set-ManagerAccess $dir) -and (Get-CimInstance Win32_Service -Filter "Name='PlusManager'").State -eq 'Running') {
+                Stop-Manager $dir
+                Start-Manager $dir
+            }
             Say ''
-            Say "Plus Manager $current is already the newest version. Nothing was changed." 'Green'
+            Say "Plus Manager $current is already the newest version." 'Green'
             Say "  Sign in at $url"
             return
         }
