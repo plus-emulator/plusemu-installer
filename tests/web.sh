@@ -19,7 +19,7 @@ SSL_DIR=$TEST_DIR/ssl
 HOTEL_ROOT=$TEST_DIR/hotel
 SITE=$NGINX_DIR/sites-available/hotel.conf
 mkdir -p "$TEST_DIR/fakebin" "$FAKE_DIR" "$NGINX_DIR/conf.d" "$NGINX_DIR/sites-available" "$NGINX_DIR/sites-enabled"
-for program in systemctl ufw; do
+for program in systemctl ufw chown; do
     printf '#!/usr/bin/env bash\necho "%s $*" >> "$FAKE_DIR/calls"\n' "$program" > "$TEST_DIR/fakebin/$program"
 done
 printf '#!/usr/bin/env bash\necho "nginx $*" >> "$FAKE_DIR/calls"\nif [ "$1" = -v ]; then echo "nginx version: nginx/1.26.3" >&2; fi\nif [ "$1" = -t ] && [ -f "$FAKE_DIR/nginx-rejects" ]; then exit 1; fi\n' > "$TEST_DIR/fakebin/nginx"
@@ -106,5 +106,11 @@ for kind in rust first refused; do
     cmp "$SITE" "$TEST_DIR/site-before"
     rm -f "$FAKE_DIR/nginx-rejects"
 done
+
+# An update lets the web server save logos on a hotel whose installer made no logo folder.
+: > "$FAKE_DIR/calls"
+refresh_installed_hotel
+[ -d "$HOTEL_ROOT/cms/public/assets/images/generated-logos" ]
+grep -qxF "chown www-data:www-data $HOTEL_ROOT/cms/public/assets/images/generated-logos" "$FAKE_DIR/calls"
 
 printf 'Bash web server checks passed\n' >&4

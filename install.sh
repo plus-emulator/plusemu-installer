@@ -2646,6 +2646,11 @@ headless_cms() { # the headless settings and the housekeeping build; the caller 
 
 remove_website_builds() { rm -rf "$HOTEL_ROOT/cms/public/build" "$HOTEL_ROOT/cms/node_modules"; } # the PHP website themes, which a Rust hotel never shows
 
+website_logo_folder() { # the logo generator saves new logos here as the web server
+    local logos=$HOTEL_ROOT/cms/public/assets/images/generated-logos
+    mkdir -p "$logos" && chown www-data:www-data "$logos"
+}
+
 optimize_cms() { (cd "$HOTEL_ROOT/cms" && php artisan optimize && chown -R www-data:www-data storage bootstrap/cache); }
 
 install_cms() {
@@ -2721,6 +2726,7 @@ EOF
     php artisan optimize:clear
     php artisan optimize
     chown -R www-data:www-data storage bootstrap/cache
+    website_logo_folder
     chgrp www-data "$env"
     echo "* * * * * www-data cd $cms && php artisan schedule:run > /dev/null 2>&1" > "$CMS_CRON"
     if rust_on; then remove_website_builds; fi
@@ -5936,6 +5942,7 @@ refresh_installed_hotel() {
     if ! add_website_cache_rule; then
         say "      ${yellow}Could not add the website cache rules to $site. Nothing was changed there. See $LOG${reset}"
     fi
+    website_logo_folder
     if [ -f "$BACKUP_COMMAND" ]; then write_backup_command; fi
     if [ -f "$HEALTH_COMMAND" ]; then write_health_command; fi
 }

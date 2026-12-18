@@ -2260,6 +2260,12 @@ function Set-HotelPermissions {
         if (Test-Path $path) { Run icacls.exe $path /grant '*S-1-5-32-568:(OI)(CI)RX' '*S-1-5-17:(OI)(CI)RX' /Q }
     }
     Run icacls.exe (Join-Path (Join-Path $HotelRoot 'emulator') 'Config') /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F'
+    # The logo generator saves new logos there as the site.
+    $images = "$HotelRoot\cms\public\assets\images"
+    if (Test-Path $images) {
+        New-Item -ItemType Directory -Force -Path "$images\generated-logos" | Out-Null
+        Run icacls.exe "$images\generated-logos" /grant 'IIS AppPool\Hotel:(OI)(CI)M' /T /Q
+    }
 }
 
 # Windows Update policy: install every day at 05:00 and restart only when an update needs it.
