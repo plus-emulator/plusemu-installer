@@ -5138,6 +5138,8 @@ cloudflare_dns() {
     local names=("$DOMAIN" "www.$DOMAIN")
     if [ "$WS_HOST" != "$DOMAIN" ] && [ "$WS_HOST" != "www.$DOMAIN" ]; then names+=("$WS_HOST"); fi
     cloudflare_proxy_dns "${names[@]}" || return 1
+    # Plus Manager needs only Zone Read and DNS Edit, so a later failed step must not cost it this working token.
+    if [ "${INSTALL_MANAGER:-no}" = yes ]; then manager_token=$CLOUDFLARE_TOKEN; fi
     ok "DNS: ${names[*]} point to $SERVER_IP through Cloudflare (proxied)"
     if [ "${AIR_READY:-0}" = 1 ]; then cloudflare_game_dns || return 1; fi
 }
@@ -5413,9 +5415,8 @@ connect_cloudflare() {
         [ -n "$token" ] || break
         CLOUDFLARE_TOKEN=$token
         CLOUDFLARE_ERROR=
-        # Plus Manager needs only Zone Read and DNS Edit, so a later failed step must not cost it the token.
-        if [ "${INSTALL_MANAGER:-no}" = yes ]; then manager_token=$CLOUDFLARE_TOKEN; fi
         if cloudflare_setup; then
+            if [ "${INSTALL_MANAGER:-no}" = yes ]; then manager_token=$CLOUDFLARE_TOKEN; fi
             CLOUDFLARE_SETUP="done"
             save_state
             if [ "$use_r2" = yes ] && [ -n "$CF_ACCOUNT" ]; then
@@ -6418,7 +6419,7 @@ main() {
     if air_on; then check_air; fi
     if [ "$INSTALL_MANAGER" = yes ]; then
         install_manager optional
-        INSTALL_MANAGER=no
+        INSTALL_MANAGER=no manager_token=
         save_state
     fi
     finish

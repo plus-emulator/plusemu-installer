@@ -3491,6 +3491,8 @@ function Set-CloudflareDns {
             $null = Invoke-Cloudflare PATCH "/zones/$CloudflareZone/dns_records/$($a[0].id)" @{ content = $ServerIp; proxied = $true }
         }
     }
+    # Plus Manager needs only Zone Read and DNS Edit, so a later failed step must not cost it this working token.
+    $script:ManagerToken = $script:CloudflareToken
     Ok "DNS: $($names -join ' ') point to $ServerIp through Cloudflare (proxied)"
     if ($script:AirReady) { Set-CloudflareGameDns }
 }
@@ -3756,6 +3758,7 @@ function Connect-Cloudflare([switch]$OfferR2, $Token = (Read-SetupToken)) {
     Step 'Connecting your hotel to Cloudflare'
     $interactive = (Get-Setting 'PLUSEMU_YES' '0') -ne '1'
     $script:CloudflareError = ''
+    $script:ManagerToken = $null
     Open-SetupGuide
     Say '  To let the installer set up Cloudflare for you, follow the guide''s section "Connect Cloudflare automatically".'
     $useR2 = $OfferR2 -and $interactive -and (Confirm-R2Backup)
@@ -3789,7 +3792,10 @@ function Connect-Cloudflare([switch]$OfferR2, $Token = (Read-SetupToken)) {
             if ([Net.NetworkCredential]::new('', $retry).Password.Trim() -eq 'skip') { break }
             $token = $retry
         }
-    } finally { if (-not $state.Manager) { $script:CloudflareToken = $null } }
+    } finally {
+        $script:CloudflareToken = if ($state.Manager) { $script:ManagerToken } else { $null }
+        $script:ManagerToken = $null
+    }
     if ($useR2 -and -not (Test-Path (Join-Path $StateDir 'r2.conf'))) {
         Say '  Backups stay local. Run plusemu-update -SetupBackups to try again.' 'Yellow'
     }
