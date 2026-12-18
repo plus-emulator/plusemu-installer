@@ -3105,6 +3105,41 @@ add_client_fresh_rule() { # gives a site written by an older installer the rule 
     systemctl reload nginx
 }
 
+website_cache_locations() { # website_cache_locations <connection limit>: browser caching for the PHP website's own files
+    cat <<EOF
+    # Built website files get a new name when they change, so browsers keep them for a year.
+    location /build/ {
+        $1
+        expires 1y;
+        try_files \$uri /index.php?\$query_string;
+    }
+    # Website images and fonts. The website writes some, such as its logo, again under the same name.
+    location /assets/ {
+        $1
+        expires 1d;
+        try_files \$uri /index.php?\$query_string;
+    }
+EOF
+}
+
+add_website_cache_rule() { # gives the PHP website of a site from an older installer the rules above; skips a Rust website and a site changed by hand
+    local site=$NGINX_DIR/sites-available/hotel.conf previous login_limits housekeeping_limits conn_limit
+    [ -f "$site" ] || return 0
+    if grep -qxF -- '    location /build/ {' "$site" || grep -qxF -- "$RUST_WEBSITE_MARK" "$site"; then return 0; fi
+    # The switch to the Rust website replaces the PHP part from its housekeeping block on, so the rules must come after it.
+    grep -qxF -- '    location /housekeeping {' "$site" || return 0
+    [ "$(grep -cxF -- '    location / {' "$site")" = 1 ] || return 0
+    site_limits
+    if ! grep -qF -- 'limit_conn plusemu_conn' "$site"; then conn_limit=''; fi
+    previous=$(cat "$site")
+    BLOCK=$(website_cache_locations "$conn_limit") awk '$0 == "    location / {" { print ENVIRON["BLOCK"]; print "" } { print }' <<< "$previous" > "$site"
+    if ! nginx -t; then
+        printf '%s\n' "$previous" > "$site"
+        return 1
+    fi
+    systemctl reload nginx
+}
+
 avatar_locations() { # the nginx block that serves avatar images
     local limit='limit_req zone=plusemu_avatars burst=200 nodelay;'
     if is_local; then limit=''; fi
@@ -3472,6 +3507,8 @@ EOF
         $housekeeping_limits
         try_files \$uri \$uri/ /index.php?\$query_string;
     }
+
+$(website_cache_locations "$conn_limit")
 
     location / {
         $conn_limit
@@ -5895,6 +5932,9 @@ refresh_installed_hotel() {
         say "      ${yellow}Players get changed plugin and theme files only when their browser asks again. Add this line to the /client/ block:${reset}"
         say "      ${yellow}$CLIENT_FRESH_RULE${reset}"
         say "      ${yellow}Then reload nginx: sudo nginx -t && sudo systemctl reload nginx${reset}"
+    fi
+    if ! add_website_cache_rule; then
+        say "      ${yellow}Could not add the website cache rules to $site. Nothing was changed there. See $LOG${reset}"
     fi
     if [ -f "$BACKUP_COMMAND" ]; then write_backup_command; fi
     if [ -f "$HEALTH_COMMAND" ]; then write_health_command; fi
