@@ -118,6 +118,11 @@ try {
                 $record.content = $data.content; $record.proxied = $data.proxied
                 return Reply $record
             }
+            'DELETE /zones/zone1/dns_records/*' {
+                $id = ($path -split '/')[-1]
+                foreach ($record in @($Cf.Dns | Where-Object { $_.id -eq $id })) { $Cf.Dns.Remove($record) }
+                return Reply @{ id = $id }
+            }
             'POST /certificates' {
                 Assert ($data.requested_validity -eq 5475 -and $data.request_type -eq 'origin-rsa' -and $data.csr -eq 'CSR') "Unexpected certificate request: $Body"
                 $script:Issued = New-TestCertificate @($data.hostnames)
@@ -409,6 +414,27 @@ PATCH /zones/zone1/rulesets/rs-http_request_firewall_custom/rules/rule1
     Assert ((Get-Dns) -eq "A example.com 192.0.2.10 True`nCNAME www.example.com elsewhere.example.net False`nMX example.com mail.example.com ") "DNS: $(Get-Dns)"
     Assert-Output 'www.example.com has a CNAME record. Delete it in Cloudflare (DNS > Records)'
     Assert (-not ($Cf.Calls -contains 'POST /certificates')) 'Continued after a DNS failure'
+
+    # A registrar's parking CNAME, or one that points to the hotel's own domain, is replaced by the hotel's A record.
+    foreach ($target in 'parkingpage.namecheap.com', 'example.com') {
+        New-State
+        New-Cloudflare
+        [void]$Cf.Dns.Add([pscustomobject]@{ id = 'c1'; type = 'CNAME'; name = 'www.example.com'; content = $target; proxied = $true })
+        [void]$Cf.Dns.Add([pscustomobject]@{ id = 'm1'; type = 'MX'; name = 'example.com'; content = 'mail.example.com'; proxied = $null })
+        Invoke-Step -Environment @{ PLUSEMU_YES = '1'; PLUSEMU_CLOUDFLARE_TOKEN = $Token }
+        Assert ((Get-Dns) -eq "A example.com 192.0.2.10 True`nA www.example.com 192.0.2.10 True`nMX example.com mail.example.com ") "DNS: $(Get-Dns)"
+        Assert-Output "Replaced the CNAME record of www.example.com ($target) with an A record"
+        Assert ($state.CloudflareSetup -eq 'done') "The setup stopped at the CNAME to $target"
+    }
+
+    # A later step fails: Plus Manager still gets the token for its own DNS record.
+    New-State
+    New-Cloudflare
+    $state | Add-Member -NotePropertyName Manager -NotePropertyValue $true -Force
+    $Cf.Deny = 'PUT /zones/zone1/bot_management'
+    Invoke-Step -Environment @{ PLUSEMU_YES = '1'; PLUSEMU_CLOUDFLARE_TOKEN = $Token }
+    Assert ($script:CloudflareToken) 'Plus Manager lost the token after a failed step'
+    $script:CloudflareToken = $null
 
     # A separate game address gets its own record, certificate name check and firewall rule.
     New-Cloudflare

@@ -83,6 +83,10 @@ case "$method $path" in
         store dns.json 'map(if .id == $id then . + $change else . end)' --arg id "${path##*/}" --argjson change "$data"
         ok "$data"
         ;;
+    'DELETE /zones/zone1/dns_records/'*)
+        store dns.json 'map(select(.id != $id))' --arg id "${path##*/}"
+        ok "$(jq -nc --arg id "${path##*/}" '{id: $id}')"
+        ;;
     'POST /certificates')
         jq -r .csr <<< "$data" > "$FAKE_DIR/request.csr"
         names=$(jq -r '.hostnames | map("DNS:" + .) | join(",")' <<< "$data")
@@ -414,6 +418,27 @@ CNAME www.example.com elsewhere.example.net false
 MX example.com mail.example.com null" ]
 expect_terminal 'www.example.com has a CNAME record. Delete it in Cloudflare (DNS > Records)'
 if calls | grep -q '^POST /certificates'; then echo 'continued after a DNS failure'; exit 1; fi
+
+# A registrar's parking CNAME, or one that points to the hotel's own domain, is replaced by the hotel's A record.
+for target in parkingpage.namecheap.com example.com; do
+    fresh_cloudflare
+    jq -n --arg target "$target" '[{id: "c1", type: "CNAME", name: "www.example.com", content: $target, proxied: true},
+        {id: "m1", type: "MX", name: "example.com", content: "mail.example.com"}]' > "$FAKE_DIR/dns.json"
+    PLUSEMU_YES=1 PLUSEMU_CLOUDFLARE_TOKEN=$TOKEN run
+    [ "$(dns)" = "A example.com 192.0.2.10 true
+A www.example.com 192.0.2.10 true
+MX example.com mail.example.com null" ]
+    expect_terminal "Replaced the CNAME record of www.example.com ($target) with an A record"
+    [ "$(state CLOUDFLARE_SETUP)" = "done" ]
+done
+
+# A later step fails: Plus Manager still gets the token for its own DNS record.
+fresh_cloudflare
+echo 'PUT /zones/zone1/bot_management' > "$FAKE_DIR/deny"
+INSTALL_MANAGER=yes manager_token=
+PLUSEMU_YES=1 PLUSEMU_CLOUDFLARE_TOKEN=$TOKEN run
+[ "$manager_token" = "$TOKEN" ] || { echo 'Plus Manager lost the token after a failed step'; exit 1; }
+INSTALL_MANAGER=no manager_token=
 
 # A separate game address gets its own record, certificate name check and firewall rule.
 fresh_cloudflare
