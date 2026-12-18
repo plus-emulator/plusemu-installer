@@ -3110,7 +3110,7 @@ website_cache_locations() { # browser caching for the PHP website's own files
     # Built website files get a new name when they change, so browsers keep them for a year.
     location /build/ {
         expires 1y;
-        try_files $uri =404;
+        try_files $uri /index.php?$query_string;
     }
     # Website images and fonts.
     location /assets/ {
