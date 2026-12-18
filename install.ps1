@@ -3468,8 +3468,16 @@ function Set-CloudflareDns {
     $domain = $state.Domain
     $names = @($domain, "www.$domain")
     if ($WsHost -notin $names) { $names += $WsHost }
+    # Registrars point a new domain's www at their parking page. Cloudflare copies that record when it scans the domain.
+    $parking = @('parkingpage.namecheap.com', 'pixie.porkbun.com', 'uixie.porkbun.com', $domain)
     foreach ($name in $names) {
         $records = @((Invoke-Cloudflare GET "/zones/$CloudflareZone/dns_records?name=$name&per_page=100").result | Where-Object { $_ })
+        $replaced = $records | Where-Object { $_.type -eq 'CNAME' -and "$($_.content)".TrimEnd('.').ToLowerInvariant() -in $parking } | Select-Object -First 1
+        if ($replaced) {
+            $null = Invoke-Cloudflare DELETE "/zones/$CloudflareZone/dns_records/$($replaced.id)"
+            Ok "Replaced the CNAME record of $name ($($replaced.content)) with an A record"
+            $records = @($records | Where-Object { $_.id -ne $replaced.id })
+        }
         if ($records | Where-Object { $_.type -eq 'CNAME' }) { Stop-Cloudflare "$name has a CNAME record. Delete it in Cloudflare (DNS > Records) and run the installer again." }
         if ($records | Where-Object { $_.type -eq 'AAAA' }) {
             Say "      $name also has an AAAA (IPv6) record. If it does not point to this server, delete it in Cloudflare (DNS > Records)." 'Yellow'
@@ -3781,7 +3789,7 @@ function Connect-Cloudflare([switch]$OfferR2, $Token = (Read-SetupToken)) {
             if ([Net.NetworkCredential]::new('', $retry).Password.Trim() -eq 'skip') { break }
             $token = $retry
         }
-    } finally { if (-not $state.Manager -or $script:CloudflareError) { $script:CloudflareToken = $null } }
+    } finally { if (-not $state.Manager) { $script:CloudflareToken = $null } }
     if ($useR2 -and -not (Test-Path (Join-Path $StateDir 'r2.conf'))) {
         Say '  Backups stay local. Run plusemu-update -SetupBackups to try again.' 'Yellow'
     }

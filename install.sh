@@ -5142,8 +5142,11 @@ cloudflare_dns() {
     if [ "${AIR_READY:-0}" = 1 ]; then cloudflare_game_dns || return 1; fi
 }
 
+# Registrars point a new domain's www at their parking page. Cloudflare copies that record when it scans the domain.
+CLOUDFLARE_PARKING='["parkingpage.namecheap.com", "pixie.porkbun.com", "uixie.porkbun.com"]'
+
 cloudflare_proxy_dns() {
-    local host record
+    local host record records
     for host in "$@"; do
         cf_api GET "/zones/$CF_ZONE/dns_records?name=$host&per_page=100" || return 1
         if [ "$host" = "manager.$DOMAIN" ] && jq -e --arg ip "$SERVER_IP" '
@@ -5151,6 +5154,14 @@ cloudflare_proxy_dns() {
         ' <<< "$CF_BODY" > /dev/null; then
             cloudflare_fail "Another address already uses $host. Check its Cloudflare records before you retry."
             return 1
+        fi
+        record=$(jq -c --arg domain "$DOMAIN" '[.result[] | select(.type == "CNAME" and ((.content | ascii_downcase | rtrimstr(".")) as $target |
+            $target == $domain or any($parking[]; . == $target)))] | first // empty' --argjson parking "$CLOUDFLARE_PARKING" <<< "$CF_BODY")
+        if [ -n "$record" ]; then
+            records=$(jq -c --arg id "$(jq -r .id <<< "$record")" '.result |= map(select(.id != $id))' <<< "$CF_BODY")
+            cf_api DELETE "/zones/$CF_ZONE/dns_records/$(jq -r .id <<< "$record")" || return 1
+            ok "Replaced the CNAME record of $host ($(jq -r .content <<< "$record")) with an A record"
+            CF_BODY=$records
         fi
         if jq -e '.result | any(.type == "CNAME")' <<< "$CF_BODY" > /dev/null; then
             cloudflare_fail "$host has a CNAME record. Delete it in Cloudflare (DNS > Records) and run the installer again."
@@ -5402,8 +5413,9 @@ connect_cloudflare() {
         [ -n "$token" ] || break
         CLOUDFLARE_TOKEN=$token
         CLOUDFLARE_ERROR=
+        # Plus Manager needs only Zone Read and DNS Edit, so a later failed step must not cost it the token.
+        if [ "${INSTALL_MANAGER:-no}" = yes ]; then manager_token=$CLOUDFLARE_TOKEN; fi
         if cloudflare_setup; then
-            if [ "${INSTALL_MANAGER:-no}" = yes ]; then manager_token=$CLOUDFLARE_TOKEN; fi
             CLOUDFLARE_SETUP="done"
             save_state
             if [ "$use_r2" = yes ] && [ -n "$CF_ACCOUNT" ]; then
