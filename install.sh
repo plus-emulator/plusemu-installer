@@ -1499,7 +1499,7 @@ camera_service() { # install and start the installed emulator's camera service; 
     bearer=$(sed '1s/^\xEF\xBB\xBF//' "$HOTEL_ROOT/emulator/Config/config.json" | jq -r '.Camera.Bearer // ""') || return 1
     [ "${#bearer}" -ge 32 ] || return 1
     (cd "$app" && npm ci --omit=dev --no-audit --no-fund) || return 1
-    (cd "$app" && PLAYWRIGHT_BROWSERS_PATH=$CAMERA_BROWSERS npx playwright install --with-deps --only-shell chromium) || return 1
+    (cd "$app" && PLAYWRIGHT_BROWSERS_PATH=$CAMERA_BROWSERS npx playwright install --with-deps --only-shell chromium < /dev/null) || return 1
     chown -R plusemu:plusemu "$app" || return 1
     allow_chromium_sandbox
     # Some servers (containers, older kernels) cannot run Chromium's sandbox. The service only opens its own page.
