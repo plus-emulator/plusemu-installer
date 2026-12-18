@@ -58,6 +58,7 @@ try {
     $script:Written = @{}
     function Write-Utf8($Path, $Text) { $script:Written[$Path] = $Text }
     function Run { $script:Calls.Add("$args") }
+    $hotelPermissions = ${function:Set-HotelPermissions}
     function Set-HotelPermissions { }
     function cmd.exe { $script:Calls.Add("cmd.exe $args") }
     function Start-Website { }
@@ -92,10 +93,6 @@ try {
     Expect-Config 'Hotel/build>system.webServer/staticContent/clientCache|cacheControlCustom|public, immutable'
     Expect-Config 'Hotel/assets>system.webServer/staticContent/clientCache|cacheControlMaxAge|1.00:00:00'
     Assert (-not ($script:Config -match '^Hotel/assets>.*cacheControlCustom')) 'An empty custom cache header was set'
-    # The logo generator saves new logos there as the site.
-    $logos = Join-Path $HotelRoot 'cms\public\assets\images\generated-logos'
-    Assert (Test-Path $logos) 'The logo folder is missing'
-    Assert ($script:Calls -contains "icacls.exe $logos /grant IIS AppPool\Hotel:(OI)(CI)M /T /Q") "The site cannot write the logo folder: $($script:Calls -join '; ')"
     Expect-Config 'system.webServer/rewrite/allowedServerVariables|.|name=HTTP_X_REAL_IP'
     Expect-Config "$websocket/serverVariables|.|name=HTTP_X_REAL_IP;value={HTTP_CF_CONNECTING_IP}"
     Expect-Config "$websocket/conditions|.|input={HTTP_ORIGIN};pattern=^https://example\.com$"
@@ -153,6 +150,13 @@ try {
     $json = '{"Database":{"Migrations":{"Backup":false}}}' | ConvertFrom-Json
     Set-DumpCommand $json
     Assert (-not $json.Database.Migrations.Backup -and $json.Database.Migrations.DumpCommand) 'The other migration settings changed'
+    # Installs and updates let the site save the logo generator's logos.
+    Reset-Iis
+    New-Item -ItemType Directory -Force -Path "$HotelRoot\cms\public\assets\images" | Out-Null
+    & $hotelPermissions
+    $logos = "$HotelRoot\cms\public\assets\images\generated-logos"
+    Assert (Test-Path $logos) 'The logo folder is missing'
+    Assert ($script:Calls -contains "icacls.exe $logos /grant IIS AppPool\Hotel:(OI)(CI)M /T /Q") "The site cannot write the logo folder: $($script:Calls -join '; ')"
     Write-Host 'PowerShell web server checks passed'
 } finally {
     Remove-Item $testDir -Recurse -Force

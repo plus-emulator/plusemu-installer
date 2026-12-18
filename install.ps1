@@ -2126,13 +2126,11 @@ function Set-IisSite {
     if ($script:AirReady) { Set-AirWebsite }
     if (Test-RustBackend) { Set-RustIisRules }
 
-    # IIS needs to read the website, and write Atom's storage, cache and the logo generator's logos.
+    # IIS needs to read the website, and write Atom's storage and cache.
     # Well-known SIDs: IIS_IUSRS, IUSR, Administrators, SYSTEM (locale-independent).
     Run icacls.exe "$HotelRoot\cms" /grant '*S-1-5-32-568:(OI)(CI)RX' '*S-1-5-17:(OI)(CI)RX' /Q
     Set-HotelPermissions
-    $logos = Join-Path $HotelRoot 'cms\public\assets\images\generated-logos'
-    New-Item -ItemType Directory -Force -Path $logos | Out-Null
-    foreach ($dir in "$HotelRoot\cms\storage", "$HotelRoot\cms\bootstrap\cache", $logos) { Run icacls.exe $dir /grant "IIS AppPool\$($pool):(OI)(CI)M" /T /Q }
+    foreach ($dir in "$HotelRoot\cms\storage", "$HotelRoot\cms\bootstrap\cache") { Run icacls.exe $dir /grant "IIS AppPool\$($pool):(OI)(CI)M" /T /Q }
     Run icacls.exe "$HotelRoot\cms\.env" /inheritance:r /grant:r '*S-1-5-32-544:F' '*S-1-5-18:F' "IIS AppPool\$($pool):R"
     Set-IisLimits $site $isLocal
     Start-Website -Name $site -ErrorAction SilentlyContinue
@@ -2262,6 +2260,12 @@ function Set-HotelPermissions {
         if (Test-Path $path) { Run icacls.exe $path /grant '*S-1-5-32-568:(OI)(CI)RX' '*S-1-5-17:(OI)(CI)RX' /Q }
     }
     Run icacls.exe (Join-Path (Join-Path $HotelRoot 'emulator') 'Config') /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F'
+    # The logo generator saves new logos there as the site.
+    $images = "$HotelRoot\cms\public\assets\images"
+    if (Test-Path $images) {
+        New-Item -ItemType Directory -Force -Path "$images\generated-logos" | Out-Null
+        Run icacls.exe "$images\generated-logos" /grant 'IIS AppPool\Hotel:(OI)(CI)M' /T /Q
+    }
 }
 
 # Windows Update policy: install every day at 05:00 and restart only when an update needs it.
