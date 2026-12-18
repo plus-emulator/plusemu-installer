@@ -863,7 +863,7 @@ function Resolve-Backend($Saved = '') {
     if (-not $choice) {
         Write-Host '  Website: 1) PHP (Atom CMS)  2) Rust (Atom Nuxt and atom-rust, with their source code to change).'
         while (-not $choice) {
-            $answer = if ($env:PLUSEMU_YES -eq '1') { '1' } else { "$(Ask 'Website (1 or 2)' '2')".ToLowerInvariant() }
+            $answer = if ($env:PLUSEMU_YES -eq '1') { '2' } else { "$(Ask 'Website (1 or 2)' '2')".ToLowerInvariant() }
             if ($answer -in '1', 'php') { $choice = 'php' }
             elseif ($answer -in '2', 'rust') { $choice = 'rust' }
             else { Write-Host '  Type 1 or 2.' -ForegroundColor Yellow }

@@ -635,7 +635,7 @@ select_backend() { # select_backend [saved choice]: sets BACKEND to php or rust 
     if [ -z "$BACKEND" ] && [ "${ARCH:-x64}" = x64 ]; then
         say "  Website: 1) PHP (Atom CMS)  2) Rust (Atom Nuxt and atom-rust, with their source code to change)."
         while [ -z "$BACKEND" ]; do
-            if [ "${PLUSEMU_YES:-0}" = 1 ]; then choice=1; else ask choice "Website (1 or 2)" "2"; fi
+            if [ "${PLUSEMU_YES:-0}" = 1 ]; then choice=2; else ask choice "Website (1 or 2)" "2"; fi
             case $choice in
                 1 | php) BACKEND=php ;;
                 2 | rust) BACKEND=rust ;;
@@ -2761,7 +2761,7 @@ atom_rust_env() { # atom_rust_env <atom-rust dir>: its .env, from the release's 
     site=$(site_url)
     if is_local; then https=false; fi
     [ -f "$env" ] || cp "$dir/.env.example" "$env"
-    # Sessions live in files: atom-rust's database sessions do not fit the tables it shares with Atom CMS.
+    # Sessions and the cache live in Redis: atom-rust's database sessions do not fit the tables it shares with Atom CMS.
     while IFS= read -r line; do set_env "$env" "${line%%=*}" "${line#*=}"; done <<EOF
 APP_NAME=$HOTEL_NAME
 APP_ENV=production
@@ -2773,8 +2773,11 @@ DATABASE_URL=mariadb://hotel:$(jq -rn --arg password "$DB_PASSWORD" '$password |
 DB_CONNECTION=mariadb
 SERVER_HOST=127.0.0.1
 SERVER_PORT=8100
-SESSION_DRIVER=file
-CACHE_STORE=memory
+SESSION_DRIVER=redis
+CACHE_STORE=redis
+REDIS_URL=redis://127.0.0.1:6379
+REDIS_DB=0
+REDIS_CACHE_DB=1
 SESSION_SECURE_COOKIE=$https
 TRUSTED_PROXIES=127.0.0.1
 ATOM_FRONTEND_URL=$site
@@ -2806,8 +2809,17 @@ install_atom_rust() { # install_atom_rust [unpacked release]: the release in pla
         rm -rf "$dir"
         mv "$new" "$dir"
     fi
+    install_redis
     atom_rust_env "$dir"
     runuser -u www-data -- env -C "$dir" ./atom-rust migrate --force < /dev/null
+}
+
+install_redis() { # Redis keeps the Rust website's sessions and cache; Debian and Ubuntu serve it on 127.0.0.1 only
+    if ! command -v redis-server > /dev/null; then
+        DEBIAN_FRONTEND=noninteractive apt-get install -y redis-server < /dev/null \
+            || { apt-get update < /dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -y redis-server < /dev/null; }
+    fi
+    systemctl enable --now redis-server
 }
 
 install_atom_nuxt() { # install_atom_nuxt <unpacked release>
@@ -2831,8 +2843,8 @@ start_atom_services() { # the atom-rust and atom-nuxt services, started and answ
     cat > "$UNIT_DIR/atom-rust.service" <<EOF
 [Unit]
 Description=atom-rust (the website API)
-After=network-online.target mariadb.service
-Wants=network-online.target
+After=network-online.target mariadb.service redis-server.service
+Wants=network-online.target redis-server.service
 
 [Service]
 User=www-data
@@ -4821,6 +4833,7 @@ HEALTH_CHECKS=(
     "air_port|The AIR client game port ($AIR_PORT)|sudo journalctl -u plusemu -n 100|air"
     "atom_rust|The website API (atom-rust, port 8100)|sudo journalctl -u atom-rust -n 100|rust"
     "atom_nuxt|The website pages (atom-nuxt, port 3100)|sudo journalctl -u atom-nuxt -n 100|rust"
+    "redis|The website sessions and cache (Redis, port 6379)|sudo journalctl -u redis-server -n 100|redis"
 )
 
 port_answers() { # port_answers <port>: a program on this server accepts connections on that port
@@ -4922,6 +4935,7 @@ health_air_gamedata() {
 health_air_port() { port_answers 30000 || { echo "Nothing answers on port 30000."; return 1; }; }
 health_atom_rust() { { systemctl is-active --quiet atom-rust && port_answers 8100; } || { echo "The atom-rust service does not answer on port 8100."; return 1; }; }
 health_atom_nuxt() { { systemctl is-active --quiet atom-nuxt && port_answers 3100; } || { echo "The atom-nuxt service does not answer on port 3100."; return 1; }; }
+health_redis() { { systemctl is-active --quiet redis-server && port_answers 6379; } || { echo "The redis-server service does not answer on port 6379."; return 1; }; }
 
 json_string() { # json_string <text>: the text as a JSON string
     local text
@@ -4969,6 +4983,7 @@ health_check() {
         if [ "$scope" = server ] && is_local; then continue; fi
         if [ "$scope" = air ] && [ "$AIR" != yes ]; then continue; fi
         if [ "$scope" = rust ] && [ "$BACKEND" != rust ]; then continue; fi
+        if [ "$scope" = redis ] && { [ "$BACKEND" != rust ] || ! grep -qx 'SESSION_DRIVER="redis"' "$HOTEL_ROOT/atom-rust/.env" 2> /dev/null; }; then continue; fi
         count=$((count + 1))
         if reason=$("health_$name" 2>&1); then
             if [ -n "${was[$name]:-}" ]; then changes+="✅ $label works again."$'\n' short+="✅ $label works again."$'\n'; fi
@@ -5498,7 +5513,7 @@ html_escape() { local text=${1//&/&amp;}; text=${text//</&lt;}; text=${text//>/&
 start_all_command() { # the command that starts every service of the hotel by hand
     local services="mariadb nginx php$PHP-fpm plusemu"
     if [ -f "$UNIT_DIR/plusemu-camera.service" ]; then services+=" plusemu-camera"; fi
-    if rust_on; then services+=" atom-rust atom-nuxt"; fi
+    if rust_on; then services+=" redis-server atom-rust atom-nuxt"; fi
     if [ -f "$UNIT_DIR/plus-manager.service" ] || [ "${INSTALL_MANAGER:-no}" = yes ]; then services+=" plus-manager"; fi
     printf 'sudo systemctl start %s' "$services"
 }

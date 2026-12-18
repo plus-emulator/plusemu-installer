@@ -46,7 +46,7 @@ mkdir -p "$TEST_DIR/etc" "$TEST_DIR/fakebin" "$TEST_DIR/cron.d" "$UNIT_DIR" "$NG
 # Every program that could change this PC only records its call.
 preflight() { ARCH=x64; }
 load_installer_files() { TEMPLATES=$ROOT/templates; }
-for program in chown chgrp composer npm php ufw; do
+for program in chown chgrp composer npm php ufw apt-get; do
     eval "$program() { printf '%s %s\n' $program \"\$*\" >> \"\$CALLS\"; }"
 done
 systemctl() { printf 'systemctl %s\n' "$*" >> "$CALLS"; }
@@ -156,7 +156,7 @@ fails_update() {
 
 server_answers() { export PLUSEMU_DOMAIN=example.com PLUSEMU_WS_URL=wss://example.com/ws PLUSEMU_HOTEL_NAME=Example PLUSEMU_ADMIN_USER=admin PLUSEMU_ADMIN_EMAIL=admin@example.com PLUSEMU_YES=1; }
 (server_answers; ask_questions)
-[ "$(state BACKEND)" = php ]
+[ "$(state BACKEND)" = rust ]
 rm "$STATE_FILE"
 : > "$TEST_DIR/terminal"
 (server_answers; PLUSEMU_BACKEND=rust ask_questions)
@@ -190,7 +190,7 @@ rm "$STATE_FILE"
 : > "$TEST_DIR/terminal"
 (server_answers; ARCH=arm64 PLUSEMU_BACKEND=rust fails ask_questions)
 expect_no_terminal 'Website themes'
-# A new install asks which website to use when no option chose it. Without an answer it is PHP.
+# A new install asks which website to use when no option chose it. Without an answer it is Rust, and PHP on arm64.
 answer=$TEST_DIR/answer
 chosen() { (TTY=$answer; select_backend "$@" > /dev/null; printf '%s' "$BACKEND"); }
 printf '2\n' > "$answer"
@@ -202,7 +202,8 @@ printf '1\n' > "$answer"
 [ "$(chosen)" = php ]
 : > "$answer"
 [ "$(chosen)" = rust ]
-[ "$(PLUSEMU_YES=1 chosen)" = php ]
+[ "$(PLUSEMU_YES=1 chosen)" = rust ]
+[ "$(ARCH=arm64 PLUSEMU_YES=1 chosen)" = php ]
 # The options still choose without a question.
 printf '2\n' > "$answer"
 : > "$TEST_DIR/terminal"
@@ -238,8 +239,11 @@ expect_env "$env" 'DATABASE_URL="mariadb://hotel:p%40ss%2Fw%3Ard%25@127.0.0.1:33
 expect_env "$env" 'DB_CONNECTION="mariadb"'
 expect_env "$env" 'SERVER_HOST="127.0.0.1"'
 expect_env "$env" 'SERVER_PORT="8100"'
-expect_env "$env" 'SESSION_DRIVER="file"'
-expect_env "$env" 'CACHE_STORE="memory"'
+expect_env "$env" 'SESSION_DRIVER="redis"'
+expect_env "$env" 'CACHE_STORE="redis"'
+expect_env "$env" 'REDIS_URL="redis://127.0.0.1:6379"'
+expect_env "$env" 'REDIS_DB="0"'
+expect_env "$env" 'REDIS_CACHE_DB="1"'
 expect_env "$env" 'SESSION_SECURE_COOKIE="true"'
 expect_env "$env" 'TRUSTED_PROXIES="127.0.0.1"'
 expect_env "$env" 'ATOM_FRONTEND_URL="https://example.com"'
@@ -413,6 +417,7 @@ grep -qx "ExecStart=$HOTEL_ROOT/atom-rust/atom-rust" "$rust_unit"
 grep -qx "WorkingDirectory=$HOTEL_ROOT/atom-rust" "$rust_unit"
 grep -qx 'User=www-data' "$rust_unit" && grep -qx 'Restart=always' "$rust_unit"
 grep -q '^After=.*mariadb.service' "$rust_unit"
+grep -q '^After=.*redis-server.service' "$rust_unit" && grep -q '^Wants=.*redis-server.service' "$rust_unit"
 grep -qx "ExecStart=$(command -v node) .output/server/index.mjs" "$nuxt_unit"
 grep -qx "WorkingDirectory=$HOTEL_ROOT/atom-nuxt" "$nuxt_unit"
 grep -qx 'User=www-data' "$nuxt_unit" && grep -qx 'Restart=always' "$nuxt_unit"
@@ -429,7 +434,10 @@ BACKEND=rust HOTEL_THEME=official ATOM_RUST='' ATOM_NUXT='' EMULATOR_VERSION=v1 
 : > "$TEST_DIR/terminal"
 SUDO_USER=owner install_rust_website
 [ -x "$HOTEL_ROOT/atom-rust/atom-rust" ] && [ -f "$HOTEL_ROOT/atom-rust/public/install/index.html" ]
-expect_env "$HOTEL_ROOT/atom-rust/.env" 'SESSION_DRIVER="file"'
+expect_env "$HOTEL_ROOT/atom-rust/.env" 'SESSION_DRIVER="redis"'
+# Redis keeps the website's sessions and cache.
+expect_call 'apt-get install -y redis-server'
+expect_call 'systemctl enable --now redis-server'
 [ "$(cat "$HOTEL_ROOT/atom-nuxt/.output/server/index.mjs")" = 'nuxt v1.0.0 official' ]
 grep -qx "ATOM_RUST='v1.0.0'" "$VERSIONS_FILE" && grep -qx "ATOM_NUXT='v1.0.0'" "$VERSIONS_FILE"
 expect_call "runuser -u www-data -- env -C $HOTEL_ROOT/atom-rust ./atom-rust migrate --force"
@@ -470,7 +478,7 @@ CLOUDFLARE_SETUP='' ADMIN_PASSWORD='InitialAlpha123!' GUIDE_MODE=simple
 render_guide
 guide=$HOTEL_ROOT/setup-guide/index.html
 if grep -F '{{' "$guide"; then echo 'the guide has an empty placeholder'; exit 1; fi
-grep -qF "sudo systemctl start mariadb nginx php$PHP-fpm plusemu atom-rust atom-nuxt" "$guide"
+grep -qF "sudo systemctl start mariadb nginx php$PHP-fpm plusemu redis-server atom-rust atom-nuxt" "$guide"
 (
     LOCAL=yes
     render_guide
@@ -498,14 +506,23 @@ expect_terminal 'atom-rust atom-nuxt'
     health_check > /dev/null
     expect_call 'health_atom_rust'
     expect_call 'health_atom_nuxt'
+    expect_call 'health_redis'
+    # A Rust website from an older installer keeps its sessions in files and has no Redis to check.
+    sed -i 's/^SESSION_DRIVER=.*/SESSION_DRIVER="file"/' "$HOTEL_ROOT/atom-rust/.env"
+    : > "$CALLS"
+    health_check > /dev/null
+    expect_call 'health_atom_rust'
+    expect_no_call 'health_redis'
+    sed -i 's/^SESSION_DRIVER=.*/SESSION_DRIVER="redis"/' "$HOTEL_ROOT/atom-rust/.env"
     printf "BACKEND='php'\nLOCAL='no'\n" > "$TEST_DIR/health.env"
     : > "$CALLS"
     health_check > /dev/null
     expect_no_call 'health_atom_'
 )
-systemctl() { printf 'systemctl %s\n' "$*" >> "$CALLS"; [ "$*" != 'is-active --quiet atom-nuxt' ]; }
+systemctl() { printf 'systemctl %s\n' "$*" >> "$CALLS"; [ "$*" != 'is-active --quiet atom-nuxt' ] && [ "$*" != 'is-active --quiet redis-server' ]; }
 health_atom_rust
 fails health_atom_nuxt
+fails health_redis
 systemctl() { printf 'systemctl %s\n' "$*" >> "$CALLS"; }
 
 # The nightly backup holds atom-rust's settings.
@@ -709,7 +726,7 @@ rm "$STATE_FILE"
 grep -qx 'finish 13' "$TEST_DIR/steps"
 rm "$STATE_FILE"
 : > "$TEST_DIR/steps"
-(server_answers; main)
+(server_answers; PLUSEMU_BACKEND=php main)
 if grep -qx install_rust_website "$TEST_DIR/steps"; then echo 'a PHP hotel got the Rust website'; exit 1; fi
 grep -qx 'finish 12' "$TEST_DIR/steps"
 
