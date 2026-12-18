@@ -20,6 +20,8 @@ mkdir -p "$TEST_DIR/fakebin" "$HOTEL_ROOT/emulator/Config" "$HOTEL_ROOT/emulator
 for program in npm npx systemctl apparmor_parser nginx; do
     printf '#!/usr/bin/env bash\necho "%s $*" >> "%s/calls"\n' "$program" "$TEST_DIR" > "$TEST_DIR/fakebin/$program"
 done
+# Under `sudo ... | tee`, a child that reads the terminal is stopped for good, so npx must not get the terminal.
+printf '#!/usr/bin/env bash\necho "npx $* stdin=$(readlink /proc/self/fd/0)" >> "%s/calls"\n' "$TEST_DIR" > "$TEST_DIR/fakebin/npx"
 chmod +x "$TEST_DIR/fakebin/"*
 export PATH=$TEST_DIR/fakebin:$PATH
 SANDBOX=works
@@ -58,7 +60,8 @@ grep -q 'Skipped: this PlusEMU release has no camera service yet' "$TEST_DIR/ter
 # The service reads the installer's hotel files and the installed client, with the emulator's password.
 : > "$TEST_DIR/terminal"
 touch "$HOTEL_ROOT/emulator/CameraRenderer/server.mjs"
-install_camera
+: > "$TEST_DIR/stdin"
+install_camera < "$TEST_DIR/stdin"
 grep -q 'Players can take photos (service plusemu-camera)' "$TEST_DIR/terminal"
 [ "$(env_value CAMERA_RENDERER_SECRET)" = "$bearer" ]
 [ "$(env_value CAMERA_ASSET_LAYOUT)" = hotel-files ]
@@ -73,7 +76,7 @@ grep -qx "WorkingDirectory=$HOTEL_ROOT/emulator/CameraRenderer" "$TEST_DIR/unit"
 grep -qx "EnvironmentFile=$CAMERA_ENV" "$TEST_DIR/unit"
 grep -qx 'User=plusemu' "$TEST_DIR/unit"
 grep -q 'npm ci --omit=dev' "$TEST_DIR/calls"
-grep -q 'npx playwright install --with-deps --only-shell chromium' "$TEST_DIR/calls"
+grep -q 'npx playwright install --with-deps --only-shell chromium stdin=/dev/null' "$TEST_DIR/calls"
 grep -q 'systemctl restart plusemu-camera' "$TEST_DIR/calls"
 
 # Where Chromium cannot use its sandbox, the service runs without it.
