@@ -416,7 +416,7 @@ PATCH /zones/zone1/rulesets/rs-http_request_firewall_custom/rules/rule1
     Assert (-not ($Cf.Calls -contains 'POST /certificates')) 'Continued after a DNS failure'
 
     # A registrar's parking CNAME, or one that points to the hotel's own domain, is replaced by the hotel's A record.
-    foreach ($target in 'parkingpage.namecheap.com', 'example.com') {
+    foreach ($target in 'parkingpage.namecheap.com', 'uixie.porkbun.com.', 'Example.COM.') {
         New-State
         New-Cloudflare
         [void]$Cf.Dns.Add([pscustomobject]@{ id = 'c1'; type = 'CNAME'; name = 'www.example.com'; content = $target; proxied = $true })
@@ -435,6 +435,13 @@ PATCH /zones/zone1/rulesets/rs-http_request_firewall_custom/rules/rule1
     Invoke-Step -Environment @{ PLUSEMU_YES = '1'; PLUSEMU_CLOUDFLARE_TOKEN = $Token }
     Assert ($script:CloudflareToken) 'Plus Manager lost the token after a failed step'
     $script:CloudflareToken = $null
+
+    # A rejected token is not kept, so the Manager step still asks for one.
+    New-State
+    New-Cloudflare
+    $state | Add-Member -NotePropertyName Manager -NotePropertyValue $true -Force
+    Invoke-Step -Environment @{ PLUSEMU_YES = '1'; PLUSEMU_CLOUDFLARE_TOKEN = 'wrong-token-0000' }
+    Assert (-not $script:CloudflareToken) 'Plus Manager kept a rejected token'
 
     # A separate game address gets its own record, certificate name check and firewall rule.
     New-Cloudflare

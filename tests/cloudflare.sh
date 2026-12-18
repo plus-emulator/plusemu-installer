@@ -420,7 +420,7 @@ expect_terminal 'www.example.com has a CNAME record. Delete it in Cloudflare (DN
 if calls | grep -q '^POST /certificates'; then echo 'continued after a DNS failure'; exit 1; fi
 
 # A registrar's parking CNAME, or one that points to the hotel's own domain, is replaced by the hotel's A record.
-for target in parkingpage.namecheap.com example.com; do
+for target in parkingpage.namecheap.com uixie.porkbun.com. Example.COM.; do
     fresh_cloudflare
     jq -n --arg target "$target" '[{id: "c1", type: "CNAME", name: "www.example.com", content: $target, proxied: true},
         {id: "m1", type: "MX", name: "example.com", content: "mail.example.com"}]' > "$FAKE_DIR/dns.json"
@@ -438,7 +438,24 @@ echo 'PUT /zones/zone1/bot_management' > "$FAKE_DIR/deny"
 INSTALL_MANAGER=yes manager_token=
 PLUSEMU_YES=1 PLUSEMU_CLOUDFLARE_TOKEN=$TOKEN run
 [ "$manager_token" = "$TOKEN" ] || { echo 'Plus Manager lost the token after a failed step'; exit 1; }
+
+# A rejected token is not kept, so the Manager step still asks for one.
+fresh_cloudflare
+manager_token=
+PLUSEMU_YES=1 PLUSEMU_CLOUDFLARE_TOKEN=wrong-token-0000 run
+[ -z "$manager_token" ] || { echo 'Plus Manager kept a rejected token'; exit 1; }
+
+# Without Plus Manager the token is not kept at all.
+fresh_cloudflare
 INSTALL_MANAGER=no manager_token=
+PLUSEMU_YES=1 PLUSEMU_CLOUDFLARE_TOKEN=$TOKEN run
+[ -z "$manager_token" ] || { echo 'the token was kept without Plus Manager'; exit 1; }
+
+# The Manager address never loses a CNAME, not even one to a parking page.
+fresh_cloudflare
+echo '[{"id": "c1", "type": "CNAME", "name": "manager.example.com", "content": "parkingpage.namecheap.com", "proxied": true}]' > "$FAKE_DIR/dns.json"
+if (CF_ZONE=zone1 CLOUDFLARE_TOKEN=$TOKEN; cloudflare_proxy_dns manager.example.com); then echo 'the Manager CNAME was replaced'; exit 1; fi
+[ "$(dns)" = 'CNAME manager.example.com parkingpage.namecheap.com true' ]
 
 # A separate game address gets its own record, certificate name check and firewall rule.
 fresh_cloudflare
