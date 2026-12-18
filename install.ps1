@@ -2031,12 +2031,13 @@ function Set-IisSite {
     if (-not (Get-WebConfiguration -PSPath $apphost -Location $site -Filter "system.webServer/defaultDocument/files/add[@value='index.php']")) {
         Add-WebConfigurationProperty -PSPath $apphost -Location $site -Filter 'system.webServer/defaultDocument/files' -Name '.' -Value @{ value = 'index.php' } -AtIndex 0
     }
-    # Built website files get a new name when they change, so browsers keep them for a year. Images and fonts for a week.
+    # Built website files get a new name when they change, so browsers keep them for a year. Images and fonts for a day,
+    # because the website writes some, such as its logo, again under the same name.
     $cache = 'system.webServer/staticContent/clientCache'
-    foreach ($folder in @(@('build', '365.00:00:00', 'public, immutable'), @('assets', '7.00:00:00', ''))) {
+    foreach ($folder in @(@('build', '365.00:00:00', 'public, immutable'), @('assets', '1.00:00:00', ''))) {
         Set-WebConfigurationProperty -PSPath $apphost -Location "$site/$($folder[0])" -Filter $cache -Name 'cacheControlMode' -Value 'UseMaxAge'
         Set-WebConfigurationProperty -PSPath $apphost -Location "$site/$($folder[0])" -Filter $cache -Name 'cacheControlMaxAge' -Value $folder[1]
-        Set-WebConfigurationProperty -PSPath $apphost -Location "$site/$($folder[0])" -Filter $cache -Name 'cacheControlCustom' -Value $folder[2]
+        if ($folder[2]) { Set-WebConfigurationProperty -PSPath $apphost -Location "$site/$($folder[0])" -Filter $cache -Name 'cacheControlCustom' -Value $folder[2] }
     }
     if ($isLocal) {
         # Only this PC: browsers try ::1 for localhost before 127.0.0.1.

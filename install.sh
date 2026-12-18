@@ -3105,28 +3105,34 @@ add_client_fresh_rule() { # gives a site written by an older installer the rule 
     systemctl reload nginx
 }
 
-website_cache_locations() { # browser caching for the PHP website's own files
-    cat <<'EOF'
+website_cache_locations() { # website_cache_locations <connection limit>: browser caching for the PHP website's own files
+    cat <<EOF
     # Built website files get a new name when they change, so browsers keep them for a year.
     location /build/ {
+        $1
         expires 1y;
-        try_files $uri /index.php?$query_string;
+        try_files \$uri /index.php?\$query_string;
     }
-    # Website images and fonts.
+    # Website images and fonts. The website writes some, such as its logo, again under the same name.
     location /assets/ {
-        expires 7d;
-        try_files $uri /index.php?$query_string;
+        $1
+        expires 1d;
+        try_files \$uri /index.php?\$query_string;
     }
 EOF
 }
 
 add_website_cache_rule() { # gives the PHP website of a site from an older installer the rules above; skips a Rust website and a site changed by hand
-    local site=$NGINX_DIR/sites-available/hotel.conf previous
+    local site=$NGINX_DIR/sites-available/hotel.conf previous login_limits housekeeping_limits conn_limit
     [ -f "$site" ] || return 0
     if grep -qxF -- '    location /build/ {' "$site" || grep -qxF -- "$RUST_WEBSITE_MARK" "$site"; then return 0; fi
+    # The switch to the Rust website replaces the PHP part from its housekeeping block on, so the rules must come after it.
+    grep -qxF -- '    location /housekeeping {' "$site" || return 0
     [ "$(grep -cxF -- '    location / {' "$site")" = 1 ] || return 0
+    site_limits
+    if ! grep -qF -- 'limit_conn plusemu_conn' "$site"; then conn_limit=''; fi
     previous=$(cat "$site")
-    BLOCK=$(website_cache_locations) awk '$0 == "    location / {" { print ENVIRON["BLOCK"]; print "" } { print }' <<< "$previous" > "$site"
+    BLOCK=$(website_cache_locations "$conn_limit") awk '$0 == "    location / {" { print ENVIRON["BLOCK"]; print "" } { print }' <<< "$previous" > "$site"
     if ! nginx -t; then
         printf '%s\n' "$previous" > "$site"
         return 1
@@ -3502,7 +3508,7 @@ EOF
         try_files \$uri \$uri/ /index.php?\$query_string;
     }
 
-$(website_cache_locations)
+$(website_cache_locations "$conn_limit")
 
     location / {
         $conn_limit
