@@ -58,6 +58,9 @@ expect_site '        location ~ ^/client/(index\.html|configuration/|plugins/|th
 expect_site '    location /avatars/ {'
 expect_site '        try_files $uri @avatar;'
 expect_site '    location @avatar_missing {'
+# Built website files never change under the same name, so browsers keep them for a year; images and fonts for a week.
+grep -A2 -xF '    location /build/ {' "$SITE" | grep -qxF '        expires 1y;'
+grep -A2 -xF '    location /assets/ {' "$SITE" | grep -qxF '        expires 7d;'
 grep -q 'zone=plusemu_avatars' "$NGINX_DIR/conf.d/plusemu-limits.conf"
 [ -L "$NGINX_DIR/sites-enabled/hotel.conf" ]
 grep -qx 'configure_firewall' "$FAKE_DIR/calls"
@@ -69,5 +72,21 @@ run_web
 expect_site '    server_name ws.example.com;'
 expect_game '        proxy_set_header X-Real-IP $remote_addr;' /game
 expect_game '        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;' /game
+
+# An update gives the PHP website of an older site these rules once, and leaves a Rust website alone.
+php_site() { printf '%s\n' 'server {' '    location /housekeeping {' '    }' '' '    location / {' '        try_files $uri $uri/ /index.php?$query_string;' '    }' '}' > "$SITE"; }
+php_site
+add_website_cache_rule
+grep -A2 -xF '    location /build/ {' "$SITE" | grep -qxF '        expires 1y;'
+grep -A2 -xF '    location /assets/ {' "$SITE" | grep -qxF '        expires 7d;'
+[ "$(sed -n '/location \/assets\//,$p' "$SITE" | grep -cxF '    location / {')" = 1 ]
+grep -qx 'systemctl reload nginx' "$FAKE_DIR/calls"
+add_website_cache_rule
+[ "$(grep -cxF '    location /build/ {' "$SITE")" = 1 ]
+php_site
+printf '%s\n' "$RUST_WEBSITE_MARK" >> "$SITE"
+cp "$SITE" "$TEST_DIR/site-before"
+add_website_cache_rule
+cmp "$SITE" "$TEST_DIR/site-before"
 
 printf 'Bash web server checks passed\n' >&4
