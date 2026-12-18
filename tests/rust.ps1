@@ -240,7 +240,9 @@ try {
 
     # The switch.
     $script:Calls.Clear()
+    function Update-ManagerServices { $script:Calls.Add('Update-ManagerServices') }
     Invoke-Update -Yes -Rust *> $null
+    Assert ($script:Calls -contains 'Update-ManagerServices') 'Plus Manager did not get the Rust website services'
     $saved = Get-Content $StateFile -Raw | ConvertFrom-Json
     Assert ($saved.Backend -eq 'rust') 'The switch did not save the Rust website'
     $versions = Get-Content $VersionsFile -Raw | ConvertFrom-Json
