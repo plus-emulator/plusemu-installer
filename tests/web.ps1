@@ -87,10 +87,11 @@ try {
     # Atom Nuxt and atom-rust answer only for the hotel's own host name.
     Expect-Config 'system.webServer/proxy|preserveHostHeader|True'
     Set-IisSite *> $null
-    # Built website files never change under the same name, so browsers keep them for a year; images and fonts for a week.
+    # Built website files never change under the same name, so browsers keep them for a year; images and fonts for a day.
     Expect-Config 'Hotel/build>system.webServer/staticContent/clientCache|cacheControlMaxAge|365.00:00:00'
     Expect-Config 'Hotel/build>system.webServer/staticContent/clientCache|cacheControlCustom|public, immutable'
-    Expect-Config 'Hotel/assets>system.webServer/staticContent/clientCache|cacheControlMaxAge|7.00:00:00'
+    Expect-Config 'Hotel/assets>system.webServer/staticContent/clientCache|cacheControlMaxAge|1.00:00:00'
+    Assert (-not ($script:Config -match '^Hotel/assets>.*cacheControlCustom')) 'An empty custom cache header was set'
     Expect-Config 'system.webServer/rewrite/allowedServerVariables|.|name=HTTP_X_REAL_IP'
     Expect-Config "$websocket/serverVariables|.|name=HTTP_X_REAL_IP;value={HTTP_CF_CONNECTING_IP}"
     Expect-Config "$websocket/conditions|.|input={HTTP_ORIGIN};pattern=^https://example\.com$"
