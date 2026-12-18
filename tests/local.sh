@@ -228,6 +228,9 @@ grep -qx 'SESSION_SECURE_COOKIE="false"' "$env"
 grep -qF "'http://localhost/client'" "$FAKE_DIR/sql"
 grep -qF "'http://localhost/hotel-files/c_images/album1584'" "$FAKE_DIR/sql"
 only_localhost "$env" "$FAKE_DIR/sql"
+# The logo generator saves new logos there as the web server.
+[ -d "$HOTEL_ROOT/cms/public/assets/images/generated-logos" ]
+expect_call "chown www-data:www-data $HOTEL_ROOT/cms/public/assets/images/generated-logos"
 
 # nginx answers only on this PC, without HTTPS, HSTS, Cloudflare or per-visitor limits.
 GUIDE_TOKEN=guidetoken12

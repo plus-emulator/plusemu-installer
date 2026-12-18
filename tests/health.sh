@@ -392,6 +392,7 @@ rm "$FAKE_DIR/discord-status"
 
 add_client_fresh_rule() { :; }
 write_backup_command() { :; }
+website_logo_folder() { :; }
 echo '# old check' > "$HEALTH_COMMAND"
 refresh_installed_hotel
 touch "$FAKE_DIR/down/plus-manager"
