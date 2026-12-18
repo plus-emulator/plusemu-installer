@@ -7,6 +7,8 @@ TEST_DIR=$(mktemp -d)
 trap 'code=$?; if ((code)); then cat "$TEST_DIR/log" "$TEST_DIR/terminal" "$TEST_DIR/health.log" >&4 2> /dev/null; fi; rm -rf "$TEST_DIR"' EXIT
 trap 'printf "Failed at line %s\n" "$LINENO" >&2' ERR
 source <(sed '/^main "\$@"$/d' "$ROOT/install.sh")
+# These checks use the PHP website; tests/rust.sh checks the Rust one.
+export PLUSEMU_BACKEND=php
 exec 4>&1
 exec 3> "$TEST_DIR/terminal"
 exec > "$TEST_DIR/log" 2>&1

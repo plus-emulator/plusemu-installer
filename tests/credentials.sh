@@ -7,6 +7,8 @@ trap 'code=$?; if ((code)); then cat "$TEST_DIR/log" >&4; fi; rm -rf "$TEST_DIR"
 trap 'printf "Failed at line %s\n" "$LINENO" >&2' ERR
 # Load definitions, excluding the entry point.
 source <(sed '/^main "\$@"$/d' "$ROOT/install.sh")
+# These checks use the PHP website; tests/rust.sh checks the Rust one.
+export PLUSEMU_BACKEND=php
 exec 4>&1
 exec 3> "$TEST_DIR/terminal"
 exec > "$TEST_DIR/log" 2>&1

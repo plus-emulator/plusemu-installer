@@ -399,7 +399,8 @@ try {
     Assert (-not ($Prompts -like '*Cloudflare R2*')) 'Unattended setup asked for R2'
     Remove-Item Env:\PLUSEMU_YES
     Assert ($Calls -contains 'Connect-Cloudflare' -and $Calls -notcontains 'Assert-FreePorts') "Server steps: $($Calls -join ', ')"
-    Assert ($Calls -contains 'Complete-Install 13') "Server steps: $($Calls -join ', ')"
+    # An unattended server install gets the Rust website.
+    Assert ($Calls -contains 'Complete-Install 14' -and $Calls -contains 'Install-RustWebsite') "Server steps: $($Calls -join ', ')"
     Write-Host 'PowerShell local install checks passed'
 } finally {
     foreach ($name in $presets) { Remove-Item "Env:\$name" -ErrorAction SilentlyContinue }

@@ -136,7 +136,7 @@ try {
 
     $Rust = $false
     $env:PLUSEMU_YES = '1'
-    Assert ((Resolve-Backend 6> $null) -eq 'php') 'An unattended new hotel gets the PHP website unless asked'
+    Assert ((Resolve-Backend 6> $null) -eq 'rust') 'An unattended new hotel gets the Rust website unless asked'
     Remove-Item Env:\PLUSEMU_YES
     $Rust = $true
     Assert ((Resolve-Backend) -eq 'rust') '-Rust picks the Rust website'

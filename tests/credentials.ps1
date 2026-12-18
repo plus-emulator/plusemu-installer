@@ -1,5 +1,7 @@
 # Load function definitions only; never execute the installer's entry point.
 $ErrorActionPreference = 'Stop'
+# These checks use the PHP website; tests/rust.ps1 checks the Rust one.
+$env:PLUSEMU_BACKEND = 'php'
 $root = Split-Path $PSScriptRoot -Parent
 $tokens = $null; $parseErrors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile("$root/install.ps1", [ref]$tokens, [ref]$parseErrors)

@@ -52,9 +52,9 @@ The installer asks these questions. Press Enter to accept a suggested answer:
 6. A Discord webhook URL for health alerts (optional, press Enter to skip). See [Health check and Discord alerts](#health-check-and-discord-alerts).
 7. Only with the advanced guide on Linux: whether to install CrowdSec (default no). See [CrowdSec](#crowdsec-advanced-guide-linux).
 
-Before these questions, a new install asks which website to use: `1` PHP (Atom CMS) or `2` Rust (the interactive default on x64) (Atom Nuxt and atom-rust, see [Rust website](#rust-website)). Then it asks for the website theme.
+Before these questions, a new install asks which website to use: `1` PHP (Atom CMS) or `2` Rust (the default on x64) (Atom Nuxt and atom-rust, see [Rust website](#rust-website)). Then it asks for the website theme.
 
-Press Enter to include Plus Manager. A public install publishes its sign-in page at `https://manager.<your-domain>/login`. Choose **no** to skip it. Unattended installs keep PHP and skip Manager unless you set `PLUSEMU_BACKEND=rust` and `PLUSEMU_MANAGER=1`. Linux arm64 uses PHP.
+Press Enter to include Plus Manager. A public install publishes its sign-in page at `https://manager.<your-domain>/login`. Choose **no** to skip it. Unattended installs use the Rust website and skip Manager. Set `PLUSEMU_BACKEND=php` for the PHP website and `PLUSEMU_MANAGER=1` for Manager. Linux arm64 uses PHP.
 
 After you confirm, follow the HTML guide to connect Cloudflare. Windows opens the guide. Linux prints its address and tries to open it on a local desktop. Over SSH, open the printed address on your own computer. Choose whether to use R2 before you create the temporary token. A [local install](#local-install) skips domain setup.
 
@@ -648,7 +648,7 @@ python3 tools/language-pack.py build --language de --source <folder with externa
 
 ## Rust website
 
-A new install asks which website to use: `1` PHP (Atom CMS) or `2` Rust (the interactive default on x64). The Rust website is Atom Nuxt (the pages) with atom-rust (the API). `--rust` picks Rust without the question. Atom CMS stays for housekeeping only, at `/housekeeping`. All three use the same database and the same `APP_KEY`, so accounts and two-factor logins work on both.
+A new install asks which website to use: `1` PHP (Atom CMS) or `2` Rust (the default on x64). The Rust website is Atom Nuxt (the pages) with atom-rust (the API). `--rust` picks Rust without the question. Atom CMS stays for housekeeping only, at `/housekeeping`. All three use the same database and the same `APP_KEY`, so accounts and two-factor logins work on both.
 
 **New install:**
 ```bash
@@ -671,13 +671,13 @@ plusemu-update -Rust
 It makes a backup first. If a step fails, the hotel goes back to the PHP website. Accounts, rooms and all other data stay. There is no switch back to PHP, and `--rollback` does not go back to before the switch.
 
 **What the installer sets up (Linux)**
-- atom-rust in `/var/www/hotel/atom-rust` as the `atom-rust` systemd service, on `127.0.0.1:8100`. Its settings are in `/var/www/hotel/atom-rust/.env`, readable by root and `www-data` only. Sessions are files in its `storage/` folder, the cache is in memory.
+- atom-rust in `/var/www/hotel/atom-rust` as the `atom-rust` systemd service, on `127.0.0.1:8100`. Its settings are in `/var/www/hotel/atom-rust/.env`, readable by root and `www-data` only. Sessions and the cache are in Redis (the `redis-server` service, on `127.0.0.1:6379` only). On Windows, sessions are files in its `storage` folder and the cache is in memory.
 - Atom Nuxt in `/var/www/hotel/atom-nuxt` as the `atom-nuxt` systemd service, on `127.0.0.1:3100`.
-- Both services start by themselves when the server starts. Your setup guide shows the command that starts everything by hand, for example `sudo systemctl start mariadb nginx php8.5-fpm plusemu atom-rust atom-nuxt`.
+- Both services start by themselves when the server starts. Your setup guide shows the command that starts everything by hand, for example `sudo systemctl start mariadb nginx php8.5-fpm plusemu redis-server atom-rust atom-nuxt`.
 - Atom CMS in headless mode: it builds only the housekeeping, not the website themes. Its scheduler keeps running, so atom-rust runs no scheduler of its own.
 - nginx keeps every hotel route (client, hotel files, camera, avatars, AIR, the game connection, the emulator's `/api/` paths). After them: Atom CMS static files and `/housekeeping` and Livewire go to PHP, `/api/` and `/install` go to atom-rust, `/_nuxt/` comes from disk with a cache of one year, and every other page comes from Atom Nuxt.
 - `plusemu-update` also installs new atom-rust and Atom Nuxt releases, keeps atom-rust's `.env` and sessions, and runs its database migrations.
-- The health check also checks both services, and the scheduled backup also saves atom-rust's `.env`.
+- The health check also checks both services and Redis, and the scheduled backup also saves atom-rust's `.env`.
 - Your own copy of the source code of both, at the installed releases, in `/var/www/hotel/source/atom-rust` and `/var/www/hotel/source/atom-nuxt`. It belongs to the account that ran `sudo`. See [Change the Rust website](#change-the-rust-website).
 
 Windows uses `C:\Hotel\atom-rust`, `C:\Hotel\atom-nuxt` and `C:\Hotel\source` with the `AtomRust` and `AtomNuxt` services.
@@ -971,7 +971,7 @@ To install without questions, set the answers in environment variables:
 | `PLUSEMU_CLIENT_THEMES` | The [client looks](#client-themes) that players can pick: `all`, or ids separated by commas. `standard` is the built-in look, for example `standard,liquid-glass,cyberpunk`. A list without `standard` turns the standard look off, for example `cyberpunk`. At least one look must stay on: `none` or a list with no ids stops the run with a message and changes nothing. Works for installs, updates and `--themes`. Without it, a run with no terminal keeps the last choice (all looks the first time). |
 | `PLUSEMU_MANAGER=1` | Add Plus Manager to a new [Linux](#plus-manager-on-linux) or [Windows](#plus-manager-on-windows) hotel. Use `0` to skip it. |
 | `PLUSEMU_AIR=1` | Set up the [Habbo AIR client](#habbo-air-client) (the same as `--with-air` or `-WithAir`). Once on, it stays on. |
-| `PLUSEMU_BACKEND=rust` | The [Rust website](#rust-website) (the same as `--rust` or `-Rust`). `php` picks the PHP website. Without it, a new install asks, and an unattended run takes `php`. A saved install keeps its choice; switch a PHP hotel with `plusemu-update --rust`. |
+| `PLUSEMU_BACKEND=rust` | The [Rust website](#rust-website) (the same as `--rust` or `-Rust`). `php` picks the PHP website. Without it, a new install asks, and an unattended run takes `rust` (`php` on Linux arm64). A saved install keeps its choice; switch a PHP hotel with `plusemu-update --rust`. |
 | `PLUSEMU_LANGUAGE=<code>` | The [hotel language](#hotel-language) (the same as `--language` or `-Language`): `en`, `de`, `nl`, `fr`, `es`, `it`, `fi`, `tr` or `br`. |
 | `PLUSEMU_CLOUDFLARE_TOKEN` | Cloudflare API token for [Connect Cloudflare automatically](#connect-cloudflare-automatically). It is used once and never saved. Without it, `PLUSEMU_YES=1` skips that step. |
 
