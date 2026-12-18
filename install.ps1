@@ -4561,6 +4561,22 @@ function Update-Hotel([switch]$Check) {
     Say ''
 }
 
+# Plus Manager controls the services the hotel has now, such as the Rust website after a switch.
+function Update-ManagerServices {
+    $dir = Join-Path $StateDir 'manager'
+    if (-not (Test-Path "$dir/.plusemu-installer") -or -not (Get-CimInstance Win32_Service -Filter "Name='PlusManager'")) { return }
+    try {
+        Grant-ManagerAccess $dir
+        if ((Set-ManagerAccess $dir) -and (Get-CimInstance Win32_Service -Filter "Name='PlusManager'").State -eq 'Running') {
+            Stop-Manager $dir
+            Start-Manager $dir
+        }
+    } catch {
+        Write-Log "Plus Manager services: $_"
+        Say '  Plus Manager could not get the new website services. Run: plusemu-update -UpdateManager' 'Yellow'
+    }
+}
+
 # -Rust on an installed PHP hotel: the website moves to Atom Nuxt and atom-rust. Housekeeping stays on Atom CMS.
 function Switch-ToRust {
     Say ''
@@ -4626,6 +4642,7 @@ function Switch-ToRust {
     Get-InstallerFiles
     Get-Derived
     Write-GuideFile
+    Update-ManagerServices
     Say ''
     Say 'Your website now runs on Atom Nuxt and atom-rust.' 'Green'
     Say "  Website: $site    Housekeeping (Atom CMS): $site/housekeeping"
@@ -5072,7 +5089,10 @@ function Set-ManagerAccess($Dir) {
     [string]$roots = $settings -like 'ASSET_ROOTS=*'
     $config = $config.Replace($roots.Replace(",Furniture bundles=$hotel/hotel-files/assets/furniture", ''), $roots)
     [string]$services = $settings -like 'SERVICES=*'
-    $config = $config.Replace('SERVICES="PlusEMU=Emulator,W3SVC=Web server,MariaDB=Database"', $services)
+    $base = 'PlusEMU=Emulator,W3SVC=Web server,MariaDB=Database'
+    foreach ($old in $base, "$base,PlusEMUCamera=Camera", "$base,AtomRust=Website API,AtomNuxt=Website", "$base,PlusEMUCamera=Camera,AtomRust=Website API,AtomNuxt=Website") {
+        $config = $config.Replace("SERVICES=`"$old`"", $services)
+    }
     $added = @($settings | Where-Object { $config -notmatch "(?m)^$([regex]::Escape($_.Split('=')[0]))=" })
     $converter = Join-Path $Dir 'hab-converter.exe'
     if ($config -notmatch '(?m)^HAB_CONVERTER=' -or $config.Contains("HAB_CONVERTER=$($converter.Replace('\','/'))")) {

@@ -1693,7 +1693,19 @@ manager_services() { # the services Plus Manager may control, as name=Label pair
     local services="plusemu=Emulator,nginx=Web server,mariadb=Database,php$PHP-fpm=PHP"
     if [ -e "$UNIT_DIR/plusemu-camera.service" ]; then services+=,plusemu-camera=Camera; fi
     if [ -e "$UNIT_DIR/atom-rust.service" ]; then services+=',atom-rust=Website API,atom-nuxt=Website'; fi
+    if [ -e "$UNIT_DIR/atom-rust.service" ] && grep -qx 'SESSION_DRIVER="redis"' "$HOTEL_ROOT/atom-rust/.env" 2> /dev/null; then services+=',redis-server=Redis'; fi
     printf '%s' "$services"
+}
+
+manager_refresh_services() { # Plus Manager controls the services the hotel has now, such as the Rust website after a switch
+    local changed=no
+    if [ ! -f "$MANAGER_DIR/.plusemu-installer" ] || [ ! -f "$UNIT_DIR/plus-manager.service" ]; then return 0; fi
+    if [ "$(env_value "$MANAGER_DIR/.env" SERVICES)" = "$(manager_services)" ]; then return 0; fi
+    manager_access changed
+    if [ "$changed" = yes ] && systemctl is-active --quiet plus-manager; then
+        systemctl restart plus-manager
+        manager_wait
+    fi
 }
 
 manager_settings() { # the settings Manager reads; every Manager setup adds the ones .env lacks and keeps the present ones
@@ -1963,7 +1975,9 @@ manager_access() { # manager_access <variable>: gives Plus Manager the access it
             case "$previous" in
                 "FIGURE_XML_PATH=$HOTEL_ROOT/emulator/Config/figuredata.xml" | \
                 "ASSET_ROOTS=\"Furniture=$HOTEL_ROOT/hotel-files/assets/furniture,Icons=$HOTEL_ROOT/hotel-files/c_images/hof_furni/icons,Clothing=$HOTEL_ROOT/hotel-files/assets/figure\"" | \
-                'SERVICES=plusemu=Emulator' | "SERVICES=\"$base\"" | "SERVICES=\"$base,plusemu-camera=Camera\"")
+                'SERVICES=plusemu=Emulator' | "SERVICES=\"$base\"" | "SERVICES=\"$base,plusemu-camera=Camera\"" | \
+                "SERVICES=\"$base,atom-rust=Website API,atom-nuxt=Website\"" | \
+                "SERVICES=\"$base,plusemu-camera=Camera,atom-rust=Website API,atom-nuxt=Website\"")
                     replacements+=(-e "s|^$key=.*|$line|") ;;
             esac
         fi
@@ -5943,6 +5957,9 @@ refresh_installed_hotel() {
         say "      ${yellow}Could not add the website cache rules to $site. Nothing was changed there. See $LOG${reset}"
     fi
     website_logo_folder
+    if ! (manager_refresh_services); then
+        say "      ${yellow}Plus Manager could not get the hotel's services. Run: sudo plusemu-update --update-manager${reset}"
+    fi
     if [ -f "$BACKUP_COMMAND" ]; then write_backup_command; fi
     if [ -f "$HEALTH_COMMAND" ]; then write_health_command; fi
 }

@@ -425,6 +425,21 @@ select_manager
     fi
     if grep -q '^FIREWALL_' "$env_file"; then echo 'A local hotel got firewall settings' >&4; exit 1; fi
     grep -Fxq "SERVICE_CONTROL_COMMAND=\"/usr/bin/sudo -n $MANAGER_SYSTEM_COMMAND service\"" "$env_file"
+    # An update or the switch to the Rust website gives Plus Manager the services the hotel has now, such as Redis.
+    mkdir -p "$HOTEL_ROOT/atom-rust"
+    printf 'SESSION_DRIVER="redis"\n' >"$HOTEL_ROOT/atom-rust/.env"
+    : >"$tmp/services"
+    (
+        add_client_fresh_rule() { :; }
+        add_website_cache_rule() { :; }
+        website_logo_folder() { :; }
+        refresh_installed_hotel
+    )
+    if ! grep -Fxq "SERVICES=\"$services,plusemu-camera=Camera,atom-rust=Website API,atom-nuxt=Website,redis-server=Redis\"" "$env_file"; then
+        echo 'An update did not give Plus Manager the Redis service' >&4; exit 1
+    fi
+    grep -q 'redis-server' "$MANAGER_SYSTEM_COMMAND"
+    grep -qx 'restart plus-manager' "$tmp/services"
     grep -Fxq "NGINX_CONTROL_COMMAND=\"/usr/bin/sudo -n $MANAGER_SYSTEM_COMMAND nginx\"" "$env_file"
 )
 (

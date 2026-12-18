@@ -355,6 +355,14 @@ GRANT SELECT ON plus_manager_guard.row_tables TO 'plus_browser'@'127.0.0.1';
     Write-Utf8 "$managerDir/.env" ($config -replace '(?m)^FIGURE_XML_PATH=.*$', 'FIGURE_XML_PATH=D:/own/figuredata.xml')
     $null = Set-ManagerAccess $managerDir
     Assert ((Get-Content "$managerDir/.env" -Raw) -match '(?m)^FIGURE_XML_PATH=D:/own/figuredata.xml\r?$') 'A FIGURE_XML_PATH the owner chose was replaced'
+    # After the switch to the Rust website, Plus Manager gets its services.
+    $config = Get-Content "$managerDir/.env" -Raw
+    Write-Utf8 "$managerDir/.env" ($config -replace '(?m)^SERVICES=.*$', 'SERVICES="PlusEMU=Emulator,W3SVC=Web server,MariaDB=Database,PlusEMUCamera=Camera"')
+    $managerServices = ${function:Get-ManagerServices}
+    function Get-ManagerServices { [ordered]@{ PlusEMU = 'Emulator'; W3SVC = 'Web server'; MariaDB = 'Database'; PlusEMUCamera = 'Camera'; AtomRust = 'Website API'; AtomNuxt = 'Website' } }
+    $null = Set-ManagerAccess $managerDir
+    Set-Item function:Get-ManagerServices $managerServices
+    Assert ((Get-Content "$managerDir/.env" -Raw) -match '(?m)^SERVICES="PlusEMU=Emulator,W3SVC=Web server,MariaDB=Database,PlusEMUCamera=Camera,AtomRust=Website API,AtomNuxt=Website"\r?$') 'Plus Manager did not get the Rust website services'
 
     . ([scriptblock]::Create(($ast.EndBlock.Statements | Where-Object { $_.Name -eq 'Grant-ManagerAccess' }).Extent.Text))
     function Run {
