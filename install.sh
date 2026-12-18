@@ -2802,6 +2802,7 @@ EOF
 
 install_atom_rust() { # install_atom_rust [unpacked release]: the release in place of the installed one with its .env and sessions, then the settings and the database
     local dir=$HOTEL_ROOT/atom-rust new=${1:-}
+    install_redis
     if [ -n "$new" ]; then
         if [ -f "$UNIT_DIR/atom-rust.service" ]; then systemctl stop atom-rust; fi
         if [ -f "$dir/.env" ]; then cp -a "$dir/.env" "$new/.env"; fi
@@ -2809,15 +2810,16 @@ install_atom_rust() { # install_atom_rust [unpacked release]: the release in pla
         rm -rf "$dir"
         mv "$new" "$dir"
     fi
-    install_redis
     atom_rust_env "$dir"
     runuser -u www-data -- env -C "$dir" ./atom-rust migrate --force < /dev/null
 }
 
 install_redis() { # Redis keeps the Rust website's sessions and cache; Debian and Ubuntu serve it on 127.0.0.1 only
-    if ! command -v redis-server > /dev/null; then
-        DEBIAN_FRONTEND=noninteractive apt-get install -y redis-server < /dev/null \
-            || { apt-get update < /dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -y redis-server < /dev/null; }
+    if ! systemctl cat redis-server > /dev/null 2>&1; then
+        export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l
+        apt-get install -o DPkg::Lock::Timeout=300 -y redis-server < /dev/null ||
+            { apt-get -o DPkg::Lock::Timeout=300 update < /dev/null && apt-get install -o DPkg::Lock::Timeout=300 -y redis-server < /dev/null; } ||
+            die "Could not install Redis, which the Rust website needs. Check the server's internet connection, then run the command again."
     fi
     systemctl enable --now redis-server
 }

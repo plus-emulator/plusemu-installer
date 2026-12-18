@@ -4,6 +4,8 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 TEST_DIR=$(mktemp -d)
 trap 'rm -rf "$TEST_DIR"' EXIT
 source <(sed '/^main "\$@"$/d' "$ROOT/install.sh")
+# These checks use the PHP website; tests/rust.sh checks the Rust one.
+export PLUSEMU_BACKEND=php
 exec 3>/dev/null
 STATE_FILE=$TEST_DIR/hotel.env
 export PLUSEMU_DOMAIN=example.com PLUSEMU_WS_URL=wss://example.com/ws

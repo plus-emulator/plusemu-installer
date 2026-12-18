@@ -49,7 +49,8 @@ load_installer_files() { TEMPLATES=$ROOT/templates; }
 for program in chown chgrp composer npm php ufw apt-get; do
     eval "$program() { printf '%s %s\n' $program \"\$*\" >> \"\$CALLS\"; }"
 done
-systemctl() { printf 'systemctl %s\n' "$*" >> "$CALLS"; }
+# Redis is installed only when REDIS_UNIT=yes.
+systemctl() { printf 'systemctl %s\n' "$*" >> "$CALLS"; [ "$*" != 'cat redis-server' ] || [ "${REDIS_UNIT:-no}" = yes ]; }
 nginx() {
     printf 'nginx %s\n' "$*" >> "$CALLS"
     if [ "${1:-}" = -v ]; then echo 'nginx version: nginx/1.26.3' >&2; fi
@@ -436,7 +437,7 @@ SUDO_USER=owner install_rust_website
 [ -x "$HOTEL_ROOT/atom-rust/atom-rust" ] && [ -f "$HOTEL_ROOT/atom-rust/public/install/index.html" ]
 expect_env "$HOTEL_ROOT/atom-rust/.env" 'SESSION_DRIVER="redis"'
 # Redis keeps the website's sessions and cache.
-expect_call 'apt-get install -y redis-server'
+expect_call 'apt-get install -o DPkg::Lock::Timeout=300 -y redis-server'
 expect_call 'systemctl enable --now redis-server'
 [ "$(cat "$HOTEL_ROOT/atom-nuxt/.output/server/index.mjs")" = 'nuxt v1.0.0 official' ]
 grep -qx "ATOM_RUST='v1.0.0'" "$VERSIONS_FILE" && grep -qx "ATOM_NUXT='v1.0.0'" "$VERSIONS_FILE"
@@ -456,8 +457,11 @@ printf 'my change\n' > "$HOTEL_ROOT/source/atom-rust/mine"
 printf 'MAIL_MAILER="smtp"\n' >> "$HOTEL_ROOT/atom-rust/.env"
 mv "$RELEASES" "$TEST_DIR/releases-away"
 : > "$CALLS"
-install_rust_website
+REDIS_UNIT=yes install_rust_website
 mv "$TEST_DIR/releases-away" "$RELEASES"
+# A server that has Redis keeps it.
+expect_no_call '^apt-get'
+expect_call 'systemctl enable --now redis-server'
 expect_env "$HOTEL_ROOT/atom-rust/.env" 'MAIL_MAILER="smtp"'
 expect_call 'migrate --force'
 expect_call 'systemctl restart atom-rust atom-nuxt'
