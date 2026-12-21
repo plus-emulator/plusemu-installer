@@ -24,6 +24,7 @@
 # -WithAssets is accepted for older instructions and ignored: the hotel files are always part of an update.
 # To add Plus Manager later: plusemu-update -InstallManager
 # Update Plus Manager to its newest release: plusemu-update -UpdateManager
+# Atom CMS updates only with: plusemu-update -UpdateCms
 # PLUSEMU_MANAGER=1 installs it during hotel setup. Use 0 to skip it.
 # Choose local or Cloudflare R2 backups on an installed hotel: plusemu-update -SetupBackups
 # Set up the camera on a hotel that is already installed: plusemu-update -InstallCamera
@@ -37,13 +38,15 @@
 # -Rust (or PLUSEMU_BACKEND=rust) makes the website with Atom Nuxt and atom-rust instead of Atom CMS. Atom CMS stays
 # for housekeeping only. Switch an installed hotel with: plusemu-update -Rust. There is no way back to PHP.
 
-param([string]$GuideMode, [switch]$Local, [switch]$Update, [switch]$Check, [switch]$Yes, [switch]$Rollback, [switch]$Assets, [switch]$WithAssets, [switch]$InstallManager, [switch]$UpdateManager, [switch]$InstallCamera, [switch]$WithAir, [string]$Language, [switch]$Themes, [switch]$Rust, [switch]$SetupBackups)
+param([string]$GuideMode, [switch]$Local, [switch]$Update, [switch]$Check, [switch]$Yes, [switch]$Rollback, [switch]$Assets, [switch]$WithAssets, [switch]$InstallManager, [switch]$UpdateManager, [switch]$UpdateCms, [switch]$InstallCamera, [switch]$WithAir, [string]$Language, [switch]$Themes, [switch]$Rust, [switch]$SetupBackups)
 
 if ($args.Count) { throw "Unknown option: $($args[0])" }
+# The update keeps its own $updateCms, and PowerShell names ignore case.
+$CmsRequested = [bool]$UpdateCms
 if ($PSBoundParameters.ContainsKey('Language') -and (-not $Language -or $Language.StartsWith('-'))) {
     throw 'Give -Language a language code, for example -Language de.'
 }
-if (-not $Update -and ($Check -or $Assets -or $Rollback -or $Themes -or $Yes -or $WithAssets)) {
+if (-not $Update -and ($Check -or $Assets -or $Rollback -or $Themes -or $Yes -or $WithAssets -or $UpdateCms)) {
     throw 'Use these update options with plusemu-update or run install.ps1 -Update.'
 }
 if ($Update -or $InstallManager -or $UpdateManager -or $InstallCamera -or $SetupBackups) {
@@ -4463,7 +4466,8 @@ function Update-Hotel([switch]$Check) {
     if (Test-Path (Join-Path $cms '.git')) {
         $latestCms = Get-AtomCmsRef (Join-Path $HotelRoot 'emulator')
         if (-not $latestCms) { throw "Could not find the latest Atom CMS release. Check the server's internet connection." }
-        $updateCms = $latestCms -ne $AtomCmsPin -and $installed.AtomCms -ne $latestCms
+        # Atom CMS updates only on request, because owners often change its files.
+        $updateCms = $CmsRequested -and $latestCms -ne $AtomCmsPin -and $installed.AtomCms -ne $latestCms
         if ($updateCms) {
             $ErrorActionPreference = 'Continue'   # native stderr is not an error by itself
             $cmsChanges = @(& git -C $cms --no-optional-locks status --porcelain --untracked-files=no 2>> $script:Log).Count
@@ -4502,6 +4506,8 @@ function Update-Hotel([switch]$Check) {
         }
     } elseif ($latestCms -eq $AtomCmsPin) {
         Say "  Atom CMS:           $installedCms (kept: a newer Atom CMS needs a newer emulator)"
+    } elseif ($latestCms -and $installed.AtomCms -ne $latestCms) {
+        Say "  Atom CMS:           $installedCms -> $latestCms available (update with: plusemu-update -UpdateCms)"
     } elseif ($latestCms) {
         Say "  Atom CMS:           $installedCms (up to date)"
     }

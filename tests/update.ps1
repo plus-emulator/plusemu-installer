@@ -18,6 +18,7 @@ $previousTemp = $env:TEMP
 $env:TEMP = $testDir
 
 # Script-level settings the installer normally defines at the top of install.ps1.
+$CmsRequested = $false
 $InstallerRepo = 'plus-emulator/plusemu-installer'
 $InstallerRef = 'main'
 $EmulatorRepo = 'plus-emulator/PlusEMU'
@@ -711,6 +712,13 @@ try {
     Set-Content (Join-Path $cms 'bootstrap/cache/config.php') '<?php return [];'
     New-AtomRelease 'v1.1.0'
     $script:LatestAtom = 'v1.1.0'
+
+    # Without -UpdateCms the update leaves the website alone and says how to update it.
+    $beforePlain = Get-WebsiteTree
+    Invoke-TestUpdate -Yes
+    Assert ($Terminal.Contains('Atom CMS:           unknown -> v1.1.0 available (update with: plusemu-update -UpdateCms)')) "The update did not offer the new website: $Terminal"
+    Assert ((Get-WebsiteTree) -ceq $beforePlain) 'The update changed the website without -UpdateCms'
+    $script:CmsRequested = $true
 
     # -Check names the new release and the website files the owner changed, which the update replaces.
     Add-Content (Join-Path $cms 'artisan') 'my change'
