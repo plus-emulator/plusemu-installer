@@ -187,7 +187,7 @@ try {
         }
     }
     $permissions = @(Get-Permissions)
-    $permissions | Write-Host
+    Write-Host ($permissions -join "`n")
     if (@($permissions -like 'client/assets/app.js: *IIS_IUSRS*').Count -ne 1 -or $permissions -match '^(emulator/Config|cms/\.env).*\\(Users|Authenticated Users) ') { throw 'The hotel has wrong permissions before the rollback.' }
     New-Record
     $snapshot = New-Snapshot $false
@@ -201,10 +201,14 @@ try {
     $restored = @(Get-Permissions)
     if (Compare-Object $permissions $restored) { throw "The rollback changed permissions: $($restored -join '; ')" }
     foreach ($left in '.restore', '.previous') { if (Test-Path "$HotelRoot/$left") { throw "The rollback left $left" } }
-    New-Item -ItemType Directory -Path "$Downloads/restored/cms" | Out-Null
-    Set-Content "$Downloads/restored/cms/.env" 'APP_KEY=test'
-    Set-RestoredPermissions "$Downloads/restored" @('cms')
-    if (@((Get-Acl "$Downloads/restored/cms/.env").Access).Count -ne 2) { throw 'Restored website settings can be read by other accounts.' }
+    # A restore closes the settings of the website before they go to their place.
+    $unpacked = Join-Path $HotelRoot '.restore'
+    New-Item -ItemType Directory -Path "$unpacked\cms" | Out-Null
+    Set-Content "$unpacked\cms\.env" 'APP_KEY=test'
+    Set-RestoredPermissions $unpacked @('cms')
+    $readers = @((Get-Acl "$unpacked\cms\.env").Access | ForEach-Object { "$($_.IdentityReference)" } | Sort-Object -Unique)
+    if (($readers -join ', ') -ne 'BUILTIN\Administrators, NT AUTHORITY\SYSTEM') { throw "These accounts can use restored website settings: $($readers -join ', ')" }
+    Remove-Item $unpacked -Recurse
     if ((Get-Service PlusEMU).Status -ne 'Stopped') { throw 'The rollback started an emulator that was stopped.' }
     Assert-HotelState $running
 } catch {
