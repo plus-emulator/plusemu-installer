@@ -668,7 +668,7 @@ sudo plusemu-update --rust
 plusemu-update -Rust
 ```
 
-It makes a backup first. If a step fails, the hotel goes back to the PHP website. Accounts, rooms and all other data stay. There is no switch back to PHP, and `--rollback` does not go back to before the switch.
+It makes a backup first. If a step fails before the emulator is started again, the hotel goes back to the PHP website. Accounts, rooms and all other data stay. There is no switch back to PHP, and `--rollback` does not go back to before the switch.
 
 **What the installer sets up (Linux)**
 - atom-rust in `/var/www/hotel/atom-rust` as the `atom-rust` systemd service, on `127.0.0.1:8100`. Its settings are in `/var/www/hotel/atom-rust/.env`, readable by root and `www-data` only. Sessions and the cache are in Redis (the `redis-server` service, on `127.0.0.1:6379` only). On Windows, sessions are files in its `storage` folder and the cache is in memory.
@@ -757,10 +757,14 @@ plusemu-update -UpdateCms
 **What it does**
 - Downloads and checks the new releases before touching anything.
 - Stops everything that writes to the hotel database before the backup, when the update changes the database: the emulator, the website, its scheduled tasks and Plus Manager. Players are disconnected, and visitors see a short notice or an error for a few minutes. Downloads and builds are ready before that, so the stop is short. An update of only the client or Atom Nuxt keeps the emulator running. A new hotel files pack reinstalls the emulator for its clothing data, so it stops the hotel too. Only the `assets` option below installs hotel files while the emulator runs.
-- Waits up to a minute until the running tasks of the website are done. When they are not done, or when the update cannot read whether a service runs, it stops before the backup, starts the hotel again and says why. Programs on other computers that you gave [access to the database](#connect-from-your-pc-with-heidisql-linux-server) are not stopped, so stop them yourself first.
-- Starts everything again after the update, after an error and when you press Ctrl+C, and checks that it runs. What you had stopped yourself stays stopped. When something does not start, the update says which part and ends with an error.
-- Remembers how far it got. When the server or the update was killed, the hotel can stay stopped: run `plusemu-update` again. It first undoes or finishes that update. If you started the hotel by hand in the meantime, it asks for `plusemu-update` with `rollback` instead, because going back to the backup loses the progress since then.
-- Backs up the database, emulator, client and hotel files to `/var/backups/plusemu/` or `C:\ProgramData\PlusEMU\backups\` (newest 3 kept). When Atom CMS changes, the backup holds the website folder too, without `node_modules`. The update checks that it can read the backup and that nothing is missing, before it changes anything. The backup has a list of checksums (`SHA256SUMS`), which a restore checks first.
+- Waits up to a minute until the running tasks and queue jobs of the website are done. Visitors already see the notice then, but players stay in the hotel. When the work is not done in time, or when the update cannot read whether a service runs, it stops before the backup, starts the hotel again and says why.
+- Ends the queue workers of the website (`queue:work`, Horizon) after their current job. Horizon, `queue:listen` or your own service starts them again. If you started a worker by hand, start it again after the update.
+- Does not stop programs on other computers that you gave [access to the database](#connect-from-your-pc-with-heidisql-linux-server), so stop them yourself first.
+- Starts what it stopped again after the update, after an error and when you press Ctrl+C. What you had stopped yourself stays stopped. When the emulator does not start, the update ends with an error. When the website or Plus Manager does not start, the update is done, and it says which part to look at. The next `plusemu-update` tries to start that part again.
+- Remembers how far it got. When the server or the update was killed, the hotel can stay stopped: run `plusemu-update` again.
+  - Killed before the new emulator was started: it puts back what was changed and starts the hotel. If you started a service by hand in the meantime, it changes nothing and asks for `plusemu-update` with `rollback`, because going back to the backup loses the progress since then.
+  - Killed after the new emulator was started: it keeps the new version, because players can have been in the hotel. It starts the hotel and says how to go back with `rollback`, and since when progress is lost then.
+- Backs up the database, emulator, client and hotel files to `/var/backups/plusemu/` or `C:\ProgramData\PlusEMU\backups\` (newest 3 kept). When Atom CMS changes, the backup holds the website folder too, without `node_modules`. Before the update changes anything, it checks that it can read the whole backup and that the most important files and tables are in it. The backup has a list of checksums (`SHA256SUMS`), which a restore checks first. On Windows, a backup that is made while the emulator runs leaves out the log files in `emulator\service` that are open.
 - Installs the new versions and runs the database migrations.
 - Installs the newest hotel files pack (furniture, clothing, effects, badges, texts, icons, sounds, about 550 MB) whenever it changed, so the hotel never misses stock content. Files you added to `hotel-files` stay. The emulator's clothing data (`Config/figuredata.xml`) is replaced by the release's one that matches the pack.
 - Keeps your `Config/` and `configuration/` files and anything you added. New settings are added, your own values stay.
@@ -769,11 +773,11 @@ plusemu-update -UpdateCms
 - Keeps your [plugins and themes](#plugins-and-themes) as they are: `emulator/plugins`, `client/plugins` and your own folders in `client/themes`. A release never brings files into the plugin folders.
 - Asks which [client looks](#client-themes) players can pick, with your last choice already set, and installs the new version of each picked theme. New themes start on.
 - Sets the web server rules and the scheduled backup command to the newest version, also when nothing needs an update.
-- Sets up the camera when the new emulator release has it (see [Camera on an installed hotel](#camera-on-an-installed-hotel)). A camera service that you stopped is updated but stays stopped. The update can still change the avatar settings that the camera needs.
+- Sets up the camera when the new emulator release has it (see [Camera on an installed hotel](#camera-on-an-installed-hotel)). A camera service that you stopped is updated but stays stopped, and the address of the avatar images stays as it is.
 - With the [AIR client](#habbo-air-client) on: installs the newest AIR texts and client version, and keeps the handshake key.
 - With a [hotel language](#hotel-language) other than English: installs the newest language pack and keeps the hotel in that language.
 - Goes on when it cannot reach GitHub to check for a new Atom CMS release, and says so. With `--update-cms` it stops before it changes anything.
-- Puts back what it changed if a step fails: only the folders it replaced, and the database only when the update could have changed it. If that fails too, the hotel stays stopped, and the update says where the backup is and what to run.
+- Puts back what it changed if a step fails before the new emulator answers: only the folders it replaced, and the database only when the update could have changed it. After that, the new version stays, also when a later step fails. If putting it back fails too, the hotel stays stopped, and the update says where the backup is and what to run.
 
 **Options** (Linux `--check`, Windows `-Check`, and so on)
 - `check`: show available updates, change nothing.
@@ -786,7 +790,7 @@ plusemu-update -UpdateCms
 - `language <code>`: switch the hotel's language, without updating anything. Later updates keep it (see [Hotel language](#hotel-language)).
 - `themes`: choose the [client looks](#client-themes) again, without updating or downloading anything. Later updates keep the choice.
 - `rust`: switch the website of a PHP hotel to Atom Nuxt and atom-rust, without updating anything else (see [Rust website](#rust-website)).
-- `rollback`: restore the last backup. It checks the backup first and stops before any change when a part is missing or damaged. Backups from older installer versions have no checksums, so it checks only that they are complete and readable. The emulator and the website stop while it works. The database goes back too, so progress since then is lost. The client themes and their settings go back too, and so does the choice of client looks. When the backup holds the website, Atom CMS and its uploads go back too.
+- `rollback`: restore the last backup. It checks the backup first and stops before any change when a part is missing or damaged. Backups from older installer versions have no checksums, so it checks only that they are readable and hold the most important files and tables. The emulator and the website stop while it works. The database goes back too, so progress since then is lost. The client themes and their settings go back too, and so does the choice of client looks. When the backup holds the website, Atom CMS and its uploads go back too. A website backup from an older installer version can miss uploads, so the uploads from before the rollback stay in a `cms-uploads-<time>` folder in the hotel folder.
 - `assets`: hotel files only, without stopping the emulator. Adds every stock file the hotel lacks and leaves the files it already has as they are. Only the `gamedata` index (clothing, effects, products, texts) is replaced; the previous one is kept in the backups folder as `gamedata-<version>`. Run the full update afterwards when new clothing does not show: the emulator's clothing data comes with it.
 
 `--with-assets` is still accepted and does nothing: the hotel files are part of every update now.
