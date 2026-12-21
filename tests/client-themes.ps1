@@ -53,6 +53,8 @@ function Stop-EmulatorService { }
 function Start-EmulatorService { }
 function Wait-Emulator { return $true }
 function Get-Service { }
+function tar.exe { & tar @args }
+foreach ($name in 'Import-Module', 'Get-Website', 'Get-WebAppPoolState', 'Get-ScheduledTask', 'Get-WebsiteTasks') { Set-Item "function:$name" { } }
 function Set-HotelPermissions { }
 function Update-CameraService { }
 function Use-CurrentHabbicons($Client) { }
