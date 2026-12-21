@@ -4793,7 +4793,7 @@ function Restore-FailedUpdate {
             Write-Log "RESTORE ERROR: $_"
             $script:RecoveryFailed = $true
             Say "  The automatic restore failed. Your backup is in $snapshot" 'Red'
-            Say "  (files.tar.gz and database.sql). The previous files are also in $($script:Record.Work)."
+            Say "  (files.tar.gz and database.sql). The previous files are also in $(if ($script:Record.Work) { $script:Record.Work } else { $HotelRoot })."
             Say "  The problem: $_"
             if ($script:Record.Paused) { Say '  The hotel stays stopped, because its files or its database are not complete. Do not start it by hand.' 'Red' }
             else { Say '  The emulator was not touched. Some other files of the hotel are not complete.' 'Red' }
