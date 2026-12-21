@@ -205,7 +205,7 @@ Every step is logged. If a step fails, the installer shows the last lines of the
 
 1. Installs the system packages: nginx, MariaDB and PHP 8.5. Adds 4 GB of swap on servers with less than 2.5 GB of memory.
 2. Installs Node.js 22 and Composer, which the website needs.
-3. Downloads the latest PlusEMU, Volt and Atom CMS releases. An emulator without the `user_currencies` table gets the last Atom CMS version that works with it.
+3. Downloads the latest PlusEMU, Volt and Atom CMS releases. An emulator without the `user_currencies` table gets the last Atom CMS version that works with it. When you run the installer again, your installed Atom CMS stays at its version. To update it, use [`--update-cms`](#one-command-updates).
 4. Creates the `plus` database and imports the PlusEMU schema.
 5. Downloads the hotel files.
 6. Starts the emulator as the `plusemu` systemd service.
@@ -623,7 +623,7 @@ plusemu-update -Language de
 - Builds `hotel-files/language/ProductData.json`: every stock product, with the name and description from the pack. Volt and the AIR client load this file.
 - The AIR client (with `--with-air`) gets the pack's texts after its other texts in `Config/config.json`.
 - Writes the furniture names and descriptions from the pack into the `furniture` table (`name` and `description`, matched by `item_name`). This only happens when the language changes, and it replaces names you edited. Going back to English writes the names from the stock `FurnitureData.json`.
-- Sets `APP_LOCALE` for Atom CMS. A visitor still gets their browser's language when the website has it.
+- Sets `APP_LOCALE` for the website, on a new install and when you choose a language. Updates and a rerun leave it as you set it. A visitor still gets their browser's language when the website has it.
 - Restarts the emulator when its settings or the furniture names changed (players are disconnected).
 
 **What stays as it is**
@@ -676,7 +676,7 @@ It makes a backup first. If a step fails, the hotel goes back to the PHP website
 - Both services start by themselves when the server starts. Your setup guide shows the command that starts everything by hand, for example `sudo systemctl start mariadb nginx php8.5-fpm plusemu redis-server atom-rust atom-nuxt`.
 - Atom CMS in headless mode: it builds only the housekeeping, not the website themes. Its scheduler keeps running, so atom-rust runs no scheduler of its own.
 - nginx keeps every hotel route (client, hotel files, camera, avatars, AIR, the game connection, the emulator's `/api/` paths). After them: Atom CMS static files and `/housekeeping` and Livewire go to PHP, `/api/` and `/install` go to atom-rust, `/_nuxt/` comes from disk with a cache of one year, and every other page comes from Atom Nuxt.
-- `plusemu-update` also installs new atom-rust and Atom Nuxt releases, keeps atom-rust's `.env` and sessions, and runs its database migrations. New Atom CMS releases for the housekeeping come only with `--update-cms`.
+- `plusemu-update` also installs new atom-rust and Atom Nuxt releases, keeps atom-rust's `.env` and sessions, and runs its database migrations. The emulator and the website stop while atom-rust changes the database. An update of Atom Nuxt alone does not stop the emulator. New Atom CMS releases for the housekeeping come only with `--update-cms`.
 - The health check also checks both services and Redis, and the scheduled backup also saves atom-rust's `.env`.
 - Your own copy of the source code of both, at the installed releases, in `/var/www/hotel/source/atom-rust` and `/var/www/hotel/source/atom-nuxt`. It belongs to the account that ran `sudo`. See [Change the Rust website](#change-the-rust-website).
 
@@ -756,23 +756,27 @@ plusemu-update -UpdateCms
 
 **What it does**
 - Downloads and checks the new releases before touching anything.
-- Backs up the database, emulator, client and hotel files to `/var/backups/plusemu/` or `C:\ProgramData\PlusEMU\backups\` (newest 3 kept). When Atom CMS changes, the backup holds the website folder too, without `node_modules`.
+- Stops everything that writes to the hotel database before the backup, when the update changes the database: the emulator, the website, its scheduled tasks and Plus Manager. Players are disconnected, and visitors see a short notice or an error for a few minutes. Downloads and builds are ready before that, so the stop is short. An update of only the client, the hotel files or Atom Nuxt keeps the emulator running.
+- Starts everything again after the update, after an error and when you press Ctrl+C. What you had stopped yourself stays stopped. When the server or the update was killed, run `plusemu-update` again.
+- Backs up the database, emulator, client and hotel files to `/var/backups/plusemu/` or `C:\ProgramData\PlusEMU\backups\` (newest 3 kept). When Atom CMS changes, the backup holds the website folder too, without `node_modules`. The update checks that it can read the backup and that nothing is missing, before it changes anything.
 - Installs the new versions and runs the database migrations.
 - Installs the newest hotel files pack (furniture, clothing, effects, badges, texts, icons, sounds, about 550 MB) whenever it changed, so the hotel never misses stock content. Files you added to `hotel-files` stay. The emulator's clothing data (`Config/figuredata.xml`) is replaced by the release's one that matches the pack.
 - Keeps your `Config/` and `configuration/` files and anything you added. New settings are added, your own values stay.
-- With `--update-cms` (Windows: `-UpdateCms`), updates Atom CMS to its newest release. Without it, the update only says when a new Atom CMS release is out. A hotel installed without a saved Atom CMS version gets it too. The installer builds the new version next to the running website, so the website stays online until the new version is ready. Then it runs the Atom CMS database migrations and puts the new version in place. It keeps your `.env`, `storage` (uploads and logs) and generated logos. It never runs the Atom CMS setup again, so your settings, news and accounts stay. On a [Rust hotel](#rust-website) it builds the housekeeping only. A hotel whose emulator has no `user_currencies` table keeps its Atom CMS version.
-- Replaces your changes to Atom CMS's own files (for example an edited theme file) with the files of the new release. The check and the update say how many files you changed, and the update backup keeps them.
+- With `--update-cms` (Windows: `-UpdateCms`), updates Atom CMS to its newest release. Without it, the update only says when a new Atom CMS release is out. A hotel installed without a saved Atom CMS version gets it too. The installer builds the new version next to the running website, so the website stays online until the new version is ready. Then the emulator and the website stop for the backup. After the backup, it runs the Atom CMS database migrations and puts the new version in place. It keeps your `.env`, `storage` (uploads and logs) and generated logos. It never runs the Atom CMS setup again, so your settings, news and accounts stay. On a [Rust hotel](#rust-website) it builds the housekeeping only. A hotel whose emulator has no `user_currencies` table keeps its Atom CMS version.
+- Replaces your changes to Atom CMS's own files (for example an edited theme file) with the files of the new release. The check and the update say how many files you changed and how many commits of your own the hotel has. The update backup keeps them.
 - Keeps your [plugins and themes](#plugins-and-themes) as they are: `emulator/plugins`, `client/plugins` and your own folders in `client/themes`. A release never brings files into the plugin folders.
 - Asks which [client looks](#client-themes) players can pick, with your last choice already set, and installs the new version of each picked theme. New themes start on.
 - Sets the web server rules and the scheduled backup command to the newest version, also when nothing needs an update.
 - Sets up the camera when the new emulator release has it (see [Camera on an installed hotel](#camera-on-an-installed-hotel)).
 - With the [AIR client](#habbo-air-client) on: installs the newest AIR texts and client version, and keeps the handshake key.
 - With a [hotel language](#hotel-language) other than English: installs the newest language pack and keeps the hotel in that language.
+- Goes on when it cannot reach GitHub to check for a new Atom CMS release, and says so. With `--update-cms` it stops before it changes anything.
 - Restores the backup automatically if any step fails.
 
 **Options** (Linux `--check`, Windows `-Check`, and so on)
 - `check`: show available updates, change nothing.
 - `yes`: update without the "Update now?" question.
+- `update-cms`: update Atom CMS too.
 - Use `--install-manager` on [Linux](#plus-manager-on-linux) or `-InstallManager` on [Windows](#plus-manager-on-windows) to add Plus Manager to an existing hotel.
 - `update-manager`: update Plus Manager to its newest version, without updating the hotel (see [Update Plus Manager](#update-plus-manager)).
 - `install-camera`: set up the camera only, without updating anything (see [Camera on an installed hotel](#camera-on-an-installed-hotel)).
@@ -780,7 +784,7 @@ plusemu-update -UpdateCms
 - `language <code>`: switch the hotel's language, without updating anything. Later updates keep it (see [Hotel language](#hotel-language)).
 - `themes`: choose the [client looks](#client-themes) again, without updating or downloading anything. Later updates keep the choice.
 - `rust`: switch the website of a PHP hotel to Atom Nuxt and atom-rust, without updating anything else (see [Rust website](#rust-website)).
-- `rollback`: restore the last backup. The database goes back too, so progress since then is lost. The client themes and their settings go back too, and so does the choice of client looks. When the backup holds the website, Atom CMS and its uploads go back too.
+- `rollback`: restore the last backup. It checks the backup first and stops before any change when a part is missing or damaged. The emulator and the website stop while it works. The database goes back too, so progress since then is lost. The client themes and their settings go back too, and so does the choice of client looks. When the backup holds the website, Atom CMS and its uploads go back too.
 - `assets`: hotel files only, without stopping the emulator. Adds every stock file the hotel lacks and leaves the files it already has as they are. Only the `gamedata` index (clothing, effects, products, texts) is replaced; the previous one is kept in the backups folder as `gamedata-<version>`. Run the full update afterwards when new clothing does not show: the emulator's clothing data comes with it.
 
 `--with-assets` is still accepted and does nothing: the hotel files are part of every update now.
@@ -879,6 +883,9 @@ sudo plusemu-update --check
 # Update without the "Update now?" question
 sudo plusemu-update --yes
 
+# Update Atom CMS too
+sudo plusemu-update --update-cms
+
 # Add the stock hotel files the hotel lacks, without downtime
 sudo plusemu-update --assets
 
@@ -895,6 +902,7 @@ sudo plusemu-update --rust
 ```powershell
 plusemu-update -Check
 plusemu-update -Yes
+plusemu-update -UpdateCms
 plusemu-update -Assets
 plusemu-update -Rollback
 plusemu-update -Themes
@@ -993,7 +1001,7 @@ curl -fsSL https://raw.githubusercontent.com/plus-emulator/plusemu-installer/mai
 Advanced overrides:
 
 - `INSTALLER_REF` installs from another branch or tag of this repository.
-- `EMULATOR_URL`, `CLIENT_URL`, `ASSET_PACK_URL`, `LANGUAGE_MANIFEST_URL`, `ATOM_REPO` and `ATOM_REF` change where the components come from. A custom emulator or client URL is saved as version `custom`. `ATOM_REF` is an Atom CMS branch, tag or commit that installs and updates use instead of the newest release.
+- `EMULATOR_URL`, `CLIENT_URL`, `ASSET_PACK_URL`, `LANGUAGE_MANIFEST_URL`, `ATOM_REPO` and `ATOM_REF` change where the components come from. A custom emulator or client URL is saved as version `custom`. `ATOM_REF` is an Atom CMS branch, tag or commit that is used instead of the newest release. On an installed hotel, use it together with `--update-cms`: `sudo ATOM_REF=dev plusemu-update --update-cms`, or on Windows `$env:ATOM_REF = 'dev'; plusemu-update -UpdateCms`. When the branch has new commits, the same command updates again. If you run the installer again with `ATOM_REF`, it stops when you have changed files or commits of your own.
 
 ## Troubleshooting
 
