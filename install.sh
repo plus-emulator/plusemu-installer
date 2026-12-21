@@ -482,8 +482,9 @@ install_update_command() {
     mkdir -p "$(dirname "$UPDATE_COMMAND")"
     cat > "$UPDATE_COMMAND" <<EOF
 #!/usr/bin/env bash
-# Installed by the PlusEMU installer. Updates the emulator, the Volt client, the hotel files and Atom CMS with the newest installer:
-#   sudo plusemu-update [--check] [--yes] [--assets] [--rollback]
+# Installed by the PlusEMU installer. Updates the emulator, the Volt client and the hotel files with the newest installer:
+#   sudo plusemu-update [--check] [--yes] [--update-cms] [--assets] [--rollback]
+# Atom CMS updates only with: sudo plusemu-update --update-cms
 set -euo pipefail
 script=\$(mktemp)
 trap 'rm -f "\$script"' EXIT
@@ -1296,19 +1297,74 @@ download_releases() {
     fi
     owner_folders "$client" plugins themes
 
-    if [ "$ATOM_REF" != auto ] || [ -z "$ATOM_CMS" ]; then
-        ATOM_CMS=$(atom_cms_ref "$out") || die "Could not find the latest Atom CMS release. Check the server's internet connection."
+    if keep_installed_cms; then
+        save_versions
+        ok "Atom CMS (already installed)"
+        return
     fi
+    ATOM_CMS=$(atom_cms_ref "$out") || die "Could not find the latest Atom CMS release. Check the server's internet connection."
     clone "$ATOM_REPO" "$ATOM_CMS" "$HOTEL_ROOT/cms"
     save_versions
     ok "Atom CMS ${ATOM_CMS:0:12}"
 }
 
-atom_cms_ref() { # atom_cms_ref <emulator dir>: ATOM_REF when set, ATOM_CMS_PIN for an emulator without user_currencies, otherwise the newest release
+keep_installed_cms() { # succeeds when a rerun keeps the installed Atom CMS. Only another ATOM_REF moves it, and never over the owner's changes.
+    local cms=$HOTEL_ROOT/cms commit changes
+    if [ ! -d "$cms/.git" ]; then
+        if [ ! -f "$cms/.env" ]; then return 1; fi
+        [ "$ATOM_REF" = auto ] || die "ATOM_REF cannot change $cms, because it has no .git folder. Run the installer again without ATOM_REF."
+        return 0
+    fi
+    # A download that did not finish has no commit yet.
+    if ! cms_git rev-parse -q --verify 'HEAD^{commit}'; then return 1; fi
+    if [ "$ATOM_REF" = auto ]; then return 0; fi
+    commit=$(atom_ref_commit "$ATOM_REF") || die "Could not find $ATOM_REF in $ATOM_REPO. Check the name and the server's internet connection."
+    if [ "$commit" = "$(cms_base_commit)" ]; then
+        ATOM_CMS=$ATOM_REF
+        return 0
+    fi
+    changes=$(cms_changed_files && cms_own_commits) || die "Could not read the state of $cms. See $LOG"
+    if [ -n "$changes" ]; then
+        die "You changed files in $cms, and ATOM_REF=$ATOM_REF would replace them. Run the installer again without ATOM_REF. Then update with a backup: sudo ATOM_REF=$ATOM_REF plusemu-update --update-cms"
+    fi
+    return 1
+}
+
+cms_git() { git -c "safe.directory=$HOTEL_ROOT/cms" -C "$HOTEL_ROOT/cms" --no-optional-locks "$@"; }
+
+cms_changed_files() { cms_git status --porcelain --untracked-files=no; }
+
+cms_own_commits() { # the commits of the installed Atom CMS that the owner made, newest first
+    # The installer downloads single commits, which git lists in .git/shallow. A download by the owner leaves remote branches or tags.
+    cms_git rev-list HEAD --not --remotes --tags | { grep -vxF -f <(cat "$HOTEL_ROOT/cms/.git/shallow" 2> /dev/null) || true; }
+}
+
+cms_base_commit() { # the Atom CMS commit that the installed website, with the owner's commits on top, comes from
+    cms_git rev-list HEAD | { grep -vxF -f <(cms_own_commits) || true; } | sed -n 1p
+}
+
+atom_ref_commit() { # atom_ref_commit <branch, tag or full commit>: the commit it is at now
+    local refs
+    if [[ $1 =~ ^[0-9a-f]{40}$ ]]; then
+        printf '%s' "$1"
+        return
+    fi
+    refs=$(git ls-remote "$ATOM_REPO" "$1" "refs/tags/$1^{}") || return 1
+    awk -v ref="$1" '{ commit[$2] = $1 }
+        END {
+            count = split("refs/tags/" ref "^{} refs/tags/" ref " refs/heads/" ref " " ref, names, " ")
+            for (i = 1; i <= count; i++) if (names[i] in commit) { print commit[names[i]]; exit 0 }
+            exit 1
+        }' <<< "$refs"
+}
+
+has_user_currencies() { grep -qs 'CREATE TABLE `user_currencies`' "$1/Database/FreshInstall.sql"; } # has_user_currencies <emulator dir>
+
+atom_cms_ref() { # atom_cms_ref [emulator dir]: ATOM_REF when set, ATOM_CMS_PIN for an emulator without user_currencies, otherwise the newest release
     if [ "$ATOM_REF" != auto ]; then
         printf '%s' "$ATOM_REF"
     # Newer Atom CMS reads user_currencies (PlusEMU migration 59); older emulator releases need the last commit before that.
-    elif ! grep -qs 'CREATE TABLE `user_currencies`' "$1/Database/FreshInstall.sql"; then
+    elif [ -n "${1:-}" ] && ! has_user_currencies "$1"; then
         printf '%s' "$ATOM_CMS_PIN"
     else
         release_version "$ATOM_CMS_REPO" ''
@@ -2657,7 +2713,7 @@ build_website_themes() { # build_website_themes <active theme>: run in the websi
 }
 
 # In a Rust hotel, Atom CMS serves housekeeping only. Its scheduler stays: atom-rust's scheduled tasks are the same ones.
-headless_cms() { # the headless settings and the housekeeping build; the caller caches the settings
+headless_cms() { # the headless settings; the caller caches them
     local cms=$HOTEL_ROOT/cms site
     site=$(site_url)
     set_env "$cms/.env" ATOM_MODE headless
@@ -2665,6 +2721,10 @@ headless_cms() { # the headless settings and the housekeeping build; the caller 
     set_env "$cms/.env" ATOM_CORS_ORIGINS "$site"
     # atom-rust names its session cookie from APP_NAME too, so the same name would sign the owner out of one of them.
     set_env "$cms/.env" SESSION_COOKIE atom_housekeeping_session
+}
+
+build_housekeeping() {
+    local cms=$HOTEL_ROOT/cms
     if [ ! -d "$cms/node_modules" ]; then (cd "$cms" && npm ci --no-audit --no-fund); fi
     (cd "$cms" && npm run build:housekeeping)
 }
@@ -2684,6 +2744,7 @@ stage_cms() { # stage_cms <ref> <dir>: a copy of the installed Atom CMS at that 
     # Exit code 1 only means a file changed while it was read, for example the website's log.
     tar -C "$HOTEL_ROOT/cms" --exclude=./node_modules --warning=no-file-changed -cf - . | tar -C "$dir" -xpf - || [ "$?" = 1 ] ||
         die "Could not copy Atom CMS. Nothing was changed. Details: $LOG"
+    { [ -f "$dir/artisan" ] && [ -d "$dir/.git" ]; } || die "The copy of Atom CMS is incomplete. Nothing was changed. Details: $LOG"
     # The old code's cached paths and packages.
     rm -f "$dir"/bootstrap/cache/*.php
     clone "$ATOM_REPO" "$1" "$dir" || die "Could not download Atom CMS $1. Nothing was changed. Try again later."
@@ -2701,15 +2762,15 @@ stage_cms() { # stage_cms <ref> <dir>: a copy of the installed Atom CMS at that 
 install_staged_cms() { # install_staged_cms <dir> <old dir>: the database update, then the staged website in place of the installed one
     local cms=$HOTEL_ROOT/cms path
     (cd "$1" && php artisan migrate --force) || die "The Atom CMS database update failed. Details: $LOG"
-    # The files that change while the website runs move from the installed website into the new one.
+    # The old website leaves its place first, so it never runs without its settings. Then the files that change while it runs move into the new one.
+    mv "$cms" "$2"
     for path in .env storage public/assets/images/generated-logos; do
-        if [ -e "$cms/$path" ]; then
+        if [ -e "$2/$path" ]; then
             rm -rf "${1:?}/$path"
             mkdir -p "$(dirname "$1/$path")"
-            mv "$cms/$path" "$1/$path"
+            mv "$2/$path" "$1/$path"
         fi
     done
-    mv "$cms" "$2"
     mv "$1" "$cms"
     (cd "$cms" && php artisan optimize:clear)
     optimize_cms
@@ -2721,7 +2782,10 @@ install_cms() {
     local cms=$HOTEL_ROOT/cms env=$HOTEL_ROOT/cms/.env
     export COMPOSER_ALLOW_SUPERUSER=1 COMPOSER_NO_INTERACTION=1
     cd "$cms"
-    [ -f "$env" ] || cp .env.example "$env"
+    if [ ! -f "$env" ]; then
+        cp .env.example "$env"
+        set_env "$env" APP_LOCALE "${HOTEL_LANGUAGE:-en}"
+    fi
     set_env "$env" APP_NAME "$HOTEL_NAME"
     set_env "$env" APP_ENV production
     set_env "$env" APP_DEBUG false
@@ -2745,7 +2809,6 @@ install_cms() {
     set_env "$env" SESSION_SECURE_COOKIE "$https"
     set_env "$env" TRUSTED_PROXIES 127.0.0.1
     if [ "${AIR_READY:-0}" = 1 ]; then set_env "$env" AIR_CLIENT_ENABLED true; fi
-    set_env "$env" APP_LOCALE "${HOTEL_LANGUAGE:-en}"
     chmod 640 "$env"
 
     composer install --no-dev --optimize-autoloader
@@ -2785,7 +2848,10 @@ UPDATE website_settings SET value = CASE \`key\`
 WHERE \`key\` IN ('nitro_path', 'rcon_ip', 'rcon_port', 'badges_path', 'furniture_icons_path');
 EOF
     website_avatars
-    if rust_on; then headless_cms; fi
+    if rust_on; then
+        headless_cms
+        build_housekeeping
+    fi
     php artisan optimize:clear
     php artisan optimize
     chown -R www-data:www-data storage bootstrap/cache
@@ -2820,10 +2886,15 @@ stage_atom_nuxt() { # stage_atom_nuxt <version> <theme> <dir>
 }
 
 atom_rust_env() { # atom_rust_env <atom-rust dir>: its .env, from the release's example, with the hotel's settings and the website's key
-    local dir=$1 env=$1/.env cms=$HOTEL_ROOT/cms site https=true line logos=$HOTEL_ROOT/cms/public/assets/images/generated-logos
+    local dir=$1 env=$1/.env cms=$HOTEL_ROOT/cms site https=true line locale logos=$HOTEL_ROOT/cms/public/assets/images/generated-logos
     site=$(site_url)
     if is_local; then https=false; fi
-    [ -f "$env" ] || cp "$dir/.env.example" "$env"
+    if [ -f "$env" ]; then
+        locale=$(env_value "$env" APP_LOCALE)
+    else
+        cp "$dir/.env.example" "$env"
+        locale=$(env_value "$cms/.env" APP_LOCALE)
+    fi
     # Sessions and the cache live in Redis: atom-rust's database sessions do not fit the tables it shares with Atom CMS.
     while IFS= read -r line; do set_env "$env" "${line%%=*}" "${line#*=}"; done <<EOF
 APP_NAME=$HOTEL_NAME
@@ -2831,7 +2902,7 @@ APP_ENV=production
 APP_DEBUG=false
 APP_URL=$site
 APP_KEY=$(env_value "$cms/.env" APP_KEY)
-APP_LOCALE=${HOTEL_LANGUAGE:-en}
+APP_LOCALE=${locale:-${HOTEL_LANGUAGE:-en}}
 DATABASE_URL=mariadb://hotel:$(jq -rn --arg password "$DB_PASSWORD" '$password | @uri')@127.0.0.1:3306/plus
 DB_CONNECTION=mariadb
 SERVER_HOST=127.0.0.1
@@ -4767,12 +4838,13 @@ language_furni_names() { # the furniture table's names in the active language, o
 language_website() { # the website's default language; a visitor still gets their browser's language when the website has it
     local env=$HOTEL_ROOT/cms/.env
     [ -f "$env" ] || return 0
-    if grep -qxF "APP_LOCALE=\"$HOTEL_LANGUAGE\"" "$env"; then return 0; fi
+    if [ "$(env_value "$env" APP_LOCALE)" = "$HOTEL_LANGUAGE" ] &&
+        { [ ! -f "$HOTEL_ROOT/atom-rust/.env" ] || [ "$(env_value "$HOTEL_ROOT/atom-rust/.env" APP_LOCALE)" = "$HOTEL_LANGUAGE" ]; }; then return 0; fi
     website_setting APP_LOCALE "$HOTEL_LANGUAGE"
     (cd "$HOTEL_ROOT/cms" && php artisan optimize:clear && php artisan optimize) || say "      ${yellow}The website reads its new language after: cd $HOTEL_ROOT/cms && sudo php artisan optimize${reset}"
 }
 
-language_apply() { # language_apply <restart>: the hotel in the chosen language; with restart=1 a running emulator restarts when its settings or names changed
+language_apply() { # language_apply <restart>: the client, the emulator and the furniture names in the hotel's language; with restart=1 a running emulator restarts when its settings or names changed
     local config=$HOTEL_ROOT/emulator/Config/config.json before changed=0 name
     name=$(language_name "${HOTEL_LANGUAGE:-en}")
     if [ "${HOTEL_LANGUAGE:-en}" = en ]; then
@@ -4786,7 +4858,6 @@ language_apply() { # language_apply <restart>: the hotel in the chosen language;
     fi
     if [ "$(language_active)" != en ]; then language_product_data; fi
     language_client_config "$HOTEL_ROOT/client/configuration/renderer-config.json"
-    language_website
     if [ -f "$config" ]; then
         before=$(cat "$config")
         language_emulator_config "$config"
@@ -4825,6 +4896,7 @@ language_main() { # --language <code> on an installed hotel: switch its language
     save_state
     TOTAL_STEPS=1
     step "Switching the hotel to $(language_name "$HOTEL_LANGUAGE")"
+    language_website
     language_apply 1
     say ""
     if [ "$(language_active)" = "$HOTEL_LANGUAGE" ]; then
@@ -5810,6 +5882,94 @@ use_current_habbicons() {
     esac
 }
 
+# While an update can still go back to its backup, nothing may write to the hotel database: a restore would undo it.
+
+paused_file() { printf '%s/update-paused' "${STATE_FILE%/*}"; } # what pause_hotel stopped. It stays when an update is killed, so the next run starts everything again.
+
+service_stopped() { [ "$(systemctl is-active "$1" 2> /dev/null || true)" = inactive ]; } # a service that keeps crashing does not count as stopped
+
+pause_hotel() { # stop everything that writes to the hotel database and remember what ran
+    local file service
+    file=$(paused_file)
+    touch "$file" || return 1
+    for service in plus-manager plusemu atom-nuxt atom-rust; do
+        if [ "$service" != plusemu ] && [ ! -f "$UNIT_DIR/$service.service" ]; then continue; fi
+        if service_stopped "$service"; then continue; fi
+        if [ "${HOTEL_PAUSED:-0}" = 0 ] && ! grep -qx "$service" "$file"; then echo "$service" >> "$file" || return 1; fi
+        systemctl stop "$service" || return 1
+    done
+    pause_website "$HOTEL_ROOT/cms" || return 1
+    if [ "${HOTEL_PAUSED:-0}" = 0 ]; then finish_website_work; fi
+    HOTEL_PAUSED=1
+}
+
+resume_hotel() { # start what pause_hotel stopped
+    local file service
+    file=$(paused_file)
+    [ -f "$file" ] || return 0
+    resume_website
+    for service in plusemu atom-rust atom-nuxt plus-manager; do
+        if grep -qx "$service" "$file"; then
+            systemctl start "$service" || say "      ${yellow}Could not start $service. See: journalctl -u $service -n 100${reset}"
+        fi
+    done
+    rm -f "$file"
+    HOTEL_PAUSED=0
+}
+
+hotel_ran() { grep -qsx "$1" "$(paused_file)"; } # hotel_ran <service>: pause_hotel stopped it
+
+pause_website() { # pause_website <website dir>: every request gets a short notice, and Laravel's scheduler waits. The owner's own maintenance mode moves aside.
+    local dir=$1/storage/framework file
+    [ -d "$dir" ] || return 0
+    for file in maintenance.php down; do
+        if [ -e "$dir/$file" ] && ! grep -q plusemu-update "$dir/$file"; then mv "$dir/$file" "$dir/$file.owner" || return 1; fi
+    done
+    # Laravel's own maintenance page still lets payment messages through, so this one stops every request.
+    cat > "$dir/maintenance.php" <<'PHP' || return 1
+<?php // plusemu-update
+http_response_code(503);
+header('Content-Type: text/html; charset=utf-8');
+header('Cache-Control: no-store');
+header('Retry-After: 60');
+exit('<!doctype html><title>Update</title><p>The hotel is being updated. Please try again in a few minutes.</p>');
+PHP
+    echo '{"status": 503, "updater": "plusemu-update"}' > "$dir/down" || return 1
+    chmod 644 "$dir/maintenance.php" "$dir/down"
+}
+
+resume_website() {
+    local dir=$HOTEL_ROOT/cms/storage/framework file
+    for file in maintenance.php down; do
+        if grep -qs plusemu-update "$dir/$file"; then rm -f "$dir/$file"; fi
+        if [ -e "$dir/$file.owner" ]; then mv "$dir/$file.owner" "$dir/$file"; fi
+    done
+}
+
+finish_website_work() { # end the pages and wait for the scheduled tasks that started before the pause
+    systemctl reload "php$PHP-fpm" || true
+    for _ in $(seq 1 60); do
+        # Queue workers never end, but they wait while the website is paused.
+        pgrep -u www-data -af artisan | grep -v 'queue:' || return 0
+        sleep 1
+    done
+}
+
+check_archive() { # check_archive <archive> [entry]...: the archive can be read to its end and holds these files and folders
+    local list entry result=0
+    list=$(mktemp) || return 1
+    tar -tf "$1" > "$list" || result=1
+    shift
+    for entry in "$@"; do
+        if ! grep -qxF -e "$entry" -e "$entry/" "$list"; then
+            echo "The archive misses $entry"
+            result=1
+        fi
+    done
+    rm -f "$list"
+    return "$result"
+}
+
 create_snapshot() { # create_snapshot [with the hotel files: 0|1] [with the website: 0|1]: sets SNAPSHOT to a new backup
     SNAPSHOT=$BACKUP_ROOT/$(date -u +%Y%m%d-%H%M%S-%N)
     local partial=$SNAPSHOT.partial
@@ -5823,36 +5983,68 @@ create_snapshot() { # create_snapshot [with the hotel files: 0|1] [with the webs
         if [ -e "$HOTEL_ROOT/$part" ]; then parts+=("$part"); fi
     done
     tar -C "$HOTEL_ROOT" --exclude=emulator/backups --warning=no-file-changed -czf "$partial/files.tar.gz" "${parts[@]}" || [ "$?" = 1 ]
-    if [ "${1:-0}" = 1 ]; then tar -C "$HOTEL_ROOT" -cf "$partial/hotel-files.tar" hotel-files; fi
-    # node_modules is only needed to build the website again.
+    check_archive "$partial/files.tar.gz" "${parts[@]}" 'emulator/Plus Emulator' || die "The backup of the program files is incomplete. Nothing was changed. Details: $LOG"
+    if [ "${1:-0}" = 1 ]; then
+        tar -C "$HOTEL_ROOT" -cf "$partial/hotel-files.tar" hotel-files
+        check_archive "$partial/hotel-files.tar" hotel-files || die "The backup of the hotel files is incomplete. Nothing was changed. Details: $LOG"
+    fi
+    # node_modules is only needed to build the website again. The files of the pause must not come back with a restore.
     if [ "${2:-0}" = 1 ]; then
-        tar -C "$HOTEL_ROOT" --exclude=cms/node_modules --warning=no-file-changed -czf "$partial/cms.tar.gz" cms || [ "$?" = 1 ]
+        tar -C "$HOTEL_ROOT" --exclude=cms/node_modules --exclude=cms/storage/framework/down --exclude=cms/storage/framework/maintenance.php \
+            --warning=no-file-changed -czf "$partial/cms.tar.gz" cms || [ "$?" = 1 ]
+        parts=(cms)
+        for part in cms/.env cms/.git cms/artisan cms/storage; do
+            if [ -e "$HOTEL_ROOT/$part" ]; then parts+=("$part"); fi
+        done
+        check_archive "$partial/cms.tar.gz" "${parts[@]}" || die "The backup of the website is incomplete. Nothing was changed. Details: $LOG"
     fi
     if [ -f "$VERSIONS_FILE" ]; then cp "$VERSIONS_FILE" "$partial/versions.env"; fi
+    find "$partial" -type f ! -name contents -printf '%f\n' > "$partial/contents"
     mv "$partial" "$SNAPSHOT"
 }
 
-restore_snapshot() { # restore_snapshot <backup dir> <restore the database: 0|1>
-    local snapshot=$1 staging=$HOTEL_ROOT/.restore
-    systemctl stop plusemu || return 1
-    if [ -f "$UNIT_DIR/atom-rust.service" ]; then systemctl stop atom-rust atom-nuxt || return 1; fi
+check_snapshot() { # check_snapshot <backup dir>: every file of the backup is there and can be read; says which one is not
+    local dir=$1 file wanted saved
+    wanted=$(printf '%s\n' files.tar.gz database.sql.gz; find "$dir" -type f \( -name '*.gz' -o -name '*.tar' \) -printf '%f\n')
+    if [ -f "$dir/contents" ]; then
+        wanted+=$'\n'$(< "$dir/contents")
+    else
+        # Older backups have no list of their files. When Atom CMS changed after the backup, the backup must hold the previous one.
+        saved=$(sed -n "s/^ATOM_CMS='\(.*\)'$/\1/p" "$dir/versions.env" 2> /dev/null) || saved=
+        if [ -n "$saved" ] && [ "$saved" != "${ATOM_CMS:-}" ]; then wanted+=$'\n'cms.tar.gz; fi
+    fi
+    while IFS= read -r file; do
+        if [ ! -s "$dir/$file" ]; then
+            say "  ${red}The backup misses $dir/$file.${reset}"
+            return 1
+        fi
+        case $file in
+            *.sql.gz) gzip -t "$dir/$file" ;;
+            *.tar | *.tar.gz) check_archive "$dir/$file" ;;
+        esac || { say "  ${red}$dir/$file is damaged.${reset}"; return 1; }
+    done < <(sort -u <<< "$wanted")
+}
+
+restore_snapshot() { # restore_snapshot <backup dir> <restore the database: 0|1>: the hotel stays paused after it
+    local snapshot=$1 staging=$HOTEL_ROOT/.restore part
+    # Everything is unpacked before the first change, so a damaged backup leaves the hotel as it is.
     rm -rf "$staging" && mkdir -p "$staging" || return 1
     tar xzf "$snapshot/files.tar.gz" -C "$staging" || return 1
-    if [ -f "$snapshot/hotel-files.tar" ]; then
-        tar xf "$snapshot/hotel-files.tar" -C "$staging" || return 1
+    if [ -f "$snapshot/hotel-files.tar" ]; then tar xf "$snapshot/hotel-files.tar" -C "$staging" || return 1; fi
+    if [ -f "$snapshot/cms.tar.gz" ]; then tar xzf "$snapshot/cms.tar.gz" -C "$staging" || return 1; fi
+    pause_hotel || return 1
+    if [ -d "$staging/hotel-files" ]; then
         rm -rf "$HOTEL_ROOT/hotel-files" && mv "$staging/hotel-files" "$HOTEL_ROOT/" || return 1
     fi
     if [ -d "$HOTEL_ROOT/emulator/backups" ] && [ ! -e "$staging/emulator/backups" ]; then
         mv "$HOTEL_ROOT/emulator/backups" "$staging/emulator/backups" || return 1
     fi
-    local part
     for part in emulator client client-themes atom-rust atom-nuxt; do
         rm -rf "${HOTEL_ROOT:?}/$part" || return 1
         if [ -d "$staging/$part" ]; then mv "$staging/$part" "$HOTEL_ROOT/" || return 1; fi
     done
     if [ -f "$snapshot/cms.tar.gz" ]; then
-        tar xzf "$snapshot/cms.tar.gz" -C "$staging" || return 1
-        rm -rf "$HOTEL_ROOT/cms" && mv "$staging/cms" "$HOTEL_ROOT/" && optimize_cms || return 1
+        pause_website "$staging/cms" && rm -rf "$HOTEL_ROOT/cms" && mv "$staging/cms" "$HOTEL_ROOT/" && optimize_cms || return 1
     # The website's settings are cached, so changed ones are cached again.
     elif [ -f "$staging/cms/.env" ] && ! cmp -s "$staging/cms/.env" "$HOTEL_ROOT/cms/.env"; then
         cat "$staging/cms/.env" > "$HOTEL_ROOT/cms/.env" && optimize_cms || return 1
@@ -5868,12 +6060,9 @@ restore_snapshot() { # restore_snapshot <backup dir> <restore the database: 0|1>
     else
         rm -f "$VERSIONS_FILE"
     fi
-    if [ -d "$HOTEL_ROOT/atom-rust" ]; then
-        systemctl restart atom-rust atom-nuxt || return 1
-    elif [ -f "$UNIT_DIR/atom-rust.service" ]; then
+    if [ ! -d "$HOTEL_ROOT/atom-rust" ] && [ -f "$UNIT_DIR/atom-rust.service" ]; then
         systemctl disable --now atom-rust atom-nuxt || true
     fi
-    systemctl start plusemu
 }
 
 prune_snapshots() {
@@ -5882,25 +6071,26 @@ prune_snapshots() {
     find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*' | sort | head -n -"$KEEP_BACKUPS" | xargs -r -d '\n' rm -rf
 }
 
-finish_update() { # the EXIT trap: undo an unfinished update and remove temporary files
+finish_update() { # the EXIT trap: undo an unfinished update, start the hotel again and remove temporary files
     local snapshot=${RESTORE_FROM:-}
     RESTORE_FROM=
+    # A second Ctrl+C must not stop the restore halfway.
+    trap '' INT TERM
     rm -rf "${INSTALLER_TMP:-}"
     if [ -n "$snapshot" ]; then
         say ""
         say "  Restoring the previous version from $snapshot ..."
-        if restore_snapshot "$snapshot" "$RESTORE_DATABASE"; then
+        if check_snapshot "$snapshot" && restore_snapshot "$snapshot" "$RESTORE_DATABASE"; then
             say "  ${green}Your hotel was restored to the version it had before this update.${reset}"
         else
-            systemctl start plusemu || true
+            resume_hotel
             say "  ${red}${bold}The automatic restore failed.${reset} Your backup is in $snapshot"
             say "  (files.tar.gz and database.sql.gz). The previous files are also in ${WORK:-$HOTEL_ROOT}."
             say "  Ask for help on DevBest with the log: $LOG"
             return
         fi
-    elif [ "${EMULATOR_STOPPED:-0}" = 1 ]; then
-        systemctl start plusemu || true
     fi
+    if [ "${CHECK_ONLY:-0}" = 0 ]; then resume_hotel; fi
     rm -rf "${WORK:-}"
 }
 
@@ -5976,6 +6166,7 @@ rollback_update() {
     if rust_on && ! grep -q "^ATOM_RUST='." "$target/versions.env" 2> /dev/null; then
         die "The newest backup is from before the switch to the Rust website, and a rollback cannot take the website back to PHP. Nothing was changed."
     fi
+    check_snapshot "$target" || die "The newest backup cannot be restored. Nothing was changed."
     name=${target##*/}
     if [ -f "$target/versions.env" ]; then
         versions=$(EMULATOR_VERSION=unknown CLIENT_VERSION=unknown
@@ -5986,6 +6177,7 @@ rollback_update() {
     say ""
     say "${bold}Restore the backup from ${name:0:4}-${name:4:2}-${name:6:2} ${name:9:2}:${name:11:2} UTC${reset} ($versions)."
     say "  ${yellow}The database goes back to that moment too: game changes made since then are lost.${reset}"
+    say "  Players are disconnected, and the website is offline until the restore is done."
     if [ -f "$target/hotel-files.tar" ]; then
         with_hotel_files=1
         say "  ${yellow}The hotel files go back to that moment as well.${reset}"
@@ -5999,15 +6191,19 @@ rollback_update() {
     require_update_space "$with_hotel_files" "$with_cms"
     TOTAL_STEPS=2
     step "Backing up the current state"
-    systemctl stop plusemu
-    EMULATOR_STOPPED=1
+    pause_hotel || die "Could not stop the hotel. Nothing was changed. Details: $LOG"
     create_snapshot "$with_hotel_files" "$with_cms"
     ok "Saved in $SNAPSHOT"
     step "Restoring the backup"
     RESTORE_FROM=$SNAPSHOT RESTORE_DATABASE=1
     restore_snapshot "$target" 1 || die "Could not restore $target."
-    RESTORE_FROM='' EMULATOR_STOPPED=0
-    wait_for_emulator || die "The restored emulator didn't start. See: journalctl -u plusemu -n 100"
+    RESTORE_FROM=
+    local emulator_ran=0
+    if hotel_ran plusemu; then emulator_ran=1; fi
+    resume_hotel
+    if [ "$emulator_ran" = 1 ]; then
+        wait_for_emulator || die "The restored emulator didn't start. See: journalctl -u plusemu -n 100"
+    fi
     prune_snapshots
     ok "Restored $target"
     restored_client_themes
@@ -6069,6 +6265,7 @@ switch_to_rust() { # --rust on an installed PHP hotel: the website moves to Atom
     say "  The website changes to Atom Nuxt $latest_nuxt (the pages) and atom-rust $latest_rust (the API)."
     say "  Housekeeping stays at $(site_url)/housekeeping. Accounts, rooms and all other data stay."
     say "  A backup is made first. If a step fails, the hotel goes back to the PHP website."
+    say "  Players are disconnected, and the website is offline for a few minutes."
     confirm_update "Switch the website now?"
     if is_local; then check_local_ports; fi
     require_update_space
@@ -6078,9 +6275,12 @@ switch_to_rust() { # --rust on an installed PHP hotel: the website moves to Atom
     step "Downloading the Rust website"
     stage_atom_rust "$latest_rust" "$WORK/atom-rust"
     stage_atom_nuxt "$latest_nuxt" "${HOTEL_THEME:-dusk}" "$WORK/atom-nuxt"
+    install_redis
+    build_housekeeping
     ok "atom-rust $latest_rust and Atom Nuxt $latest_nuxt (${HOTEL_THEME:-dusk} theme)"
 
     step "Backing up your hotel"
+    pause_hotel || die "Could not stop the hotel. Nothing was changed. Details: $LOG"
     create_snapshot
     ok "Your hotel is saved in $SNAPSHOT"
     RESTORE_FROM=$SNAPSHOT RESTORE_DATABASE=1
@@ -6096,6 +6296,7 @@ switch_to_rust() { # --rust on an installed PHP hotel: the website moves to Atom
     step "Pointing the web server to the Rust website"
     use_rust_website || die "Could not change the website part of $NGINX_DIR/sites-available/hotel.conf: it was changed by hand, or nginx refused the change. See $LOG"
     RESTORE_FROM=
+    resume_hotel
     ok "nginx serves the Rust website at $(site_url)"
 
     step "Checking the hotel"
@@ -6123,9 +6324,27 @@ switch_to_rust() { # --rust on an installed PHP hotel: the website moves to Atom
     say ""
 }
 
+find_latest_cms() { # find_latest_cms [emulator dir]: sets latest_cms, and cms_state to new, current, kept (the emulator is too old for a new one) or unknown (could not check)
+    local commit
+    cms_state=unknown
+    latest_cms=$(atom_cms_ref "$@") || return 0
+    if [ "$ATOM_REF" != auto ]; then
+        # A branch keeps its name when it moves, so the commits decide.
+        commit=$(atom_ref_commit "$ATOM_REF") || return 0
+        if [ "$commit" = "$(cms_base_commit)" ]; then cms_state=current; else cms_state=new; fi
+    elif [ "$latest_cms" = "$ATOM_CMS_PIN" ]; then
+        cms_state=kept
+    elif [ "$ATOM_CMS" = "$latest_cms" ]; then
+        cms_state=current
+    else
+        cms_state=new
+    fi
+}
+
 update_main() {
     local check=0 action='' arg folder latest_emulator latest_client latest_assets latest_rust='' latest_nuxt='' latest_cms=''
-    local update_emulator=0 update_client=0 update_assets=0 update_rust=0 update_nuxt=0 update_cms=0 cms_changes=0 with_cms=0
+    local update_emulator=0 update_client=0 update_assets=0 update_rust=0 update_nuxt=0 update_cms=0 with_cms=0
+    local update_database=0 cms_state='' cms_changes=0 cms_commits=0 atom_ran=1 cms_command='sudo plusemu-update --update-cms'
     while [ "$#" -gt 0 ]; do
         arg=$1
         shift
@@ -6186,6 +6405,7 @@ update_main() {
     trap '' HUP
     trap 'exit 130' INT
     trap 'exit 143' TERM
+    CHECK_ONLY=$check
     trap 'finish_update; activity_stop' EXIT
 
     if [ "$action" = --rust ]; then
@@ -6218,11 +6438,17 @@ update_main() {
         if [ "$ATOM_NUXT" != "$latest_nuxt" ]; then update_nuxt=1; fi
     fi
     if [ -d "$HOTEL_ROOT/cms/.git" ]; then
-        latest_cms=$(atom_cms_ref "$HOTEL_ROOT/emulator") || die "Could not find the latest Atom CMS release. Check the server's internet connection."
+        if [ "$ATOM_REF" != auto ]; then cms_command="sudo ATOM_REF=$ATOM_REF plusemu-update --update-cms"; fi
+        # The emulator that this run installs decides which Atom CMS fits, not the one it replaces.
+        if [ "$update_emulator" = 1 ] || [ "$update_assets" = 1 ]; then find_latest_cms; else find_latest_cms "$HOTEL_ROOT/emulator"; fi
+        if [ "$cms_state" = unknown ] && [ "$with_cms" = 1 ]; then
+            die "Could not find the latest Atom CMS release. Check the server's internet connection and ATOM_REF. Nothing was changed."
+        fi
         # Atom CMS updates only on request, because owners often change its files.
-        if [ "$with_cms" = 1 ] && [ "$latest_cms" != "$ATOM_CMS_PIN" ] && [ "$ATOM_CMS" != "$latest_cms" ]; then
+        if [ "$with_cms" = 1 ] && [ "$cms_state" = new ]; then
             update_cms=1
-            cms_changes=$(git -C "$HOTEL_ROOT/cms" --no-optional-locks status --porcelain --untracked-files=no | wc -l)
+            cms_changes=$(cms_changed_files | wc -l)
+            cms_commits=$(cms_own_commits | wc -l)
         fi
     fi
     say ""
@@ -6262,12 +6488,18 @@ update_main() {
             say "  ${yellow}You changed $cms_changes Atom CMS file(s). The update replaces them with the new release's files.${reset}"
             say "  ${yellow}The backup keeps your versions. See them with: sudo git -C $HOTEL_ROOT/cms status${reset}"
         fi
-    elif [ "$latest_cms" = "$ATOM_CMS_PIN" ]; then
+        if [ "$cms_commits" -gt 0 ]; then
+            say "  ${yellow}You made $cms_commits commit(s) of your own in Atom CMS. The new version does not have them.${reset}"
+            say "  ${yellow}The backup keeps them. See them with: sudo git -C $HOTEL_ROOT/cms log${reset}"
+        fi
+    elif [ "$cms_state" = kept ]; then
         say "  Atom CMS:           ${ATOM_CMS:-unknown} (kept: a newer Atom CMS needs a newer emulator)"
-    elif [ -n "$latest_cms" ] && [ "$ATOM_CMS" != "$latest_cms" ]; then
-        say "  Atom CMS:           ${ATOM_CMS:-unknown} -> $latest_cms available (update with: sudo plusemu-update --update-cms)"
-    elif [ -n "$latest_cms" ]; then
-        say "  Atom CMS:           $ATOM_CMS (up to date)"
+    elif [ "$cms_state" = new ]; then
+        say "  Atom CMS:           ${ATOM_CMS:-unknown} -> $latest_cms available (update with: $cms_command)"
+    elif [ "$cms_state" = current ]; then
+        say "  Atom CMS:           ${ATOM_CMS:-$latest_cms} (up to date)"
+    elif [ "$cms_state" = unknown ]; then
+        say "  Atom CMS:           ${ATOM_CMS:-unknown} (could not check for a new version; it stays as it is)"
     fi
     manager_update_hint
     if [ "$update_emulator" = 0 ] && [ "$update_client" = 0 ] && [ "$update_assets" = 0 ] && [ "$update_rust" = 0 ] && [ "$update_nuxt" = 0 ] && [ "$update_cms" = 0 ]; then
@@ -6286,7 +6518,7 @@ update_main() {
     fi
     if [ "$check" = 1 ]; then
         say ""
-        say "  Install the update with: sudo plusemu-update"
+        if [ "$update_cms" = 1 ]; then say "  Install the update with: $cms_command"; else say "  Install the update with: sudo plusemu-update"; fi
         return
     fi
     if [ "$update_emulator" = 1 ]; then require_processor; fi
@@ -6295,7 +6527,10 @@ update_main() {
     if [ "$update_assets" = 1 ]; then
         say "  Stock hotel files are replaced by the new ones. Files you added to hotel-files are kept."
     fi
-    if [ "$update_emulator" = 1 ]; then say "  Players are disconnected for about a minute."; fi
+    if [ "$update_emulator" = 1 ] || [ "$update_cms" = 1 ] || [ "$update_rust" = 1 ]; then
+        update_database=1
+        say "  Players are disconnected, and the website is offline for a few minutes while the new versions are installed."
+    fi
     confirm_update "Update now?"
     # The installed client keeps its release's themes; a new client brings its own, so the question waits for its download.
     if [ "$update_client" = 0 ]; then select_client_themes "$HOTEL_ROOT/client-themes"; fi
@@ -6336,6 +6571,10 @@ update_main() {
         stage_atom_nuxt "$latest_nuxt" "${HOTEL_THEME:-dusk}" "$WORK/atom-nuxt"
         ok "Atom Nuxt $latest_nuxt"
     fi
+    if [ "$update_cms" = 1 ] && [ "$ATOM_REF" = auto ] && [ "$update_emulator" = 1 ] && ! has_user_currencies "$WORK/emulator"; then
+        update_cms=0
+        say "      ${yellow}Atom CMS stays at ${ATOM_CMS:-its version}: a newer Atom CMS needs a newer emulator than $latest_emulator.${reset}"
+    fi
     if [ "$update_cms" = 1 ]; then
         stage_cms "$latest_cms" "$WORK/cms"
         ok "Atom CMS $latest_cms (your settings and uploads are kept)"
@@ -6343,9 +6582,9 @@ update_main() {
     if [ "$update_client" = 1 ]; then select_client_themes "$WORK/client-themes"; fi
 
     step "Backing up your hotel"
-    if [ "$update_emulator" = 1 ]; then
-        systemctl stop plusemu
-        EMULATOR_STOPPED=1
+    if [ -f "$UNIT_DIR/atom-rust.service" ] && service_stopped atom-rust; then atom_ran=0; fi
+    if [ "$update_database" = 1 ]; then
+        pause_hotel || die "Could not stop the hotel. Nothing was changed. Details: $LOG"
     fi
     if [ "$update_assets" = 1 ]; then mkdir -p "$HOTEL_ROOT/hotel-files"; fi
     create_snapshot "$update_assets" "$update_cms"
@@ -6398,24 +6637,31 @@ update_main() {
     if [ "$update_nuxt" = 1 ]; then install_atom_nuxt "$WORK/atom-nuxt"; fi
     if [ "$update_rust" = 1 ] || [ "$update_nuxt" = 1 ]; then
         start_atom_services
-        ok "atom-rust $latest_rust and Atom Nuxt $latest_nuxt run (your .env and sessions are kept)"
+        ok "atom-rust $latest_rust and Atom Nuxt $latest_nuxt work (your .env and sessions are kept)"
+        # The emulator can still fail, so visitors change nothing before it runs.
+        if [ "$update_database" = 1 ] || [ "$atom_ran" = 0 ]; then systemctl stop atom-nuxt atom-rust; fi
     fi
 
-    step "Starting the emulator"
-    if [ "$update_emulator" = 1 ]; then
-        mkdir -p "$HOTEL_ROOT/camera" && chown plusemu:plusemu "$HOTEL_ROOT/camera"
+    step "Starting the hotel"
+    if [ "$update_emulator" = 1 ]; then mkdir -p "$HOTEL_ROOT/camera" && chown plusemu:plusemu "$HOTEL_ROOT/camera"; fi
+    if [ "$update_client" = 0 ]; then use_current_habbicons "$HOTEL_ROOT/client"; fi
+    if [ "$update_database" = 0 ]; then
+        ok "The emulator kept running"
+    elif hotel_ran plusemu; then
         systemctl start plusemu
         wait_for_emulator || die "The new emulator didn't start. See: journalctl -u plusemu -n 100"
-        EMULATOR_STOPPED=0
         ok "The emulator is running"
-        refresh_camera
     else
-        ok "The emulator kept running"
-        # The camera draws photos with the client, so it loads the new one.
-        if [ "$update_client" = 1 ]; then systemctl try-restart plusemu-camera; fi
+        ok "The emulator was stopped before the update, so it stays stopped. Start it with: sudo systemctl start plusemu"
     fi
-    if [ "$update_client" = 0 ]; then use_current_habbicons "$HOTEL_ROOT/client"; fi
     RESTORE_FROM=
+    resume_hotel
+    if [ "$update_emulator" = 1 ]; then
+        refresh_camera
+    # The camera draws photos with the client, so it loads the new one.
+    elif [ "$update_client" = 1 ]; then
+        systemctl try-restart plusemu-camera
+    fi
     if [ "${THEMES_SELECTED:-0}" = 1 ]; then remember_client_themes; fi
     # The update is done here, so a problem with the language pack never restores the previous version.
     if [ "$HOTEL_LANGUAGE" != en ] || [ "$FURNI_LANGUAGE" != en ]; then language_apply 1; fi
@@ -6587,6 +6833,8 @@ main() {
     install_camera
     install_cms
     if rust_on; then install_rust_website; fi
+    # A rerun without a chosen language keeps the website language that the owner set.
+    if [ -n "${LANGUAGE_OPTION:-${PLUSEMU_LANGUAGE:-}}" ]; then language_website; fi
     language_apply 1
     configure_web
     local offer_r2=no
@@ -6609,6 +6857,7 @@ main() {
         INSTALL_MANAGER=no manager_token=
         save_state
     fi
+    resume_hotel # after an update that was killed
     finish
 }
 
