@@ -423,7 +423,7 @@ try {
     # Without the source code the hotel still works; the owner gets the command to download it.
     Remove-Item $source -Recurse -Force
     $script:CloneFails = $true
-    $output = Install-RustWebsite 6>&1 | Out-String
+    $output = Install-RustWebsite 6>&1 | Out-String -Width 4096
     $script:CloneFails = $false
     Assert (-not (Test-Path (Join-Path $source 'atom-rust'))) 'A failed download left a source folder'
     Assert ($output.Contains('git clone --branch v0.2.0 https://github.com/atom-projects/atom-rust.git')) "The owner did not get the download command: $output"
