@@ -4,6 +4,8 @@ on:
     paths:
       - install.ps1
       - tests/manager*.ps1
+      - tests/update.ps1
+      - tests/rust.ps1
       - .github/workflows/windows-manager.yml
   workflow_dispatch:
 
@@ -19,6 +21,12 @@ jobs:
       - name: Check prompts and DNS
         shell: powershell
         run: ./tests/manager.ps1
+      - name: Check hotel updates
+        shell: powershell
+        run: ./tests/update.ps1
+      - name: Check Rust website updates
+        shell: powershell
+        run: ./tests/rust.ps1
       - name: Install Manager twice on an IIS hotel
         shell: powershell
         run: ./tests/manager-windows.ps1 -DisposableRunner
