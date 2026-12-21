@@ -1114,6 +1114,8 @@ killed_update() { # killed_update <moment> [option]...
     local status=$?
     set -e
     KILL_AT=''
+    # The programs that it started can end a moment later.
+    flock -w 30 "$LOCK_FILE" true
     [ "$status" = 137 ]
 }
 for name in mariadb-dump runuser php sql; do eval "real_$(declare -f "$name")"; done

@@ -171,6 +171,7 @@ function Invoke-Migration($Dir) {
 $script:BrokenTar = ''
 $script:LockedFile = ''
 function Invoke-Tar([string[]]$Arguments) {
+    $ErrorActionPreference = 'Continue'   # native stderr is not an error by itself
     if ($script:LockedFile -and $Arguments -cmatch '^-c' -and $Arguments -notcontains './artisan' -and $env:OS -ne 'Windows_NT') {
         & tar "--exclude=$(Split-Path $script:LockedFile -Leaf)" @Arguments 2>&1 | Out-Null
         return 1
