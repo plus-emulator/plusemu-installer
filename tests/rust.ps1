@@ -1,6 +1,7 @@
 # The Rust website (Atom Nuxt and atom-rust) on a new install and on an installed PHP hotel, against fake releases, services and IIS.
 # Load function definitions only; never execute the installer's entry point.
 $ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.IO.Compression.FileSystem
 $root = Split-Path $PSScriptRoot -Parent
 $tokens = $null; $parseErrors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile("$root/install.ps1", [ref]$tokens, [ref]$parseErrors)
