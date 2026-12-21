@@ -17,7 +17,7 @@ CAMERA_ENV=$TEST_DIR/etc/camera.env
 CAMERA_BROWSERS=$TEST_DIR/browsers
 CAMERA_APPARMOR=$TEST_DIR/apparmor
 mkdir -p "$TEST_DIR/fakebin" "$HOTEL_ROOT/emulator/Config" "$HOTEL_ROOT/emulator/CameraRenderer"
-for program in npm npx systemctl apparmor_parser nginx; do
+for program in npm npx apparmor_parser nginx; do
     printf '#!/usr/bin/env bash\necho "%s $*" >> "%s/calls"\n' "$program" "$TEST_DIR" > "$TEST_DIR/fakebin/$program"
 done
 # Under `sudo ... | tee`, a child that reads the terminal is stopped for good, so npx must not get the terminal.
@@ -29,8 +29,10 @@ runuser() { echo "runuser $*" >> "$TEST_DIR/calls"; [ "$SANDBOX" = works ]; }
 chown() { :; }
 install() { if [ "$1" = -d ]; then mkdir -p "${@: -1}"; fi; }
 port_answers() { [ "$1" = 3921 ]; }
-# The service unit goes into the test folder instead of /etc.
-eval "$(declare -f camera_service | sed "s#/etc/systemd/system/plusemu-camera.service#$TEST_DIR/unit#")"
+UNIT_DIR=$TEST_DIR/systemd
+mkdir "$UNIT_DIR"
+# shellcheck source=tests/services.sh
+. "$ROOT/tests/services.sh"
 config=$HOTEL_ROOT/emulator/Config/config.json
 env_value() { sed -n "s/^$1=//p" "$CAMERA_ENV"; }
 
@@ -72,12 +74,26 @@ grep -q 'Players can take photos (service plusemu-camera)' "$TEST_DIR/terminal"
 [ "$(env_value CAMERA_UI_CONFIG)" = "$HOTEL_ROOT/client/configuration/ui-config.json" ]
 [ "$(env_value CAMERA_CHROMIUM_SANDBOX)" = 1 ]
 [ "$(stat -c %a "$CAMERA_ENV")" = 600 ]
-grep -qx "WorkingDirectory=$HOTEL_ROOT/emulator/CameraRenderer" "$TEST_DIR/unit"
-grep -qx "EnvironmentFile=$CAMERA_ENV" "$TEST_DIR/unit"
-grep -qx 'User=plusemu' "$TEST_DIR/unit"
+grep -qx "WorkingDirectory=$HOTEL_ROOT/emulator/CameraRenderer" "$UNIT_DIR/plusemu-camera.service"
+grep -qx "EnvironmentFile=$CAMERA_ENV" "$UNIT_DIR/plusemu-camera.service"
+grep -qx 'User=plusemu' "$UNIT_DIR/plusemu-camera.service"
 grep -q 'npm ci --omit=dev' "$TEST_DIR/calls"
 grep -q 'npx playwright install --with-deps --only-shell chromium stdin=/dev/null' "$TEST_DIR/calls"
 grep -q 'systemctl restart plusemu-camera' "$TEST_DIR/calls"
+
+# After an update, the camera runs again with the files of the new emulator. A camera that the owner stopped stays stopped.
+: > "$TEST_DIR/calls"
+(add_camera_route() { :; }; add_avatar_route() { :; }; website_avatars() { :; }
+    refresh_camera
+    grep -q 'systemctl restart plusemu-camera' "$TEST_DIR/calls"
+    grep -q 'The camera is running' "$TEST_DIR/terminal"
+    systemctl disable --now plusemu-camera
+    : > "$CAMERA_ENV"
+    refresh_camera
+    [ "$(env_value CAMERA_RENDERER_SECRET)" = "$bearer" ]
+    [ -e "$TEST_DIR/stopped/plusemu-camera" ] && [ -e "$TEST_DIR/disabled/plusemu-camera" ]
+    grep -q 'it stays stopped' "$TEST_DIR/terminal"
+    systemctl enable --now plusemu-camera)
 
 # Where Chromium cannot use its sandbox, the service runs without it.
 SANDBOX=fails

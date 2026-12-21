@@ -28,6 +28,7 @@ UNIT_DIR=$TEST_DIR/systemd
 MANAGER_DIR=$TEST_DIR/plus-manager
 MIGRATION=ok
 NGINX_TEST=ok
+KILL_AT=''
 ATOM_REPO=file://$TEST_DIR/atom-source
 ATOM_MIGRATION=ok
 ATOM_BUILD=ok
@@ -39,25 +40,11 @@ printf 'flags\t\t: fpu sse2 pni cx16 ssse3 sse4_1 sse4_2 popcnt\n' > "$CPUINFO"
 load_installer_files() { TEMPLATES=$ROOT/templates; }
 chown() { printf '%s\n' "$*" >> "$TEST_DIR/chown"; }
 pgrep() { return 1; }
-# Every service runs until something stops it.
-mkdir -p "$TEST_DIR/stopped" "$UNIT_DIR"
+sleep() { :; }
+mkdir -p "$UNIT_DIR"
 touch "$UNIT_DIR/plus-manager.service"
-emulator_stops() { :; }
-systemctl() {
-    local service=${!#}
-    if [ "$1" = is-active ]; then
-        if [ -e "$TEST_DIR/stopped/$service" ]; then echo inactive; return 3; fi
-        echo active
-        return
-    fi
-    printf 'systemctl %s\n' "$*" >> "$TEST_DIR/calls"
-    case $1 in
-        stop)
-            touch "$TEST_DIR/stopped/$service"
-            if [ "$service" = plusemu ]; then emulator_stops; fi ;;
-        start | restart) rm -f "$TEST_DIR/stopped/$service" ;;
-    esac
-}
+# shellcheck source=tests/services.sh
+. "$ROOT/tests/services.sh"
 # The database is a file. Whatever runs in the hotel writes to it at the moments below, as players and visitors do.
 printf 'CREATE TABLE users (id INT);\n' > "$TEST_DIR/database"
 : > "$TEST_DIR/played"
@@ -68,7 +55,7 @@ players_play() {
     for writer in plusemu plus-manager website scheduler; do
         case $writer in
             website | scheduler) "${writer}_runs" || continue ;;
-            *) if [ -e "$TEST_DIR/stopped/$writer" ]; then continue; fi ;;
+            *) service_runs "$writer" || continue ;;
         esac
         printf '%s wrote %s\n' "$writer" "$(wc -l < "$TEST_DIR/played")" | tee -a "$TEST_DIR/database" >> "$TEST_DIR/played"
     done
@@ -76,11 +63,14 @@ players_play() {
 hotel_runs() { # hotel_runs [service that stays stopped]: everything runs, and the database has everything that players did
     local lost
     if ! website_runs || ! scheduler_runs; then echo 'the website is still paused'; return 1; fi
-    if [ "$(ls -A "$TEST_DIR/stopped")" != "${1:-}" ]; then echo "stopped: $(ls -A "$TEST_DIR/stopped")"; return 1; fi
-    if [ -e "$TEST_DIR/etc/update-paused" ]; then echo 'the pause was not removed'; return 1; fi
+    if [ "$(stopped_services)" != "${1:-}" ]; then echo "stopped: $(stopped_services)"; return 1; fi
+    if [ -n "$(disabled_services)" ]; then echo "disabled: $(disabled_services)"; return 1; fi
+    if [ -e "$TEST_DIR/etc/update-record" ]; then echo 'the record of the update was not removed'; return 1; fi
+    if ls -d "$HOTEL_ROOT"/.[a-z]* 2> /dev/null; then echo 'temporary files were left'; return 1; fi
     lost=$(grep -vxFf "$TEST_DIR/database" "$TEST_DIR/played") || true
     if [ -n "$lost" ]; then echo "lost: $lost"; return 1; fi
 }
+kill_at() { if [ "$KILL_AT" = "$1" ]; then kill -KILL "$UPDATE_PID" "$BASHPID"; fi; } # the update is killed at this moment
 nginx() { printf 'nginx %s\n' "$*" >> "$TEST_DIR/calls"; [ "$NGINX_TEST" = ok ]; }
 runuser() {
     printf 'runuser %s\n' "$*" >> "$TEST_DIR/calls"
@@ -92,6 +82,7 @@ runuser() {
 mariadb-dump() {
     echo dump >> "$TEST_DIR/calls"
     cat "$TEST_DIR/database"
+    echo '-- Dump completed on 2026-12-21 10:00:00'
     players_play
 }
 sql() {
@@ -125,6 +116,7 @@ curl() {
         if [[ $arg == http* ]]; then url=$arg; fi
         prev=$arg
     done
+    if [[ ${GITHUB:-} == offline && $url == https://github.com/* ]]; then return 6; fi
     case $url in
         https://github.com/plus-emulator/PlusEMU/releases/latest)
             printf 'https://github.com/plus-emulator/PlusEMU/releases/tag/%s' "$LATEST_EMULATOR" ;;
@@ -146,7 +138,13 @@ curl() {
             if [ -n "$out" ]; then cp "$file" "$out"; else cat "$file"; fi
             if [[ " $* " == *' -w '* ]]; then printf 200; fi ;;
         http://127.0.0.1:8080/*)
+            if grep -qs "UPDATE_STEP='checking'" "$TEST_DIR/etc/update-record"; then kill_at start; fi
+            if ! service_runs plusemu || [[ ${BROKEN_EMULATOR:-} && $(< "$emulator/Plus Emulator") == *"$BROKEN_EMULATOR" ]]; then
+                if [[ " $* " == *' -w '* ]]; then printf 000; fi
+                return 7
+            fi
             if [[ " $* " == *' -w '* ]]; then printf 200; fi ;;
+        http://127.0.0.1:8000/login) service_runs plus-manager ;;
         https://assets.test/air/*)
             [ -f "$RELEASES/air/${url##*/}" ] || return 22
             cp "$RELEASES/air/${url##*/}" "$out" ;;
@@ -344,15 +342,6 @@ hotel_runs
 # So does Ctrl+C.
 MIGRATION=ctrl-c
 fails --yes
-# The backup waits for a scheduled task of the website that already runs. A queue worker never ends, so it does not count.
-(
-    PHP=8.5
-    waited=0
-    pgrep() { echo '71 php artisan queue:work'; if [ "$waited" -lt 2 ]; then echo '72 php artisan schedule:run'; fi; }
-    sleep() { waited=$((waited + 1)); }
-    finish_website_work > "$TEST_DIR/website-work"
-    [[ $waited == 2 ]]
-)
 diff -r -x camera -x node_modules "$TEST_DIR/original" "$HOTEL_ROOT"
 hotel_runs
 find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d | sort | tail -1 | xargs rm -r
@@ -830,6 +819,12 @@ owner_commit mine-too.txt
 : > "$TEST_DIR/terminal"
 run_update --check --update-cms
 grep -Fq 'You made 2 commit(s) of your own in Atom CMS' "$TEST_DIR/terminal"
+# A tag on them changes nothing.
+git -C "$cms" tag my-theme
+: > "$TEST_DIR/terminal"
+run_update --check --update-cms
+grep -Fq 'You made 2 commit(s) of your own in Atom CMS' "$TEST_DIR/terminal"
+git -C "$cms" tag -d my-theme
 # The history that the owner downloaded is not their work.
 git -C "$cms" fetch -q --unshallow origin
 : > "$TEST_DIR/terminal"
@@ -885,23 +880,28 @@ hotel_runs
 
 # ---- a backup that is not complete is never used
 backups_before=$(snapshots)
-tar() { # tar writes the archive BROKEN_TAR without most of its files, and only warns about it
-    if [ -z "${BROKEN_TAR:-}" ] || [[ $* != *-czf* || $* != *"$BROKEN_TAR"* ]]; then command tar "$@"; return; fi
-    local file=$BROKEN_TAR arg
-    for arg in "$@"; do if [[ $arg == *"$file" ]]; then command tar -C "$HOTEL_ROOT" -czf "$arg" cms/.env; fi; done
+tar() { # tar writes the archive BROKEN_TAR without most of its files (TAR_CODE 0), or without one file that it could not read (1)
+    local arg
+    if [[ " $* " == *' -tf '* || " $* " == *' xzf '* || $* != *"$BROKEN_TAR"* ]]; then command tar "$@"; return; fi
+    if [ "$TAR_CODE" = 0 ]; then
+        for arg in "$@"; do if [[ $arg == *"$BROKEN_TAR" ]]; then command tar -C "$HOTEL_ROOT" -czf "$arg" cms/.env; fi; done
+        return
+    fi
+    command tar "$@" --exclude=photo.png --exclude=levels.dll
     return 1
 }
-for BROKEN_TAR in files.tar.gz cms.tar.gz; do
+for BROKEN in files.tar.gz:0 cms.tar.gz:0 files.tar.gz:1 cms.tar.gz:1; do
+    BROKEN_TAR=${BROKEN%:*} TAR_CODE=${BROKEN#*:}
     : > "$TEST_DIR/terminal"
     fails --yes --update-cms
-    grep -Fq 'is incomplete. Nothing was changed' "$TEST_DIR/terminal"
+    grep -Fq 'Nothing was changed' "$TEST_DIR/terminal"
     rm -r "$BACKUP_ROOT"/*.partial
     [[ $(snapshots) == "$backups_before" ]]
     diff -r -x camera -x node_modules "$TEST_DIR/before-atom" "$HOTEL_ROOT"
     hotel_runs
 done
 unset -f tar
-unset BROKEN_TAR
+unset BROKEN BROKEN_TAR TAR_CODE
 # Without --update-cms the update leaves the website alone and says how to update it.
 : > "$TEST_DIR/terminal"
 run_update --yes
@@ -940,14 +940,14 @@ diff -r -x camera -x node_modules "$TEST_DIR/atom-updated" "$HOTEL_ROOT"
 hotel_runs $'plus-manager\nplusemu'
 rm "$TEST_DIR/stopped/"*
 
-# A rollback stops before any change when the website of the backup is missing or damaged.
+# A rollback stops before any change when a file of the backup is missing, damaged or not complete.
 target=$(find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*' | sort | tail -1)
 cp "$target/cms.tar.gz" "$TEST_DIR/website.tar.gz"
-rollback_refused() {
+rollback_refused() { # rollback_refused [file]: the terminal names the file
     : > "$TEST_DIR/calls"
     : > "$TEST_DIR/terminal"
     fails --yes --rollback
-    grep -Fq cms.tar.gz "$TEST_DIR/terminal"
+    grep -Fq "${1:-cms.tar.gz}" "$TEST_DIR/terminal"
     grep -Fq 'Nothing was changed' "$TEST_DIR/terminal"
     if grep -q 'systemctl' "$TEST_DIR/calls"; then return 1; fi
     diff -r -x camera -x node_modules "$TEST_DIR/atom-updated" "$HOTEL_ROOT"
@@ -956,20 +956,30 @@ head -c 200 "$TEST_DIR/website.tar.gz" > "$target/cms.tar.gz"
 rollback_refused
 rm "$target/cms.tar.gz"
 rollback_refused
-# A backup from an older installer has no list of its files. Its saved version shows that the website changed after it.
-mv "$target/contents" "$TEST_DIR/contents"
-rollback_refused
-mv "$TEST_DIR/contents" "$target/contents"
 cp "$TEST_DIR/website.tar.gz" "$target/cms.tar.gz"
-
-# The next run starts everything that a killed update left stopped, and --check changes nothing.
-printf 'plusemu\nplus-manager\n' > "$TEST_DIR/etc/update-paused"
-touch "$TEST_DIR/stopped/plusemu" "$TEST_DIR/stopped/plus-manager"
-pause_website "$cms"
-run_update --check
-[[ -e $TEST_DIR/stopped/plusemu && -e $TEST_DIR/etc/update-paused ]]
-if website_runs; then exit 1; fi
-run_update --yes
+# One changed byte in a file of the archive is enough.
+cp "$target/files.tar.gz" "$TEST_DIR/files.tar.gz"
+printf 'x' >> "$target/files.tar.gz"
+rollback_refused files.tar.gz
+cp "$TEST_DIR/files.tar.gz" "$target/files.tar.gz"
+# A backup from an older installer has no checksums, so only its files and their structure count.
+mv "$target/SHA256SUMS" "$TEST_DIR/sums"
+tar -C "$HOTEL_ROOT" -czf "$target/cms.tar.gz" cms/.env
+rollback_refused
+rm "$target/cms.tar.gz"
+# Its saved version shows that the website changed after it.
+rollback_refused
+cp "$TEST_DIR/website.tar.gz" "$target/cms.tar.gz"
+cp "$target/database.sql.gz" "$TEST_DIR/database.sql.gz"
+printf 'x' | gzip > "$target/database.sql.gz"
+rollback_refused database.sql.gz
+cp "$TEST_DIR/database.sql.gz" "$target/database.sql.gz"
+# Such a backup still works when it is complete.
+run_update --yes --rollback
+diff -r -x camera -x node_modules "$TEST_DIR/before-atom" "$HOTEL_ROOT"
+run_update --yes --rollback
+diff -r -x camera -x node_modules "$TEST_DIR/atom-updated" "$HOTEL_ROOT"
+: > "$TEST_DIR/played"
 hotel_runs
 
 # A website that the owner put in maintenance mode stays in it, and the backup keeps that too.
@@ -1069,6 +1079,265 @@ if grep -q 'npm run build:dusk' "$TEST_DIR/calls"; then exit 1; fi
 grep -qx "ATOM_CMS='v1.3.0'" "$VERSIONS_FILE" && grep -qx "ATOM_RUST='v1.0.0'" "$VERSIONS_FILE"
 sed -i '/^BACKEND=/d' "$STATE_FILE"
 unset -f get_website_source start_atom_services
+
+# ---------------------------------------------------------------- an update that is killed, or that cannot be undone
+
+# Each case starts with the same hotel and a new emulator, client and website release.
+mkdir -p "$emulator/backups"
+printf 'dump\n' > "$emulator/backups/before-migration.sql"
+make_air_emulator_release v6.0.0
+make_client_release v7.0.0
+make_atom_release v1.4.0
+cp -a "$HOTEL_ROOT" "$TEST_DIR/before-kill"
+cp "$VERSIONS_FILE" "$TEST_DIR/versions-before-kill"
+emulator_stops() { :; }
+fresh_hotel() {
+    rm -rf "$HOTEL_ROOT" "$BACKUP_ROOT" "$TEST_DIR"/{stopped,disabled}/* "$TEST_DIR/etc/update-record"
+    cp -a "$TEST_DIR/before-kill" "$HOTEL_ROOT"
+    cp "$TEST_DIR/versions-before-kill" "$VERSIONS_FILE"
+    printf 'CREATE TABLE users (id INT);\n' > "$TEST_DIR/database"
+    : > "$TEST_DIR/played"
+    : > "$TEST_DIR/calls"
+    : > "$TEST_DIR/terminal"
+    MIGRATION=ok KILL_AT='' BROKEN_SERVICES='' UNREADABLE_SERVICES=''
+    LATEST_EMULATOR=v6.0.0 LATEST_CLIENT=v7.0.0 LATEST_ATOM=v1.4.0
+}
+same_hotel() { diff -r -x camera -x node_modules "$TEST_DIR/before-kill" "$HOTEL_ROOT" && cmp "$TEST_DIR/versions-before-kill" "$VERSIONS_FILE"; }
+updated_hotel() {
+    [[ $(< "$emulator/Plus Emulator") == 'emulator v6.0.0' && $(< "$client/index.html") == 'client v7.0.0' && $(< "$emulator/backups/before-migration.sql") == dump ]]
+}
+# The program is killed in the middle of a command. Nothing of it runs after that.
+killed_update() { # killed_update <moment> [option]...
+    KILL_AT=$1
+    set +e
+    (set -e; UPDATE_PID=$BASHPID; update_main --yes "${@:2}") < /dev/null
+    local status=$?
+    set -e
+    KILL_AT=''
+    [ "$status" = 137 ]
+}
+for name in mariadb-dump runuser php sql; do eval "real_$(declare -f "$name")"; done
+mariadb-dump() { kill_at pause; real_mariadb-dump; }
+runuser() { if [[ $* == *--migrate* ]]; then players_play; kill_at migration; fi; real_runuser "$@"; }
+mv() {
+    if [[ ${FAILED_MOVE:-} && " $* " == *" $FAILED_MOVE "* ]]; then before_failed_move; return 1; fi
+    command mv "$@"
+    if [[ $1 == "$HOTEL_ROOT/emulator" ]]; then kill_at move; fi
+}
+before_failed_move() { :; }
+sql() {
+    if [ "$*" = plus ] && [ "${IMPORT:-ok}" = failed ]; then return 1; fi
+    real_sql "$@"
+}
+
+test_killed_after_pause() {
+    killed_update pause
+    if website_runs || service_runs plusemu; then return 1; fi
+    # --check changes nothing, and says what to do.
+    : > "$TEST_DIR/calls"
+    : > "$TEST_DIR/terminal"
+    run_update --check
+    grep -Fq 'did not finish' "$TEST_DIR/terminal"
+    grep -Fq 'Install the update with: sudo plusemu-update' "$TEST_DIR/terminal"
+    [[ ! -s "$TEST_DIR/calls" ]]
+    if service_runs plusemu; then return 1; fi
+    # Nothing was changed, so the next run only starts the hotel, also when it cannot look for new versions.
+    GITHUB=offline
+    fails --yes
+    GITHUB=''
+    if grep -q 'DROP DATABASE' "$TEST_DIR/calls"; then return 1; fi
+    same_hotel
+    hotel_runs
+    run_update --yes
+    updated_hotel
+    hotel_runs
+}
+test_killed_after_move() {
+    killed_update move
+    [[ ! -e "$emulator/Plus Emulator" ]]
+    if website_runs || service_runs plusemu; then return 1; fi
+    # The other options that change the hotel wait for the restore.
+    # shellcheck disable=SC2030
+    if (THEMES_ACTION='' client_themes_main) < /dev/null; then return 1; fi
+    grep -Fq 'sudo plusemu-update' "$TEST_DIR/terminal"
+    # A rollback goes back to the version before the update that was killed.
+    run_update --yes --rollback
+    same_hotel
+    hotel_runs
+    run_update --yes
+    updated_hotel
+    hotel_runs
+}
+test_killed_in_migration() {
+    killed_update migration --update-cms
+    : > "$TEST_DIR/calls"
+    LATEST_EMULATOR=v4.1.0 LATEST_CLIENT=v5.0.0 run_update --yes
+    grep -q 'DROP DATABASE' "$TEST_DIR/calls"
+    grep -Fqi 'restored to the version it had before' "$TEST_DIR/terminal"
+    same_hotel
+    hotel_runs
+}
+test_killed_at_start() {
+    # The new version is complete. It stays when its emulator runs, because players can be in the hotel already.
+    killed_update start
+    service_runs plusemu
+    players_play
+    : > "$TEST_DIR/calls"
+    run_update --yes
+    updated_hotel
+    if grep -q 'DROP DATABASE' "$TEST_DIR/calls"; then return 1; fi
+    hotel_runs
+    # Otherwise the previous version comes back.
+    fresh_hotel
+    killed_update start
+    BROKEN_EMULATOR=v6.0.0
+    LATEST_EMULATOR=v4.1.0 LATEST_CLIENT=v5.0.0 run_update --yes
+    same_hotel
+    # Players of the new version could play until the kill.
+    : > "$TEST_DIR/played"
+    hotel_runs
+}
+test_new_emulator_fails() {
+    BROKEN_EMULATOR=v6.0.0
+    fails --yes
+    same_hotel
+    hotel_runs
+}
+test_started_after_kill() {
+    # The owner starts the hotel by hand after a killed update. A restore would undo what players do from then on, so the owner decides.
+    killed_update migration
+    systemctl start plusemu
+    players_play
+    : > "$TEST_DIR/calls"
+    : > "$TEST_DIR/terminal"
+    fails --yes
+    grep -Fq 'sudo plusemu-update --rollback' "$TEST_DIR/terminal"
+    [[ ! -s "$TEST_DIR/calls" ]]
+    service_runs plusemu
+    run_update --yes --rollback
+    same_hotel
+    : > "$TEST_DIR/played"
+    hotel_runs
+}
+test_failed_recovery() {
+    MIGRATION=fail
+    IMPORT=failed
+    fails --yes
+    IMPORT=ok MIGRATION=ok
+    # The database is not complete, so nothing may start.
+    [[ $(stopped_services) == $'plus-manager\nplusemu' && $(disabled_services) == $'plus-manager\nplusemu' ]]
+    if website_runs || scheduler_runs; then return 1; fi
+    grep -Fq "Your backup is in $BACKUP_ROOT/" "$TEST_DIR/terminal"
+    grep -Fq 'try the restore again with: sudo plusemu-update' "$TEST_DIR/terminal"
+    LATEST_EMULATOR=v4.1.0 LATEST_CLIENT=v5.0.0 run_update --yes
+    same_hotel
+    hotel_runs
+}
+test_backups_of_the_emulator() {
+    # The program stops at a move, and the emulator's own database backups survive wherever they are then.
+    local target
+    for target in "$emulator" "$HOTEL_ROOT/client"; do
+        fresh_hotel
+        FAILED_MOVE=$target
+        fails --yes
+        FAILED_MOVE=''
+        LATEST_EMULATOR=v4.1.0 LATEST_CLIENT=v5.0.0 run_update --yes
+        [[ $(< "$emulator/backups/before-migration.sql") == dump ]]
+        same_hotel
+        hotel_runs
+    done
+}
+test_failed_client_move() {
+    # The emulator keeps running while only the client is updated, so its plugins save data that a restore must not touch.
+    LATEST_EMULATOR=v4.1.0
+    before_failed_move() { printf '{"xp": 7}\n' > "$emulator/plugins/.data/levels/state.json"; }
+    for FAILED_MOVE in "$HOTEL_ROOT/client" "$HOTEL_ROOT/client-themes"; do
+        : > "$TEST_DIR/calls"
+        fails --yes
+        [[ $(< "$emulator/plugins/.data/levels/state.json") == '{"xp": 7}' && $(< "$client/index.html") == 'client v5.0.0' ]]
+        if grep -Eq 'systemctl (stop|start|restart)|DROP DATABASE' "$TEST_DIR/calls"; then return 1; fi
+        hotel_runs
+    done
+    FAILED_MOVE=''
+    before_failed_move() { :; }
+}
+test_failed_start() {
+    BROKEN_SERVICES=plus-manager
+    fails --yes
+    updated_hotel
+    grep -Fq 'plus-manager' "$TEST_DIR/terminal"
+    if grep -Fq 'Your hotel is up to date' "$TEST_DIR/terminal"; then return 1; fi
+    [[ $(stopped_services) == plus-manager ]]
+    # The emulator stopped again without being asked to. Only what the update could not start belongs to the update.
+    touch "$TEST_DIR/stopped/plusemu"
+    BROKEN_SERVICES=''
+    systemctl start plus-manager
+    run_update --yes
+    if service_runs plusemu; then return 1; fi
+    rm "$TEST_DIR/stopped/plusemu"
+    hotel_runs
+}
+test_stopped_after_failed_start() {
+    BROKEN_SERVICES=plus-manager
+    fails --yes
+    BROKEN_SERVICES=''
+    run_update --yes
+    hotel_runs plus-manager
+}
+test_website_still_works() {
+    # The backup waits for the pages and tasks that started before the pause. An idle queue worker never ends, so it does not count.
+    local real_cms waited left
+    real_cms=$(realpath "$cms")
+    process_folder() { case $1 in 70) if [ "$waited" -lt "$left" ]; then echo /; fi ;; 71 | 72) echo "$real_cms" ;; 73) echo /srv/another-website ;; esac; }
+    pgrep() {
+        if [ "$1" = -P ]; then echo 70; return; fi
+        echo '71 php artisan queue:work'
+        echo '73 php artisan schedule:run'
+        if [ "$waited" -lt "$left" ]; then echo '72 php artisan schedule:run'; fi
+    }
+    sleep() { waited=$((waited + 1)); }
+    waited=0 left=2
+    finish_website_work
+    [[ $waited == 2 ]]
+    # A task that does not end within a minute stops the update before the backup.
+    waited=0 left=1000
+    : > "$TEST_DIR/calls"
+    fails --yes
+    grep -Fq 'did not finish its work within a minute' "$TEST_DIR/terminal"
+    if grep -q '^dump' "$TEST_DIR/calls"; then return 1; fi
+    same_hotel
+    hotel_runs
+    # So does a job that a queue worker still runs.
+    left=0
+    printf 'QUEUE_CONNECTION=database\n' >> "$cms/.env"
+    sql() { if [[ $* == *reserved_at* ]]; then echo 1; else real_sql "$@"; fi; }
+    fails --yes
+    grep -Fq 'a job in the queue' "$TEST_DIR/terminal"
+    if grep -q '^dump' "$TEST_DIR/calls"; then return 1; fi
+    hotel_runs
+}
+test_unreadable_state() {
+    for UNREADABLE_SERVICES in plusemu plus-manager php8.5-fpm; do
+        : > "$TEST_DIR/terminal"
+        fails --yes
+        grep -Fq 'Nothing was changed' "$TEST_DIR/terminal"
+        if grep -q '^dump' "$TEST_DIR/calls"; then return 1; fi
+        same_hotel
+        UNREADABLE_SERVICES=''
+        hotel_runs
+    done
+}
+RECOVERY_CASES=(killed_after_pause killed_after_move killed_in_migration killed_at_start new_emulator_fails started_after_kill failed_recovery
+    backups_of_the_emulator failed_client_move failed_start stopped_after_failed_start website_still_works unreadable_state)
+for name in "${RECOVERY_CASES[@]}"; do
+    fresh_hotel
+    # A subshell, so the changes of one case do not reach the next.
+    (test_"$name")
+done
+fresh_hotel
+LATEST_EMULATOR=v4.1.0 LATEST_CLIENT=v5.0.0 LATEST_ATOM=v1.3.0
+for name in mariadb-dump runuser php sql; do eval "$(declare -f "real_$name" | sed '1s/^real_//')"; done
+unset -f mv
 
 # ---------------------------------------------------------------- a new install
 

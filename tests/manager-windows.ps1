@@ -136,6 +136,56 @@ try {
             throw "The $path page did not use the system helper: $($page.Code) $($page.Output)"
         }
     }
+
+    # An update stops and starts the real services and IIS, and its backup uses the real mariadb-dump and tar.exe.
+    Import-Module WebAdministration
+    $script:Log = $UpdateLog
+    if (-not (Test-Path 'IIS:\AppPools\Hotel')) { New-WebAppPool -Name Hotel | Out-Null }
+    Set-ItemProperty IIS:\Sites\Hotel applicationPool Hotel
+    if ((Get-WebAppPoolState -Name Hotel).Value -ne 'Started') { Start-WebAppPool -Name Hotel }
+    $action = New-ScheduledTaskAction -Execute "$env:windir\System32\cmd.exe" -Argument '/c exit 0'
+    Register-ScheduledTask -TaskName 'Atom CMS scheduler' -Action $action -Trigger (New-ScheduledTaskTrigger -Once -At (Get-Date).AddDays(1)) -User 'SYSTEM' | Out-Null
+    New-Item -ItemType Directory -Force -Path "$HotelRoot/cms/storage/framework" | Out-Null
+    foreach ($file in '.env', 'artisan') { Set-Content "$HotelRoot/cms/$file" 'QUEUE_CONNECTION=database' }
+    Set-Content "$HotelRoot/client/index.html" 'client'
+    $script:Versions = [ordered]@{ EmulatorVersion = 'v1'; ClientVersion = 'v1'; AssetsVersion = 'v1' }
+    Save-Versions
+    function Assert-HotelState($Expected) {
+        $manager = Get-Service PlusManager
+        $found = "$($manager.Status) $($manager.StartType) $((Get-Website -Name Hotel).State) $((Get-WebAppPoolState -Name Hotel).Value) $((Get-ScheduledTask -TaskName 'Atom CMS scheduler').State)"
+        if ($found -ne $Expected) { throw "The hotel should be '$Expected', but it is '$found'." }
+        if ((Get-Service PlusManagerSystem).Status -ne 'Running') { throw 'The system helper must keep running.' }
+    }
+    function Invoke-Rollback {
+        $script:RollbackError = ''
+        try { & ([scriptblock]::Create($installer)) -Update -Rollback } catch { $script:RollbackError = "$_" }
+    }
+    $running = 'Running Automatic Started Started Ready'
+    Assert-HotelState $running
+
+    # The next run starts the hotel after an update that was killed.
+    $script:Work = $null
+    New-Record
+    Suspend-Hotel
+    Assert-HotelState 'Stopped Manual Stopped Stopped Disabled'
+    if (-not (Test-Path "$HotelRoot/cms/storage/framework/down")) { throw 'The website queue does not wait.' }
+    Invoke-Rollback
+    if ($script:RollbackError -notlike '*No backup found*') { throw "Wrong error without a backup: $script:RollbackError" }
+    Assert-HotelState $running
+    if ((Test-Path (Get-RecordFile)) -or (Test-Path "$HotelRoot/cms/storage/framework/down")) { throw 'The pause stayed.' }
+
+    # A rollback puts the files and the database back, and leaves the stopped emulator stopped.
+    New-Record
+    $snapshot = New-Snapshot $false
+    Remove-Item (Get-RecordFile)
+    Set-Content "$HotelRoot/client/index.html" 'changed'
+    Sql 'CREATE TABLE plus.after_backup (id INT);'
+    Invoke-Rollback
+    if ($script:RollbackError) { throw "The rollback failed: $script:RollbackError" }
+    if ((Get-Content "$HotelRoot/client/index.html") -ne 'client') { throw 'The rollback did not restore the client.' }
+    if ("$(Sql "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'plus' AND table_name = 'after_backup'")".Trim() -ne '0') { throw 'The rollback did not restore the database.' }
+    if ((Get-Service PlusEMU).Status -ne 'Stopped') { throw 'The rollback started an emulator that was stopped.' }
+    Assert-HotelState $running
 } catch {
     Get-Service PlusManager, PlusManagerSystem -ErrorAction SilentlyContinue
     Get-ChildItem "$StateDir/manager-system/*.log" -ErrorAction SilentlyContinue | ForEach-Object { Get-Content $_ -Tail 20 }
