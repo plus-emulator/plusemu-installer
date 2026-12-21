@@ -4344,15 +4344,26 @@ air_supported() { # air_supported <emulator dir>: the release has the AirClient 
 
 air_files_present() { [ -s "$1/air/external_variables.txt" ] && [ -s "$1/air/external_flash_texts.txt" ]; }
 
+air_manifest_url() { # air_manifest_url <emulator dir>: the list for the emulator's AIR build, because only that client can connect; an emulator that does not name its build gets the newest list
+    local build=''
+    if [ -f "$1/air-build.txt" ]; then build=$(tr -d '\r\n' < "$1/air-build.txt"); fi
+    if [[ $build =~ ^[A-Za-z0-9]+(-[A-Za-z0-9]+)*$ ]]; then
+        printf '%s/builds/%s.json' "${AIR_MANIFEST_URL%/*}" "$build"
+    else
+        printf '%s' "$AIR_MANIFEST_URL"
+    fi
+}
+
 fetch_air_files() { # fetch_air_files <Config dir>: Habbo's AIR texts from the published list into <dir>/air; on failure AIR_ERROR says why and the old files stay
-    local dir=$1/air tmp entry url sum
+    local dir=$1/air tmp entry url sum list
+    list=$(air_manifest_url "$(dirname "$1")")
     tmp=$(mktemp -d)
-    if ! curl -fsSL --retry 3 --max-time 60 "$AIR_MANIFEST_URL" -o "$tmp/latest.json" ||
+    if ! curl -fsSL --retry 3 --max-time 60 "$list" -o "$tmp/latest.json" ||
         ! jq -e '(.version | type == "string" and length > 0) and (.client.url | type == "string" and startswith("https://"))
             and all(.externalVariables, .externalFlashTexts; (.url | type == "string" and startswith("https://")) and (.sha256 | type == "string" and test("^[0-9a-f]{64}$")))' \
             "$tmp/latest.json" > /dev/null 2>&1; then
         rm -rf "$tmp"
-        AIR_ERROR="Could not read the AIR client list at $AIR_MANIFEST_URL."
+        AIR_ERROR="Could not read the AIR client list at $list."
         return 1
     fi
     for entry in externalVariables:external_variables.txt externalFlashTexts:external_flash_texts.txt; do

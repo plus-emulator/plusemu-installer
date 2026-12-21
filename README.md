@@ -543,10 +543,10 @@ sudo plusemu-update --with-air
 plusemu-update -WithAir
 ```
 
-`PLUSEMU_AIR=1` does the same as the option. The choice is saved (`AIR='yes'` in `/etc/plusemu/hotel.env`, `"Air": true` in `C:\ProgramData\PlusEMU\hotel.json`), so every later rerun and `plusemu-update` keeps the AIR client on and installs the newest AIR client version with each new emulator.
+`PLUSEMU_AIR=1` does the same as the option. The choice is saved (`AIR='yes'` in `/etc/plusemu/hotel.env`, `"Air": true` in `C:\ProgramData\PlusEMU\hotel.json`), so every later rerun and `plusemu-update` keeps the AIR client on and installs the AIR client that matches the new emulator.
 
 **What it sets up**
-- Downloads the AIR client list from `https://assets.plusemu.dev/air/latest.json`, then Habbo's AIR texts. It checks their SHA-256 and saves them in the emulator's `Config/air/` folder. When a download fails, a new setup stops; a hotel that already has the texts keeps them.
+- Downloads the AIR client list for the emulator's AIR build from `https://assets.plusemu.dev/air/builds/<build>.json`, then Habbo's AIR texts. The emulator names its build in `air-build.txt`; an emulator without that file gets `https://assets.plusemu.dev/air/latest.json`. It checks their SHA-256 and saves them in the emulator's `Config/air/` folder. When a download fails, a new setup stops; a hotel that already has the texts keeps them.
 - Creates the emulator's handshake key `Config/rsa-private.pem` once, with `"Plus Emulator" --generate-rsa-key`. It never replaces an existing key: players' clients carry its public part.
 - Sets `Flash` to `0.0.0.0:30000`, `Encryption.RsaPrivateKeyFile`, and the `AirClient` settings in `Config/config.json`: the website address, the texts, the hotel's `ExternalTexts.json` and `ProductData.json`, badge and catalogue images from `/hotel-files/c_images/`, the game address and port, and the client download. Your other settings stay.
 - Game address: with a Cloudflare token, the installer adds a DNS-only (not proxied) record `game.<domain>`, because Cloudflare's proxy does not carry the client's game connection. Without a token, the client connects to the server's IPv4 address. Add the name later with `sudo PLUSEMU_CLOUDFLARE_TOKEN=<token> plusemu-update --with-air` (Windows: `$env:PLUSEMU_CLOUDFLARE_TOKEN = '<token>'; plusemu-update -WithAir`).
@@ -563,18 +563,18 @@ A [local install](#local-install) uses `127.0.0.1` for the game port and changes
 
 ### A new Habbo AIR client (maintainers)
 
-When Habbo releases a new AIR client, build the patched client and publish it with [`tools/patch-air-client.py`](tools/patch-air-client.py). Hotels get it with their next `plusemu-update`.
+The emulator accepts one AIR build only. When PlusEMU moves to a new AIR build, publish the patched client of that exact build with [`tools/patch-air-client.py`](tools/patch-air-client.py) before the PlusEMU release. The PlusEMU release stops when no client is published for its build. Hotels get the client with their next `plusemu-update`, and players' launchers download it by themselves.
+
+Use the `HabboWin.zip` of the build that PlusEMU supports, and the two text files:
 
 ```bash
-python3 tools/patch-air-client.py build --out dist
+python3 tools/patch-air-client.py build --zip HabboWin.zip --habbo-version 44 --texts <folder with external_variables.txt and external_flash_texts.txt> --out dist
 CLOUDFLARE_API_TOKEN=... python3 tools/patch-air-client.py publish dist
 ```
 
-Habbo blocks many data center addresses. When `build` fails with HTTP 403 or 463, download `HabboWin.zip` and the two text files yourself, and pass them in:
+`publish` uploads the client, its list `air/builds/<build>.json` and `air/latest.json`, and clears the cached lists.
 
-```bash
-python3 tools/patch-air-client.py build --zip HabboWin.zip --habbo-version 38 --texts <folder with external_variables.txt and external_flash_texts.txt> --out dist
-```
+Without `--zip`, `build` downloads Habbo's newest client. Use that only when PlusEMU supports Habbo's newest build. Habbo blocks many data center addresses, so that download can fail with HTTP 403 or 463.
 
 `python3 tools/patch-air-client.py check` tells whether the published client is Habbo's newest.
 

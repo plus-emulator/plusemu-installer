@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """Exercise tools/patch-air-client.py against small SWF files built here, shaped like the AIR client."""
+import argparse
+import contextlib
 import importlib.util
 import io
+import json
 import pathlib
 import struct
 import sys
+import tempfile
 import unittest
 import zipfile
 import zlib
@@ -46,9 +50,14 @@ def s32(value):
     return u30(value & 0xFFFFFFFF if value < 0 else value)
 
 
-def swf(*appends, compressed=True):
-    """A SWF with one DoABC tag holding the given suffix appends (each a (text, last opcode) pair)."""
+BUILD = 'WIN63-202612171457-167960893'
+
+
+def swf(*appends, compressed=True, builds=(BUILD,)):
+    """A SWF with one DoABC tag holding the given suffix appends (each a (text, last opcode) pair) and build names."""
     pool, code = [], bytearray(b'\x02\x03\x2d')  # unrelated bytes, including a stray pushint
+    for name in builds:
+        code += bytes([len(name)]) + name.encode() + b'\x47'
     for text, last in appends:
         code += suffix_append(text, pool, last=last) + b'\x47'
     abc = struct.pack('<HH', 16, 46) + u30(len(pool) + 1) + b''.join(s32(v) for v in pool) + bytes(code)
@@ -122,6 +131,83 @@ class PatchZip(unittest.TestCase):
             archive.writestr('readme.txt', 'no client')
         with self.assertRaisesRegex(tool.PatchError, 'HabboAir.swf is not in the client zip'):
             tool.patch_zip(io.BytesIO(source.getvalue()), io.BytesIO())
+
+
+class ClientBuild(unittest.TestCase):
+    def test_reads_the_build_name_of_the_client(self):
+        self.assertEqual(tool.client_build(swf(('.habbo.com', tool.OP_ADD))), BUILD)
+        self.assertEqual(tool.client_build(swf(('.habbo.com', tool.OP_ADD), compressed=False)), BUILD)
+
+    def test_reads_a_build_name_that_the_client_holds_twice(self):
+        self.assertEqual(tool.client_build(swf(('.habbo.com', tool.OP_ADD), builds=(BUILD, BUILD))), BUILD)
+
+    def test_refuses_a_client_without_a_build_name(self):
+        with self.assertRaisesRegex(tool.PatchError, 'found 0'):
+            tool.client_build(swf(('.habbo.com', tool.OP_ADD), builds=()))
+
+    def test_refuses_a_client_with_two_build_names(self):
+        with self.assertRaisesRegex(tool.PatchError, 'found 2'):
+            tool.client_build(swf(('.habbo.com', tool.OP_ADD), builds=(BUILD, 'WIN63-202611041140-327405090')))
+
+
+class BuildAndPublish(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = pathlib.Path(folder.name)
+        with zipfile.ZipFile(self.folder / 'source.zip', 'w') as archive:
+            archive.writestr('HabboAir.swf', swf(('.habbo.com', tool.OP_ADD)))
+        (self.folder / 'texts').mkdir()
+        for name in ('external_variables.txt', 'external_flash_texts.txt'):
+            (self.folder / 'texts' / name).write_text('key=value\n')
+        self.out = self.folder / 'dist'
+        with contextlib.redirect_stdout(io.StringIO()):
+            tool.build(argparse.Namespace(out=str(self.out), zip=str(self.folder / 'source.zip'), habbo_version='44',
+                                          texts=str(self.folder / 'texts')))
+        self.uploads, self.purged = [], []
+        tool.api_token = lambda: 'token'
+        tool.put_object = lambda token, key, data, content_type: self.uploads.append((key, data))
+        tool.purge = lambda token, urls: self.purged.extend(urls)
+
+    def publish(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            tool.publish(argparse.Namespace(dir=str(self.out)))
+        return output.getvalue()
+
+    def test_build_records_the_build_name_in_the_list(self):
+        manifest = json.loads((self.out / 'latest.json').read_text())
+        self.assertEqual(manifest['build'], BUILD)
+        self.assertEqual(manifest['version'], f'44-{tool.PATCH_REVISION}')
+
+    def test_publish_uploads_the_list_of_the_build_and_then_the_newest_list(self):
+        self.publish()
+        keys = [key for key, _ in self.uploads]
+        self.assertEqual(keys[-2:], [f'air/builds/{BUILD}.json', 'air/latest.json'])
+        self.assertEqual(self.uploads[-2][1], (self.out / 'latest.json').read_bytes())
+        self.assertEqual(self.uploads[-1][1], (self.out / 'latest.json').read_bytes())
+
+    def test_publish_clears_the_cached_lists(self):
+        self.publish()
+        self.assertEqual(self.purged, [f'https://assets.plusemu.dev/air/builds/{BUILD}.json',
+                                       'https://assets.plusemu.dev/air/latest.json'])
+
+    def test_publish_goes_on_and_names_the_lists_when_the_cache_cannot_be_cleared(self):
+        def fail(token, urls):
+            raise tool.PatchError('no access')
+        tool.purge = fail
+        output = self.publish()
+        self.assertEqual(self.uploads[-1][0], 'air/latest.json')
+        self.assertIn(f'https://assets.plusemu.dev/air/builds/{BUILD}.json', output)
+        self.assertIn('no access', output)
+
+    def test_publish_refuses_a_list_without_a_build_name(self):
+        manifest = json.loads((self.out / 'latest.json').read_text())
+        del manifest['build']
+        (self.out / 'latest.json').write_text(json.dumps(manifest))
+        with self.assertRaisesRegex(tool.PatchError, 'build'):
+            self.publish()
+        self.assertEqual(self.uploads, [])
 
 
 if __name__ == '__main__':
