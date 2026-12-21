@@ -2581,6 +2581,15 @@ function Test-AirFiles($ConfigDir) {
     return $true
 }
 
+# The list for the emulator's AIR build, because only that client can connect. An emulator that does not name its
+# build gets the newest list.
+function Get-AirManifestUrl($Emulator) {
+    $file = Join-Path $Emulator 'air-build.txt'
+    $build = if (Test-Path $file) { "$(Get-Content $file -Raw)".Trim() } else { '' }
+    if ($build -match '^[A-Za-z0-9]+(-[A-Za-z0-9]+)*\z') { return ($AirManifestUrl -replace '/[^/]*\z', "/builds/$build.json") }
+    return $AirManifestUrl
+}
+
 # Downloads Habbo's AIR texts from the published list into <ConfigDir>\air. Returns $false, with the reason in
 # $script:AirError, when a download fails or does not match its checksum; the old files then stay.
 function Get-AirFiles($ConfigDir) {
@@ -2588,8 +2597,9 @@ function Get-AirFiles($ConfigDir) {
     New-Item -ItemType Directory -Force -Path $tmp | Out-Null
     try {
         $list = Join-Path $tmp 'latest.json'
+        $listUrl = Get-AirManifestUrl (Split-Path $ConfigDir -Parent)
         $manifest = $null
-        if ((Invoke-Curl @('-fsSL', '--retry', '3', '--max-time', '60', '-o', $list, $AirManifestUrl)).Code -eq 0) {
+        if ((Invoke-Curl @('-fsSL', '--retry', '3', '--max-time', '60', '-o', $list, $listUrl)).Code -eq 0) {
             try { $manifest = Get-Content $list -Raw -Encoding UTF8 | ConvertFrom-Json } catch { }
         }
         $entries = @(@{ Key = 'externalVariables'; Name = 'external_variables.txt' }, @{ Key = 'externalFlashTexts'; Name = 'external_flash_texts.txt' })
@@ -2598,7 +2608,7 @@ function Get-AirFiles($ConfigDir) {
             $item = if ($manifest) { $manifest.($entry.Key) }
             if (-not $item -or -not "$($item.url)".StartsWith('https://') -or "$($item.sha256)" -cnotmatch '^[0-9a-f]{64}$') { $valid = $false }
         }
-        if (-not $valid) { $script:AirError = "Could not read the AIR client list at $AirManifestUrl."; return $false }
+        if (-not $valid) { $script:AirError = "Could not read the AIR client list at $listUrl."; return $false }
         foreach ($entry in $entries) {
             $item = $manifest.($entry.Key)
             $file = Join-Path $tmp $entry.Name
