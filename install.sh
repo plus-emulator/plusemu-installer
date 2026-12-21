@@ -318,10 +318,13 @@ is_local() { [ "${LOCAL:-no}" = yes ]; }
 
 site_url() { if is_local; then printf 'http://localhost'; else printf 'https://%s' "$DOMAIN"; fi; }
 
+replace_file() { # replace_file <file>: stdin becomes its content, as a whole, so a kill or a full disk leaves the old file
+    (umask 077 && cat > "$1.new") && sync "$1.new" && mv -f "$1.new" "$1"
+}
+
 save_state() {
     install -d -m 700 "$(dirname "$STATE_FILE")"
-    umask 077
-    cat > "$STATE_FILE" <<EOF
+    replace_file "$STATE_FILE" <<EOF || return 1
 DOMAIN='$DOMAIN'
 WS_URL='$WS_URL'
 HOTEL_NAME='${HOTEL_NAME//\'/}'
@@ -346,14 +349,19 @@ CLIENT_THEMES_OFF='${CLIENT_THEMES_OFF:-}'
 BACKEND='${BACKEND:-php}'
 INSTALL_MANAGER='${INSTALL_MANAGER:-no}'
 EOF
-    chmod 600 "$STATE_FILE"
     umask 022
 }
 
 save_versions() {
     install -d -m 700 "$(dirname "$VERSIONS_FILE")"
     printf "EMULATOR_VERSION='%s'\nCLIENT_VERSION='%s'\nASSETS_VERSION='%s'\nATOM_RUST='%s'\nATOM_NUXT='%s'\nATOM_CMS='%s'\nATOM_CMS_COMMIT='%s'\n" \
-        "$EMULATOR_VERSION" "$CLIENT_VERSION" "$ASSETS_VERSION" "${ATOM_RUST:-}" "${ATOM_NUXT:-}" "${ATOM_CMS:-}" "${ATOM_CMS_COMMIT:-}" > "$VERSIONS_FILE"
+        "$EMULATOR_VERSION" "$CLIENT_VERSION" "$ASSETS_VERSION" "${ATOM_RUST:-}" "${ATOM_NUXT:-}" "${ATOM_CMS:-}" "${ATOM_CMS_COMMIT:-}" | replace_file "$VERSIONS_FILE"
+}
+
+read_versions() { # read_versions <file>: what a missing or damaged file does not say is unknown
+    EMULATOR_VERSION=unknown CLIENT_VERSION=unknown ASSETS_VERSION=unknown ATOM_RUST='' ATOM_NUXT='' ATOM_CMS='' ATOM_CMS_COMMIT=''
+    # shellcheck disable=SC1090
+    if [ -f "$1" ] && bash -n "$1"; then . "$1" || true; fi
 }
 
 require_free_space() { # require_free_space <GB> [path]
@@ -859,7 +867,7 @@ remember_client_themes() { # keeps CLIENT_THEMES_OFF in the state file, so updat
     if grep -q '^CLIENT_THEMES_OFF=' "$STATE_FILE"; then
         sed -i "s/^CLIENT_THEMES_OFF=.*/$line/" "$STATE_FILE"
     else
-        printf '%s\n' "$line" >> "$STATE_FILE"
+        sed -i "\$a $line" "$STATE_FILE"
     fi
 }
 
@@ -1261,9 +1269,7 @@ download_releases() {
     step "Downloading PlusEMU, the Volt client and Atom CMS"
     # A re-run repairs and keeps the installed releases; `install.sh update` updates them.
     local out=$HOTEL_ROOT/emulator client=$HOTEL_ROOT/client folder
-    EMULATOR_VERSION=unknown CLIENT_VERSION=unknown ASSETS_VERSION=unknown ATOM_RUST='' ATOM_NUXT='' ATOM_CMS='' ATOM_CMS_COMMIT=''
-    # shellcheck disable=SC1090
-    if [ -f "$VERSIONS_FILE" ]; then . "$VERSIONS_FILE"; fi
+    read_versions "$VERSIONS_FILE"
     if [ -x "$out/Plus Emulator" ]; then
         ok "PlusEMU (already installed)"
     else
@@ -1310,7 +1316,7 @@ download_releases() {
     ok "Atom CMS ${ATOM_CMS:0:12}"
 }
 
-keep_installed_cms() { # succeeds when a rerun keeps the installed Atom CMS. Only another ATOM_REF moves it, and never over the owner's changes.
+keep_installed_cms() { # succeeds when a rerun keeps the installed Atom CMS. Only another ATOM_REF moves it, and not over changes that it finds.
     local cms=$HOTEL_ROOT/cms commit changes
     if [ ! -d "$cms/.git" ]; then
         if [ ! -f "$cms/.env" ]; then return 1; fi
@@ -1323,6 +1329,11 @@ keep_installed_cms() { # succeeds when a rerun keeps the installed Atom CMS. Onl
     commit=$(atom_ref_commit "$ATOM_REF") || die "Could not find $ATOM_REF in $ATOM_REPO. Check the name and the server's internet connection."
     if [ "$commit" = "$(cms_base_commit)" ]; then
         ATOM_CMS=$ATOM_REF
+        return 0
+    fi
+    # Without the commit that was installed, the owner's own commits can look like downloaded ones.
+    if ! cms_git cat-file -e "${ATOM_CMS_COMMIT:-unknown}^{commit}"; then
+        say "      ${yellow}Atom CMS stays as it is, because its installed version is not known. Change it with a backup: sudo ATOM_REF=$ATOM_REF plusemu-update --update-cms${reset}"
         return 0
     fi
     changes=$(cms_changed_files && cms_own_commits) || die "Could not read the state of $cms. See $LOG"
@@ -1637,7 +1648,11 @@ refresh_camera() { # after an update or a restore: the camera service of the emu
     fi
     if [ -f "$UNIT_DIR/plusemu-camera.service" ] && [ "$(service_state plusemu-camera)" = inactive ]; then keep_stopped=1; fi
     if camera_service "$keep_stopped" && add_camera_route; then
-        if [ "$keep_stopped" = 1 ]; then ok "The camera was stopped before, so it stays stopped. Start it with: sudo systemctl start plusemu-camera"; else ok "The camera is running"; fi
+        if [ "$keep_stopped" = 1 ]; then
+            ok "The camera was stopped before, so it stays stopped. Start it with: sudo systemctl start plusemu-camera"
+            return
+        fi
+        ok "The camera is running"
         if ! { add_avatar_route && website_avatars; }; then
             say "      ${yellow}Avatar images could not be set up, so the website keeps the avatar images it has now.${reset}"
         fi
@@ -5923,29 +5938,35 @@ use_current_habbicons() {
 }
 
 # An update can fail or be killed at every moment. One record, written before anything stops and before every change, says how
-# far it got, so this run or the next one can undo or finish it. While the database can still go back to the backup, nothing
-# may write to it, because a restore would undo that.
+# far it got, so this run or the next one can undo or finish it. The hotel's own services stay stopped while the database can
+# still go back to the backup by itself.
 
-# UPDATE_STEP is stopping (nothing changed yet), changing, checking (everything is installed, the emulator has to prove itself)
-# or starting (the update stays, only services have to start). UPDATE_TRIED holds the services that did not start.
-RECORD=(UPDATE_STEP UPDATE_STARTED UPDATE_BACKUP UPDATE_WORK UPDATE_PAUSED UPDATE_RAN UPDATE_ENABLED UPDATE_TRIED UPDATE_PARTS UPDATE_DATABASE)
+# UPDATE_STEP is stopping (nothing changed yet), changing (a recovery puts the backup back), checking (the emulator was started,
+# so players can be in and only the owner may choose the backup) or starting (only the services in the record have to start).
+# UPDATE_TARGET is the backup that a rollback restores.
+RECORD=(UPDATE_STEP UPDATE_STARTED UPDATE_BACKUP UPDATE_TARGET UPDATE_WORK UPDATE_PAUSED UPDATE_RAN UPDATE_ENABLED UPDATE_PARTS UPDATE_DATABASE)
 WRITERS=(plus-manager plusemu atom-nuxt atom-rust) # the services that write to the hotel database
 
 record_file() { printf '%s/update-record' "${STATE_FILE%/*}"; }
 
-save_record() { # as a whole, so a kill never leaves half a record
-    local file name
-    file=$(record_file)
-    (umask 077 && for name in "${RECORD[@]}"; do printf "%s='%s'\n" "$name" "${!name:-}"; done > "$file.new") && sync "$file.new" && mv "$file.new" "$file"
+save_record() {
+    local name
+    for name in "${RECORD[@]}"; do printf "%s='%s'\n" "$name" "${!name:-}"; done | replace_file "$(record_file)"
 }
 
-begin_record() { # before the first service stops
-    UPDATE_STEP=stopping UPDATE_BACKUP='' UPDATE_WORK=${WORK:-} UPDATE_PAUSED=0 UPDATE_RAN='' UPDATE_ENABLED='' UPDATE_TRIED='' UPDATE_PARTS='' UPDATE_DATABASE=0
+begin_record() { # before the first service stops. What an earlier update could not start stays in the record.
+    if [ -n "${UPDATE_WORK:-}" ]; then rm -rf "$UPDATE_WORK"; fi
+    UPDATE_STEP=stopping UPDATE_BACKUP='' UPDATE_TARGET='' UPDATE_WORK=${WORK:-} UPDATE_PAUSED=0 UPDATE_PARTS='' UPDATE_DATABASE=0 NOT_STARTED=''
+    UPDATE_RAN=${UPDATE_RAN:-} UPDATE_ENABLED=${UPDATE_ENABLED:-}
     UPDATE_STARTED=$(date -u '+%Y-%m-%d %H:%M UTC')
-    save_record
+    save_record || die "Could not write to $(record_file). Nothing was changed. Free some disk space, then try again."
 }
 
-record_step() { UPDATE_STEP=$1 && save_record; }
+record_step() {
+    local before=$UPDATE_STEP
+    UPDATE_STEP=$1
+    save_record || { UPDATE_STEP=$before; return 1; }
+}
 
 record_change() { # record_change <part or database>...: what the next commands change, so a recovery puts back just that
     local part
@@ -5964,12 +5985,14 @@ without() { # without <word> <words>
 
 service_state() { systemctl is-active "$1" 2> /dev/null || true; }
 
+service_enabled() { [ "$(systemctl is-enabled "$1" 2> /dev/null || true)" = enabled ]; }
+
 service_installed() { [ "$1" = plusemu ] || [ -f "$UNIT_DIR/$1.service" ]; }
 
 record_services() { # record_services <service>...: which of them run and which start with the server
     local service state
     for service in "$@"; do
-        service_installed "$service" || continue
+        if ! service_installed "$service" || listed "$service" "$UPDATE_RAN"; then continue; fi
         state=$(service_state "$service")
         case $state in
             inactive) ;;
@@ -5978,7 +6001,7 @@ record_services() { # record_services <service>...: which of them run and which 
             active | activating | reloading | refreshing | deactivating) UPDATE_RAN+=" $service" ;;
             *) PAUSE_PROBLEM="The state of the $service service could not be read."; return 1 ;;
         esac
-        if [ "$(systemctl is-enabled "$service" 2> /dev/null || true)" = enabled ]; then UPDATE_ENABLED+=" $service"; fi
+        if service_enabled "$service" && ! listed "$service" "$UPDATE_ENABLED"; then UPDATE_ENABLED+=" $service"; fi
     done
     save_record
 }
@@ -5996,10 +6019,11 @@ stop_services() { # stop_services <service>...: they also stay stopped when the 
     done
 }
 
-pause_hotel() { # stop everything that writes to the hotel database and wait until its work is done; PAUSE_PROBLEM says why that failed
+pause_hotel() { # stop everything that writes to the hotel database; PAUSE_PROBLEM says why that failed
     PAUSE_PROBLEM='The hotel could not be paused.'
     UPDATE_PAUSED=1
-    record_services "${WRITERS[@]}" && stop_services "${WRITERS[@]}" && pause_website "$HOTEL_ROOT/cms" && finish_website_work
+    # The website's work can take too long, so players stay in the hotel until it is done.
+    record_services "${WRITERS[@]}" && pause_website "$HOTEL_ROOT/cms" && finish_website_work && stop_services "${WRITERS[@]}"
 }
 
 start_service() { # start_service <service>: it runs and answers
@@ -6013,31 +6037,48 @@ start_service() { # start_service <service>: it runs and answers
     esac
 }
 
+start_updated_emulator() { # when it never answers, nobody could play, so the caller may still undo everything
+    record_step checking || return 1
+    if start_service plusemu; then return 0; fi
+    if stop_services plusemu; then record_step changing || true; fi
+    return 1
+}
+
 resume_hotel() { # start what the update stopped, the emulator first. What does not start stays in the record, and the next run tries it again.
-    local service down=''
+    local service
+    NOT_STARTED=''
     [ -n "${UPDATE_STEP:-}" ] || return 0
-    record_step starting || return 1
-    for service in $UPDATE_ENABLED; do systemctl enable "$service" || true; done
+    # The backup is back. When the record cannot say so, the next run restores it again, so nothing may write until then.
+    if [ "$UPDATE_STEP" = changing ] && ! record_step starting; then
+        NOT_STARTED="the hotel, because $(record_file) could not be written"
+        return 1
+    fi
+    for service in $UPDATE_ENABLED; do
+        if systemctl enable "$service" && service_enabled "$service"; then
+            UPDATE_ENABLED=$(without "$service" "$UPDATE_ENABLED")
+        else
+            NOT_STARTED+=" $service (when the server starts)"
+            say "      ${yellow}The $service service could not be set to start with the server.${reset}"
+        fi
+    done
     for service in plusemu atom-rust atom-nuxt website plus-manager; do
         if [ "$service" = website ]; then
             if [ "$UPDATE_PAUSED" = 1 ]; then resume_website; fi
+        elif ! listed "$service" "$UPDATE_RAN"; then
             continue
-        fi
-        listed "$service" "$UPDATE_RAN" || continue
-        # Someone who stops a service after a failed start wants it stopped.
-        if listed "$service" "$UPDATE_TRIED" && [ "$(service_state "$service")" = inactive ]; then
-            UPDATE_RAN=$(without "$service" "$UPDATE_RAN")
         elif start_service "$service"; then
             UPDATE_RAN=$(without "$service" "$UPDATE_RAN")
         else
-            down+=" $service"
-            if ! listed "$service" "$UPDATE_TRIED"; then UPDATE_TRIED+=" $service"; fi
+            NOT_STARTED+=" $service"
             say "      ${yellow}The $service service did not start. See: journalctl -u $service -n 100${reset}"
         fi
-        save_record || return 1
     done
-    NOT_STARTED=${down# }
-    [ -z "$down" ] || return 1
+    NOT_STARTED=${NOT_STARTED# }
+    if [ -n "$NOT_STARTED" ]; then
+        # When this cannot be saved, the older record still names these services.
+        record_step starting || true
+        return 1
+    fi
     rm -f "$(record_file)"
     UPDATE_STEP=''
 }
@@ -6071,40 +6112,64 @@ resume_website() {
 
 process_folder() { readlink "/proc/$1/cwd" 2> /dev/null; } # process_folder <pid>: nothing when the process ended
 
-website_work() { # website_work <pid>...: what still works for the website: these PHP workers, its commands and a job in its queue
-    local pid command list code=0 cms worker=0 jobs
+process_start() { # process_start <pid>: when it started, so a new process with the same number is not taken for the old one
+    local stat fields
+    stat=$(cat "/proc/$1/stat" 2> /dev/null) || return 0
+    read -ra fields <<< "${stat##*) }"
+    echo "${fields[19]}"
+}
+
+website_commands() { # the artisan commands of the website that run now, as <pid> <command>
+    local pid command program list code=0 cms
     cms=$(realpath "$HOTEL_ROOT/cms") || return 1
-    for pid in "$@"; do if [ -n "$(process_folder "$pid")" ]; then echo 'a page that still loads'; fi; done
     list=$(pgrep -af artisan) || code=$?
     [ "$code" -le 1 ] || return 1
     while read -r pid command; do
-        if [ -z "$pid" ] || [ "$(process_folder "$pid")" != "$cms" ]; then continue; fi
-        case $command in
-            *queue:work* | *queue:listen*) worker=1 ;; # it waits while the website is paused, but first ends its job
-            *schedule:work*) ;; # it only starts the tasks, which wait too
-            *) printf '%s\n' "$command" ;;
-        esac
+        program=${command%% *}
+        if [[ ${program##*/} != php* ]]; then continue; fi # the shell or tool that started it
+        if [ "$(process_folder "$pid")" = "$cms" ] || [[ $command == *"$cms/artisan "* || $command == *"$HOTEL_ROOT/cms/artisan "* ]]; then
+            printf '%s %s\n' "$pid" "$command"
+        fi
     done <<< "$list"
-    if [ "$worker" = 1 ] && [ "$(env_value "$cms/.env" QUEUE_CONNECTION)" = database ]; then
-        jobs=$(sql -N plus -e 'SELECT COUNT(*) FROM jobs WHERE reserved_at IS NOT NULL' < /dev/null) || return 1
-        if [ "$jobs" != 0 ]; then echo 'a job in the queue'; fi
-    fi
 }
 
-finish_website_work() { # end the open pages and wait for the tasks that started before the pause
-    local fpm=php$PHP-fpm main busy='' workers=''
+finish_website_work() { # wait until the paused website is done with its open pages, tasks and jobs
+    local fpm=php$PHP-fpm main pid start command commands pages='' workers='' busy
     [ -d "$HOTEL_ROOT/cms" ] || return 0
     if [[ $(service_state "$fpm") != @(inactive|failed) ]]; then
-        main=$(systemctl show -p MainPID --value "$fpm") && [[ $main =~ ^[1-9][0-9]*$ ]] && workers=$(pgrep -P "$main" || [ "$?" = 1 ]) && systemctl reload "$fpm" ||
+        main=$(systemctl show -p MainPID --value "$fpm") && [[ $main =~ ^[1-9][0-9]*$ ]] && pages=$(pgrep -P "$main" || [ "$?" = 1 ]) && systemctl reload "$fpm" ||
             { PAUSE_PROBLEM="The website could not be paused, because $fpm did not reload."; return 1; }
     fi
+    PAUSE_PROBLEM='The running work of the website could not be read.'
+    commands=$(website_commands) || return 1
+    while read -r pid command; do
+        if [[ $command == *@(queue|horizon):work* ]]; then workers+="$pid $(process_start "$pid") $command"$'\n'; fi
+    done <<< "$commands"
+    if [ -n "$workers" ]; then
+        # A worker takes no new job while the website is paused, and after a restart request it ends as soon as its job is done.
+        say "      The queue workers of the website end after their job. Start a worker again yourself when nothing on the server does that."
+        runuser -u www-data -- env -C "$HOTEL_ROOT/cms" php artisan queue:restart < /dev/null || true
+    fi
     for _ in $(seq 1 60); do
-        # shellcheck disable=SC2086 # a list of numbers
-        busy=$(website_work $workers) || { PAUSE_PROBLEM='The running work of the website could not be read.'; return 1; }
+        busy=''
+        for pid in $pages; do if [ -n "$(process_folder "$pid")" ]; then busy='a page that still loads'; fi; done
+        while read -r pid start command; do
+            if [ -n "$pid" ] && [ "$(process_start "$pid")" = "$start" ]; then busy=$command; fi
+        done <<< "$workers"
+        commands=$(website_commands) || return 1
+        while read -r pid command; do
+            case $command in
+                '') ;;
+                *queue:work*--force* | *horizon:work*--force*) busy=$command ;; # it takes jobs while the website is paused
+                *queue:work* | *horizon:work*) ;; # checked above, and one that started later waits
+                *queue:listen* | *' horizon' | *' horizon --'* | *horizon:supervisor* | *schedule:work*) ;; # they start the programs that do the work
+                *) busy=$command ;;
+            esac
+        done <<< "$commands"
         [ -n "$busy" ] || return 0
         sleep 1
     done
-    PAUSE_PROBLEM="The website did not finish its work within a minute: ${busy%%$'\n'*}. Wait until it is done, or stop it."
+    PAUSE_PROBLEM="The website did not finish its work within a minute: $busy. Wait until it is done, or stop it."
     return 1
 }
 
@@ -6157,10 +6222,18 @@ create_snapshot() { # create_snapshot [with the hotel files: 0|1] [with the webs
     mv "$partial" "$SNAPSHOT"
 }
 
+check_dump() { # check_dump <file>: it has the tables that every hotel has, and its last line
+    [ "$(gunzip -c "$1" | LC_ALL=C grep -aoE '^CREATE TABLE `(users|rooms|items|furniture)`|^-- Dump completed' | sort -u | wc -l)" = 5 ]
+}
+
 check_snapshot() { # check_snapshot <backup dir>: every file of the backup is there and complete; says which one is not
-    local dir=$1 file saved needed=(files.tar.gz database.sql.gz)
+    local dir=$1 file saved needed=(files.tar.gz database.sql.gz) programs=('emulator/Plus Emulator' client) website=(cms/artisan cms/.env)
     if [ ! -f "$dir/SHA256SUMS" ]; then
-        # Older backups have no list of their files. When Atom CMS changed after the backup, the backup must hold the previous one.
+        # Older backups have no list of their files, so the most important files must be in them.
+        programs+=(client/index.html)
+        if grep -qs "^ATOM_RUST='[^']" "$dir/versions.env"; then programs+=(atom-rust/atom-rust atom-nuxt/.output/server/index.mjs); fi
+        website+=(cms/public/index.php cms/vendor/autoload.php cms/storage)
+        # When Atom CMS changed after the backup, the backup must hold the previous one.
         saved=$(sed -n "s/^ATOM_CMS='\(.*\)'$/\1/p" "$dir/versions.env" 2> /dev/null) || saved=
         if [ -n "$saved" ] && [ "$saved" != "${ATOM_CMS:-}" ]; then needed+=(cms.tar.gz); fi
     fi
@@ -6171,10 +6244,10 @@ check_snapshot() { # check_snapshot <backup dir>: every file of the backup is th
             return 1
         fi
         case $file in
-            database.sql.gz) gunzip -c "$dir/$file" | tail -n 5 | grep '^-- Dump completed' > /dev/null ;; # its last line
-            files.tar.gz) check_archive "$dir/$file" 'emulator/Plus Emulator' client ;;
+            database.sql.gz) check_dump "$dir/$file" ;;
+            files.tar.gz) check_archive "$dir/$file" "${programs[@]}" ;;
             hotel-files.tar) check_archive "$dir/$file" hotel-files ;;
-            cms.tar.gz) check_archive "$dir/$file" cms/artisan cms/.env ;;
+            cms.tar.gz) check_archive "$dir/$file" "${website[@]}" ;;
         esac || { say "  ${red}$dir/$file is damaged or not complete.${reset}"; return 1; }
     done
     if [ -f "$dir/SHA256SUMS" ] && ! saved=$(cd "$dir" && sha256sum --check --strict --quiet SHA256SUMS); then
@@ -6193,11 +6266,11 @@ merge_folder() { # merge_folder <from> <to>: nothing in the target is replaced
 }
 
 restore_snapshot() { # restore_snapshot <backup dir> <restore the database: 0|1> <part>...: only these parts go back, and what is paused stays paused
-    local snapshot=$1 database=$2 staging=$HOTEL_ROOT/.restore kept=$HOTEL_ROOT/.emulator-backups part place parts
+    local snapshot=$1 database=$2 staging=$HOTEL_ROOT/.restore kept=$HOTEL_ROOT/.emulator-backups uploads part place parts
     shift 2
     parts=$*
     # Everything is unpacked before the first change, so a damaged backup leaves the hotel as it is.
-    rm -rf "$staging" && mkdir -p "$staging" || return 1
+    rm -rf "$staging" && install -d -m 700 "$staging" || return 1
     tar xzf "$snapshot/files.tar.gz" -C "$staging" || return 1
     if listed hotel-files "$parts"; then tar xf "$snapshot/hotel-files.tar" -C "$staging" || return 1; fi
     if listed cms "$parts"; then tar xzf "$snapshot/cms.tar.gz" -C "$staging" || return 1; fi
@@ -6217,6 +6290,11 @@ restore_snapshot() { # restore_snapshot <backup dir> <restore the database: 0|1>
                 rm -rf "${HOTEL_ROOT:?}/$part" || return 1
                 if [ -d "$staging/$part" ]; then mv "$staging/$part" "$HOTEL_ROOT/" || return 1; fi ;;
             cms)
+                if [ ! -f "$snapshot/SHA256SUMS" ] && [ -d "$HOTEL_ROOT/cms/storage/app" ]; then
+                    uploads=$HOTEL_ROOT/cms-uploads-$(date -u +%Y%m%d-%H%M%S)
+                    mv "$HOTEL_ROOT/cms/storage/app" "$uploads" || return 1
+                    say "  ${yellow}This backup is from an older installer, so it can miss uploads of the website. The uploads from before the restore are in $uploads${reset}"
+                fi
                 pause_website "$staging/cms" && rm -rf "$HOTEL_ROOT/cms" && mv "$staging/cms" "$HOTEL_ROOT/" && optimize_cms || return 1 ;;
             cms/.env)
                 # The website's settings are cached, so changed ones are cached again.
@@ -6238,7 +6316,7 @@ restore_snapshot() { # restore_snapshot <backup dir> <restore the database: 0|1>
         gunzip -c "$snapshot/database.sql.gz" | sql plus || return 1
     fi
     if [ -f "$snapshot/versions.env" ]; then
-        cp "$snapshot/versions.env" "$VERSIONS_FILE" || return 1
+        replace_file "$VERSIONS_FILE" < "$snapshot/versions.env" || return 1
     else
         rm -f "$VERSIONS_FILE"
     fi
@@ -6248,6 +6326,9 @@ restore_snapshot() { # restore_snapshot <backup dir> <restore the database: 0|1>
             UPDATE_RAN=$(without "$part" "$UPDATE_RAN")
             UPDATE_ENABLED=$(without "$part" "$UPDATE_ENABLED")
         done
+        # The restore undid the switch to the Rust website.
+        BACKEND=php
+        sed -i "s/^BACKEND=.*/BACKEND='php'/" "$STATE_FILE" || return 1
     fi
 }
 
@@ -6257,13 +6338,15 @@ prune_snapshots() {
     find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*' | sort | head -n -"$KEEP_BACKUPS" | xargs -r -d '\n' rm -rf
 }
 
-recover_update() { # after a failed or killed update: put back what it changed, then start the hotel again
-    if [ "$UPDATE_STEP" = changing ]; then
+recover_update() { # after a failed or killed update: undo it, or keep it when players can have been in, then start the hotel again
+    local step=$UPDATE_STEP
+    if [ "$step" = changing ]; then
         say ""
         say "  Restoring the previous version from $UPDATE_BACKUP ..."
         # shellcheck disable=SC2086 # a list of parts
         if ! check_snapshot "$UPDATE_BACKUP" || ! restore_snapshot "$UPDATE_BACKUP" "$UPDATE_DATABASE" $UPDATE_PARTS; then
             RECOVERY_FAILED=1
+            rm -rf "$HOTEL_ROOT/.restore"
             say "  ${red}${bold}The automatic restore failed.${reset} Your backup is in $UPDATE_BACKUP"
             say "  (files.tar.gz and database.sql.gz). The previous files are also in ${UPDATE_WORK:-$HOTEL_ROOT}."
             if [ "$UPDATE_PAUSED" = 1 ]; then
@@ -6276,13 +6359,29 @@ recover_update() { # after a failed or killed update: put back what it changed, 
             return 1
         fi
         say "  ${green}Your hotel was restored to the version it had before this update.${reset}"
+    elif [ "$step" = checking ]; then
+        say "  The installed version stays, because players can have been in the hotel already."
+        say "  Go back to the backup from before it with: sudo plusemu-update --rollback"
+        say "  ${yellow}What players did since $UPDATE_STARTED is lost then.${reset}"
     fi
-    resume_hotel || not_started
+    resume_hotel || not_started || true
+    [ "$UPDATE_STEP" != changing ] || return 1
+    # The last steps of the update or the rollback did not run.
+    if [ "$step" = checking ] || [ "${ROLLED_BACK:-0}" = 1 ]; then
+        if listed emulator "$UPDATE_PARTS"; then refresh_camera; fi
+        if [ -n "$UPDATE_TARGET" ]; then
+            restored_client_themes
+        elif [ "${HOTEL_LANGUAGE:-en}" != en ] || [ "${FURNI_LANGUAGE:-en}" != en ]; then
+            (language_apply 1) || true
+        fi
+    fi
+    return 0
 }
 
-not_started() { # says what to do about the services that did not start
-    say "  ${red}${bold}Not everything runs: $NOT_STARTED.${reset} Solve the problem that its log shows, then run: sudo plusemu-update"
-    return 1
+not_started() { # says what does not run; fails when the emulator is part of it
+    [ -n "${NOT_STARTED:-}" ] || return 0
+    say "  ${yellow}${bold}Not everything runs: $NOT_STARTED.${reset} Solve the problem that the log shows, then run: sudo plusemu-update"
+    ! listed plusemu "$UPDATE_RAN"
 }
 
 finish_update() { # the EXIT trap: undo an unfinished update, start the hotel again and remove temporary files
@@ -6291,28 +6390,36 @@ finish_update() { # the EXIT trap: undo an unfinished update, start the hotel ag
     rm -rf "${INSTALLER_TMP:-}"
     # The work folder can hold the only copy of a file until the hotel is whole again.
     [ "${RECOVERY_FAILED:-0}" = 0 ] || return 0
-    if [ -n "${UPDATE_STEP:-}" ] && [ -z "${NOT_STARTED:-}" ]; then
-        if [ "$UPDATE_STEP" = checking ]; then UPDATE_STEP=changing; fi
-        recover_update || [ "${RECOVERY_FAILED:-0}" = 0 ] || return 0
-    fi
+    if [ -n "${UPDATE_STEP:-}" ] && [ -z "${NOT_STARTED:-}" ]; then recover_update || return 0; fi
     rm -rf "${WORK:-}"
 }
 
-unfinished_update() { [ -f "$(record_file)" ]; } # an update was killed or could not be undone
+unfinished_update() { # an update was killed or could not be undone. A service that did not start blocks nothing.
+    [ -f "$(record_file)" ] && ! grep -qx "UPDATE_STEP='starting'" "$(record_file)"
+}
 
 require_finished_update() { ! unfinished_update || die "An update did not finish. Run this first: sudo plusemu-update"; }
 
-finish_earlier_update() { # finish_earlier_update [action]: undo or finish an update that was killed or could not be undone
-    local service
-    unfinished_update || return 0
+finish_earlier_update() { # finish_earlier_update [action]: undo or finish an update that was killed, could not be undone or did not start everything
+    local service step
+    [ -f "$(record_file)" ] || return 0
     # shellcheck disable=SC1090
     . "$(record_file)"
+    # The exit handler acts on UPDATE_STEP, so it stays empty until the owner agrees.
+    step=$UPDATE_STEP UPDATE_STEP=''
+    read_versions "$VERSIONS_FILE"
     say ""
-    say "  ${yellow}The update from $UPDATE_STARTED did not finish.${reset}"
-    if [ "$UPDATE_STEP" = checking ]; then
-        # The new version was complete. When the emulator runs, players can be in the hotel already.
-        if [ "$(service_state plusemu)" = active ] && wait_for_emulator; then UPDATE_STEP=starting; else UPDATE_STEP=changing; fi
-    elif [ "$UPDATE_STEP" = changing ] && [ "$UPDATE_PAUSED" = 1 ]; then
+    if [ "$step" = starting ]; then
+        say "  ${yellow}Not everything started after the update from $UPDATE_STARTED.${reset}"
+    else
+        say "  ${yellow}The update from $UPDATE_STARTED did not finish.${reset}"
+    fi
+    if [ "${1:-}" = --rollback ] && [ "$step" != changing ]; then
+        # The rollback takes over the services of the record.
+        say "  To keep the installed version and start what is stopped, run instead: sudo plusemu-update"
+        return 0
+    fi
+    if [ "$step" = changing ] && [ "$UPDATE_PAUSED" = 1 ]; then
         for service in "${WRITERS[@]}"; do
             if ! service_installed "$service" || [ "$(service_state "$service")" != active ]; then continue; fi
             say "  ${yellow}Someone started $service after that. The restore takes the database back to the backup, so what players did since then is lost.${reset}"
@@ -6320,10 +6427,12 @@ finish_earlier_update() { # finish_earlier_update [action]: undo or finish an up
                 confirm_update "Go back to the backup?"
                 break
             fi
-            UPDATE_STEP=''
             die "Nothing was changed. Go back to the version before that update with: sudo plusemu-update --rollback"
         done
     fi
+    # With --rollback, a killed rollback goes on. Otherwise its own backup takes the hotel back to the version before it.
+    if [ "${1:-}" = --rollback ]; then UPDATE_BACKUP=${UPDATE_TARGET:-$UPDATE_BACKUP} ROLLED_BACK=1; fi
+    UPDATE_STEP=$step
     recover_update || exit 1
     rm -rf "${UPDATE_WORK:-}"
 }
@@ -6397,15 +6506,13 @@ rollback_update() {
     local target name versions="unknown versions" with_hotel_files=0 with_cms=0
     target=$(find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*' ! -name '*.partial' 2> /dev/null | sort | tail -1)
     [ -n "$target" ] || die "No backup found in $BACKUP_ROOT. Nothing was changed."
-    if rust_on && ! grep -q "^ATOM_RUST='." "$target/versions.env" 2> /dev/null; then
+    if rust_on && ! grep -q "^ATOM_RUST='[^']" "$target/versions.env" 2> /dev/null; then
         die "The newest backup is from before the switch to the Rust website, and a rollback cannot take the website back to PHP. Nothing was changed."
     fi
     check_snapshot "$target" || die "The newest backup cannot be restored. Nothing was changed."
     name=${target##*/}
     if [ -f "$target/versions.env" ]; then
-        versions=$(EMULATOR_VERSION=unknown CLIENT_VERSION=unknown
-            # shellcheck disable=SC1091
-            . "$target/versions.env"
+        versions=$(read_versions "$target/versions.env"
             printf 'emulator %s, client %s' "$EMULATOR_VERSION" "$CLIENT_VERSION")
     fi
     say ""
@@ -6433,21 +6540,20 @@ rollback_update() {
     local parts=(emulator client client-themes atom-rust atom-nuxt)
     if [ "$with_hotel_files" = 1 ]; then parts+=(hotel-files); fi
     if [ "$with_cms" = 1 ]; then parts+=(cms); else parts+=(cms/.env); fi
-    UPDATE_BACKUP=$SNAPSHOT
+    UPDATE_BACKUP=$SNAPSHOT UPDATE_TARGET=$target
     record_change database "${parts[@]}"
     restore_snapshot "$target" 1 "${parts[@]}" || die "Could not restore $target."
     if listed plusemu "$UPDATE_RAN"; then
-        record_step checking
-        start_service plusemu || die "The restored emulator didn't start. See: journalctl -u plusemu -n 100"
+        start_updated_emulator || die "The restored emulator didn't start. See: journalctl -u plusemu -n 100"
     fi
-    record_step starting
+    record_step checking
     resume_hotel || true
     prune_snapshots
     ok "Restored $target"
     restored_client_themes
     refresh_camera
     say ""
-    if [ -n "${NOT_STARTED:-}" ]; then not_started || exit 1; fi
+    not_started || exit 1
     say "  ${green}${bold}Done.${reset} To undo this, run the same command again: sudo plusemu-update --rollback"
 }
 
@@ -6539,10 +6645,10 @@ switch_to_rust() { # --rust on an installed PHP hotel: the website moves to Atom
     record_change nginx
     use_rust_website || die "Could not change the website part of $NGINX_DIR/sites-available/hotel.conf: it was changed by hand, or nginx refused the change. See $LOG"
     UPDATE_RAN+=" atom-rust atom-nuxt" UPDATE_ENABLED+=" atom-rust atom-nuxt"
-    record_step starting
     ATOM_RUST=$latest_rust ATOM_NUXT=$latest_nuxt
     save_state
     save_versions
+    record_step checking
     resume_hotel || true
     ok "nginx serves the Rust website at $(site_url)"
 
@@ -6559,7 +6665,7 @@ switch_to_rust() { # --rust on an installed PHP hotel: the website moves to Atom
     render_guide
     run_health_check
     say ""
-    if [ -n "${NOT_STARTED:-}" ]; then not_started || exit 1; fi
+    not_started || exit 1
     say "${green}${bold}✓ Your website now runs on Atom Nuxt and atom-rust.${reset}"
     say "  Website: $(site_url)    Housekeeping (Atom CMS): $(site_url)/housekeeping"
     say "  The services atom-rust (port 8100) and atom-nuxt (port 3100) start by themselves when the $(if is_local; then printf PC; else printf server; fi) starts."
@@ -6653,10 +6759,14 @@ update_main() {
         say "  Install the update with: sudo plusemu-update"
         return
     fi
-    finish_earlier_update "$action"
-    EMULATOR_VERSION=unknown CLIENT_VERSION=unknown ASSETS_VERSION=unknown ATOM_RUST='' ATOM_NUXT='' ATOM_CMS='' ATOM_CMS_COMMIT=''
-    # shellcheck disable=SC1090
-    if [ -f "$VERSIONS_FILE" ]; then . "$VERSIONS_FILE"; fi
+    if [ "$check" = 0 ]; then
+        finish_earlier_update "$action"
+    elif [ -f "$(record_file)" ]; then
+        say ""
+        # shellcheck disable=SC1090,SC2086 # lists of services
+        say "  ${yellow}This did not start after the last update: $(. "$(record_file)" && printf '%s\n' $UPDATE_RAN $UPDATE_ENABLED | sort -u | paste -sd ' '). Try again with: sudo plusemu-update${reset}"
+    fi
+    read_versions "$VERSIONS_FILE"
     [ -x "$HOTEL_ROOT/emulator/Plus Emulator" ] || die "No hotel from the PlusEMU installer was found on this server. Install one first."
 
     if [ "$action" = --rust ]; then
@@ -6664,7 +6774,7 @@ update_main() {
         return
     fi
     if [ "$action" = --rollback ]; then
-        rollback_update
+        if [ "${ROLLED_BACK:-0}" = 1 ]; then not_started || exit 1; else rollback_update; fi
         return
     fi
     if [ "$action" = --assets ]; then
@@ -6765,6 +6875,7 @@ update_main() {
             fi
         fi
         say "  ${green}Everything is up to date.${reset}"
+        if [ "$check" = 0 ]; then not_started || exit 1; fi
         return
     fi
     if [ "$check" = 1 ]; then
@@ -6916,14 +7027,13 @@ update_main() {
     if [ "$update_database" = 0 ]; then
         ok "The emulator kept running"
     elif listed plusemu "$UPDATE_RAN"; then
-        record_step checking
-        start_service plusemu || die "The new emulator didn't start. See: journalctl -u plusemu -n 100"
+        start_updated_emulator || die "The new emulator didn't start. See: journalctl -u plusemu -n 100"
         ok "The emulator is running"
     else
         ok "The emulator was stopped before the update, so it stays stopped. Start it with: sudo systemctl start plusemu"
     fi
     # From here the update stays, whatever happens.
-    record_step starting
+    record_step checking
     resume_hotel || true
     if [ "$update_emulator" = 1 ]; then
         refresh_camera
@@ -6945,10 +7055,7 @@ update_main() {
     refresh_installed_hotel
 
     say ""
-    if [ -n "${NOT_STARTED:-}" ]; then
-        say "  The new versions are installed."
-        not_started || exit 1
-    fi
+    not_started || exit 1
     say "${green}${bold}✓ Your hotel is up to date.${reset}"
     say "  Emulator: $EMULATOR_VERSION    Client: $CLIENT_VERSION    Hotel files: $ASSETS_VERSION"
     if rust_on; then say "  atom-rust: $ATOM_RUST    Atom Nuxt: $ATOM_NUXT"; fi
@@ -7067,12 +7174,11 @@ main() {
     chmod 600 "$LOG"
     exec >> "$LOG" 2>&1
     load_installer_files
-    if unfinished_update; then
+    if [ -f "$(record_file)" ]; then
         # shellcheck disable=SC1090
         (
             trap '' INT TERM
             . "$STATE_FILE"
-            if [ -f "$VERSIONS_FILE" ]; then . "$VERSIONS_FILE"; fi
             if is_local; then export PATH=/opt/plusemu-node/bin:$PATH; fi
             finish_earlier_update
         ) || exit 1
