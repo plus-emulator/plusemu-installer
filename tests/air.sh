@@ -60,12 +60,15 @@ curl() {
     done
     case $url in
         https://assets.test/air/*)
-            [ -f "$FAKE_DIR/air/${url##*/}" ] || return 22
-            cp "$FAKE_DIR/air/${url##*/}" "$out" ;;
+            [ -f "$FAKE_DIR/air/${url#https://assets.test/air/}" ] || return 22
+            cp "$FAKE_DIR/air/${url#https://assets.test/air/}" "$out" ;;
         *) return 7 ;;
     esac
 }
-publish() { # publish <version> <texts>: the manifest and the two text files
+publish() { # publish <version> <texts> [build]: the two text files and the newest list, or the list for one AIR build
+    local list=latest.json
+    if [ -n "${3:-}" ]; then list=builds/$3.json; fi
+    mkdir -p "$FAKE_DIR/air/builds"
     printf 'flash.client.url=https://images.habbo.com/%s\n' "$1" > "$FAKE_DIR/air/external_variables.txt"
     printf '%s\n' "$2" > "$FAKE_DIR/air/external_flash_texts.txt"
     jq -n --arg version "$1" --arg variables "$(sha256sum "$FAKE_DIR/air/external_variables.txt" | cut -d' ' -f1)" \
@@ -73,7 +76,7 @@ publish() { # publish <version> <texts>: the manifest and the two text files
         version: $version, habboVersion: "38",
         client: {url: "https://assets.test/air/client/\($version)/HabboWin.zip", sha256: ("0" * 64)},
         externalVariables: {url: "https://assets.test/air/external_variables.txt", sha256: $variables},
-        externalFlashTexts: {url: "https://assets.test/air/external_flash_texts.txt", sha256: $texts}}' > "$FAKE_DIR/air/latest.json"
+        externalFlashTexts: {url: "https://assets.test/air/external_flash_texts.txt", sha256: $texts}}' > "$FAKE_DIR/air/$list"
 }
 DOMAIN=example.com WS_URL=wss://example.com/ws HOTEL_NAME=Example ADMIN_USER=admin ADMIN_EMAIL=admin@example.com
 ADMIN_PASSWORD=initial-admin-password DB_PASSWORD=database-password GUIDE_TOKEN=guidetoken12 GUIDE_MODE=simple LOCAL=no
@@ -130,6 +133,35 @@ air_texts "$emulator" update
 grep -q 'keeps the texts it had' "$TEST_DIR/terminal"
 publish 38-1 'texts one'
 fetch_air_files "$emulator/Config"
+
+# ---------------------------------------------------------------- the client for the emulator's AIR build
+
+# An emulator that names its AIR build gets the client published for that build, not the newest one.
+build=WIN63-202612171457-167960893
+printf '%s\r\n' "$build" > "$emulator/air-build.txt"
+publish 50-1 'newest texts'
+publish 44-1 'build texts' "$build"
+fetch_air_files "$emulator/Config"
+[ "$AIR_VERSION" = 44-1 ]
+[ "$AIR_CLIENT_URL" = https://assets.test/air/client/44-1/HabboWin.zip ]
+[ "$(< "$emulator/Config/air/external_flash_texts.txt")" = 'build texts' ]
+# Without a client for that build nothing changes, because the newest client cannot connect to this emulator.
+rm "$FAKE_DIR/air/builds/$build.json"
+publish 50-1 'newest texts'
+AIR_VERSION='' AIR_CLIENT_URL=''
+fetch_air_files "$emulator/Config" && exit 1
+[[ $AIR_ERROR == *"https://assets.test/air/builds/$build.json"* ]]
+[ "$(< "$emulator/Config/air/external_flash_texts.txt")" = 'build texts' ]
+[ -z "$AIR_VERSION" ]
+# A build name that is not a plain name is never put into the address.
+printf '../latest\n' > "$emulator/air-build.txt"
+fetch_air_files "$emulator/Config"
+[ "$AIR_VERSION" = 50-1 ]
+# An emulator that does not name its build gets the newest client.
+rm "$emulator/air-build.txt"
+publish 38-1 'texts one'
+fetch_air_files "$emulator/Config"
+[ "$AIR_VERSION" = 38-1 ]
 
 # ---------------------------------------------------------------- the handshake key
 

@@ -48,16 +48,18 @@ try {
     # The published files are served from the test folder, like assets.plusemu.dev.
     function Invoke-Curl([string[]]$Arguments) {
         $out = $Arguments[[array]::IndexOf($Arguments, '-o') + 1]
-        $source = Join-Path $published ($Arguments[-1] -replace '^.*/', '')
+        $source = Join-Path $published ($Arguments[-1] -replace '^https://assets\.test/air/', '')
         if (-not (Test-Path $source)) { return @{ Code = 22; Output = '' } }
         Copy-Item $source $out
         return @{ Code = 0; Output = '' }
     }
     function Get-Sha($File) { return (Get-FileHash $File -Algorithm SHA256).Hash.ToLower() }
-    function Publish($Version, $Texts) {
+    function Publish($Version, $Texts, $Build) {
+        $list = if ($Build) { Join-Path 'builds' "$Build.json" } else { 'latest.json' }
+        New-Item -ItemType Directory -Force -Path (Join-Path $published 'builds') | Out-Null
         Set-Content (Join-Path $published 'external_variables.txt') "flash.client.url=https://images.habbo.com/$Version"
         Set-Content (Join-Path $published 'external_flash_texts.txt') $Texts
-        Write-Utf8 (Join-Path $published 'latest.json') (@{
+        Write-Utf8 (Join-Path $published $list) (@{
             version = $Version
             client = @{ url = "https://assets.test/air/client/$Version/HabboWin.zip" }
             externalVariables = @{ url = 'https://assets.test/air/external_variables.txt'; sha256 = Get-Sha (Join-Path $published 'external_variables.txt') }
@@ -95,6 +97,32 @@ try {
     Assert (-not (Get-AirTexts $emulator -Update 6> $null)) 'An update without texts set up the AIR client'
     Publish '38-1' 'texts one'
     $null = Get-AirFiles $configDir
+
+    # An emulator that names its AIR build gets the client published for that build, not the newest one.
+    $build = 'WIN63-202612171457-167960893'
+    $buildFile = Join-Path $emulator 'air-build.txt'
+    $buildList = Join-Path (Join-Path $published 'builds') "$build.json"
+    Set-Content $buildFile $build
+    Publish '50-1' 'newest texts'
+    Publish '44-1' 'build texts' $build
+    Assert (Get-AirFiles $configDir) "Build download: $script:AirError"
+    Assert ($script:AirVersion -eq '44-1') "Build version: $script:AirVersion"
+    Assert ($script:AirClientUrl -eq 'https://assets.test/air/client/44-1/HabboWin.zip') "Build client: $script:AirClientUrl"
+    Assert ((Get-Content $textsFile -Raw).Trim() -eq 'build texts') 'The texts of the build were not saved'
+    # Without a client for that build nothing changes, because the newest client cannot connect to this emulator.
+    Remove-Item $buildList
+    Publish '50-1' 'newest texts'
+    $script:AirVersion = ''
+    Assert (-not (Get-AirFiles $configDir)) 'The newest client was used for another build'
+    Assert ($script:AirError -like "*https://assets.test/air/builds/$build.json*") "Build reason: $script:AirError"
+    Assert ((Get-Content $textsFile -Raw).Trim() -eq 'build texts') 'A missing build list replaced the texts'
+    # A build name that is not a plain name is never put into the address.
+    Set-Content $buildFile '../latest'
+    Assert ((Get-AirFiles $configDir) -and $script:AirVersion -eq '50-1') "Unsafe build name: $script:AirVersion"
+    # An emulator that does not name its build gets the newest client.
+    Remove-Item $buildFile
+    Publish '38-1' 'texts one'
+    Assert ((Get-AirFiles $configDir) -and $script:AirVersion -eq '38-1') "No build name: $script:AirVersion"
 
     # The handshake key is made once: players' clients carry its modulus.
     Write-Utf8 $config '{"Encryption":{"RsaPrivateKeyFile":""}}'
