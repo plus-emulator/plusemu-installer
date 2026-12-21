@@ -133,7 +133,7 @@ function Invoke-Tar([string[]]$Arguments) {
         return 1
     }
     # GNU tar reports kept files as errors with -k; tar.exe on Windows (bsdtar) skips them silently.
-    $Arguments = $Arguments | ForEach-Object { if ($_ -eq '-k') { '--skip-old-files' } else { $_ } }
+    if ($env:OS -ne 'Windows_NT') { $Arguments = $Arguments | ForEach-Object { if ($_ -eq '-k') { '--skip-old-files' } else { $_ } } }
     & tar @Arguments 2>&1 | Out-Null
     return $LASTEXITCODE
 }
