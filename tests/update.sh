@@ -26,6 +26,9 @@ LOCK_FILE=$TEST_DIR/update.lock
 RELEASES=$TEST_DIR/releases
 MIGRATION=ok
 NGINX_TEST=ok
+ATOM_REPO=file://$TEST_DIR/atom-source
+ATOM_MIGRATION=ok
+ATOM_BUILD=ok
 
 preflight() { ARCH=x64; }
 uname() { echo x86_64; }
@@ -41,7 +44,28 @@ runuser() {
     [ "$MIGRATION" = ok ]
 }
 mariadb-dump() { printf 'CREATE TABLE users (id INT);\n'; }
-sql() { printf 'sql %s\n' "$*" >> "$TEST_DIR/calls"; cat >> "$TEST_DIR/sql-input"; }
+sql() {
+    printf 'sql %s\n' "$*" >> "$TEST_DIR/calls"
+    if [[ $* == *"'theme'"* ]]; then echo dusk; fi
+    cat >> "$TEST_DIR/sql-input"
+}
+# The website's tools: each records where it ran, and the release's version.txt marks what it built.
+composer() { printf 'composer %s in %s\n' "$*" "$PWD" >> "$TEST_DIR/calls"; mkdir -p vendor && cp version.txt vendor/autoload.php; }
+npm() {
+    printf 'npm %s in %s\n' "$*" "$PWD" >> "$TEST_DIR/calls"
+    case $1 in
+        ci) rm -rf node_modules && mkdir node_modules ;;
+        run)
+            [ "$ATOM_BUILD" = ok ] || return 1
+            local out=public/build
+            if [ "$2" = build:housekeeping ]; then out=public/build-housekeeping; fi
+            mkdir -p "$out" && cp version.txt "$out/manifest.json" ;;
+    esac
+}
+php() {
+    printf 'php %s in %s\n' "$*" "$PWD" >> "$TEST_DIR/calls"
+    [[ $* != 'artisan migrate --force' || $ATOM_MIGRATION == ok ]]
+}
 curl() {
     local arg url='' out='' prev=''
     for arg in "$@"; do
@@ -54,6 +78,12 @@ curl() {
             printf 'https://github.com/plus-emulator/PlusEMU/releases/tag/%s' "$LATEST_EMULATOR" ;;
         https://github.com/plus-emulator/Volt/releases/latest)
             printf 'https://github.com/plus-emulator/Volt/releases/tag/%s' "$LATEST_CLIENT" ;;
+        https://github.com/atom-projects/atom-cms/releases/latest)
+            printf 'https://github.com/atom-projects/atom-cms/releases/tag/%s' "$LATEST_ATOM" ;;
+        https://github.com/atom-projects/atom-rust/releases/latest)
+            printf 'https://github.com/atom-projects/atom-rust/releases/tag/%s' "$LATEST_RUST" ;;
+        https://github.com/atom-projects/atom-nuxt/releases/latest)
+            printf 'https://github.com/atom-projects/atom-nuxt/releases/tag/%s' "$LATEST_NUXT" ;;
         https://github.com/*/releases/download/*)
             local file=$RELEASES/${url#https://github.com/*/releases/download/}
             if [ ! -f "$file" ]; then
@@ -82,7 +112,8 @@ make_emulator_release() { # make_emulator_release <tag>
     printf '\xEF\xBB\xBF{"Database": {"Password": "", "Port": 3306, "Timeout": 30}, "NewSection": {"Enabled": true}}\n' > "$dir/Config/config.json"
     printf 'default nlog\n' > "$dir/Config/nlog.config"
     printf 'default figuredata\n' > "$dir/Config/figuredata.xml"
-    printf 'schema %s\n' "$1" > "$dir/Database/FreshInstall.sql"
+    # shellcheck disable=SC2016 # the backticks are SQL
+    printf 'schema %s\nCREATE TABLE `user_currencies` (id INT);\n' "$1" > "$dir/Database/FreshInstall.sql"
     tar -C "$dir" -czf "$RELEASES/$1/plusemu-linux-x64.tar.gz" .
     (cd "$RELEASES/$1" && sha256sum plusemu-linux-x64.tar.gz > SHA256SUMS)
 }
@@ -100,6 +131,28 @@ make_client_release() { # make_client_release <tag> [habbicon set the release sh
     printf 'builder\n' > "$dir/plugins/room-builder.js"
     printf '{"id": "demo"}\n' > "$dir/themes/demo/theme.json"
     (cd "$dir" && python3 -m zipfile -c "$RELEASES/$1/volt-client.zip" index.html assets configuration plugins themes ${2:+habbicons})
+}
+
+atom_source=$TEST_DIR/atom-source
+make_atom_release() { # make_atom_release <tag>: a commit of the website with that tag; each release has its own migration
+    mkdir -p "$atom_source/database/migrations" "$atom_source/resources/themes/dusk" "$atom_source/bootstrap/cache"
+    if [ ! -d "$atom_source/.git" ]; then
+        git init -q "$atom_source"
+        printf '%s\n' /vendor /node_modules /public/build /public/build-housekeeping /public/storage \
+            /public/assets/images/generated-logos '/storage/*' '/bootstrap/cache/*.php' .env > "$atom_source/.gitignore"
+        printf '{"scripts": {"build:dusk": "vite", "build:housekeeping": "vite"}}\n' > "$atom_source/package.json"
+        printf 'artisan\n' > "$atom_source/artisan"
+        printf 'old\n' > "$atom_source/database/migrations/old.php"
+        touch "$atom_source/bootstrap/cache/.gitignore" "$atom_source/resources/themes/dusk/app.css"
+    else
+        # A release can remove an old migration; an update must not keep it.
+        rm -f "$atom_source/database/migrations/old.php"
+    fi
+    printf '%s\n' "$1" > "$atom_source/version.txt"
+    printf '%s\n' "$1" > "$atom_source/database/migrations/$1.php"
+    git -C "$atom_source" add -A
+    git -C "$atom_source" -c user.name=Atom -c user.email=atom@example.com commit -qm "$1"
+    git -C "$atom_source" tag "$1"
 }
 
 # Each run gets its own process state; set -e is re-enabled because a negated subshell disables it.
@@ -143,6 +196,9 @@ chmod 755 "$emulator/Plus Emulator"
 printf 'old\n' > "$emulator/old.dll"
 printf '{"Database": {"Password": "database-secret", "Port": 3306}, "Custom": "kept"}\n' > "$emulator/Config/config.json"
 printf 'my nlog\n' > "$emulator/Config/nlog.config"
+mkdir -p "$emulator/Database"
+# shellcheck disable=SC2016 # the backticks are SQL
+printf 'schema old\nCREATE TABLE `user_currencies` (id INT);\n' > "$emulator/Database/FreshInstall.sql"
 printf 'my custom clothes\n' > "$emulator/Config/figuredata.xml"
 printf 'plugin\n' > "$emulator/plugins/MyPlugin/MyPlugin.dll"
 printf 'dump\n' > "$emulator/backups/before-migration.sql"
@@ -159,6 +215,19 @@ printf 'mine\n' > "$client/plugins/mine.js"
 mkdir -p "$HOTEL_ROOT/hotel-files/gamedata"
 printf 'figuredata 0\n' > "$HOTEL_ROOT/hotel-files/gamedata/FigureData.json"
 touch "$HOTEL_ROOT/hotel-files/.complete"
+# The website as an older installer left it: a checkout with its build, the owner's settings, uploads and logos.
+make_atom_release v1.0.0
+cms=$HOTEL_ROOT/cms
+clone "$ATOM_REPO" v1.0.0 "$cms"
+(cd "$cms" && composer install && npm ci && npm run build:dusk)
+mkdir -p "$cms/storage/app/public" "$cms/storage/logs" "$cms/public/assets/images/generated-logos"
+printf 'APP_KEY="base64:mine"\n' > "$cms/.env"
+printf 'upload\n' > "$cms/storage/app/public/photo.png"
+printf 'logo\n' > "$cms/public/assets/images/generated-logos/logo.gif"
+printf '<?php return [];\n' > "$cms/bootstrap/cache/config.php"
+make_atom_release v1.1.0
+LATEST_ATOM=v1.1.0
+rm -f "$TEST_DIR/calls"
 cp -a "$HOTEL_ROOT" "$TEST_DIR/original"
 
 make_emulator_release v2.0.0
@@ -170,14 +239,17 @@ LATEST_EMULATOR=v2.0.0 LATEST_CLIENT=client-v2.0.0
 run_update --check
 grep -Fq v2.0.0 "$TEST_DIR/terminal"
 grep -Fq client-v2.0.0 "$TEST_DIR/terminal"
-diff -r -x camera "$TEST_DIR/original" "$HOTEL_ROOT"
+# A website installed without a saved version counts as older than every release.
+grep -Fq 'Atom CMS:           unknown -> ' "$TEST_DIR/terminal"
+grep -Fq v1.1.0 "$TEST_DIR/terminal"
+diff -r -x camera -x node_modules "$TEST_DIR/original" "$HOTEL_ROOT"
 [[ $(snapshots) == 0 && ! -e "$TEST_DIR/calls" ]]
 
 # A download that fails its checksum stops before the hotel is touched.
 good_sums=$(< "$RELEASES/v2.0.0/SHA256SUMS")
 printf '%064d  plusemu-linux-x64.tar.gz\n' 0 > "$RELEASES/v2.0.0/SHA256SUMS"
 fails --yes
-diff -r -x camera "$TEST_DIR/original" "$HOTEL_ROOT"
+diff -r -x camera -x node_modules "$TEST_DIR/original" "$HOTEL_ROOT"
 [[ $(snapshots) == 0 ]]
 if grep -q 'systemctl stop' "$TEST_DIR/calls" 2> /dev/null; then exit 1; fi
 printf '%s\n' "$good_sums" > "$RELEASES/v2.0.0/SHA256SUMS"
@@ -188,17 +260,18 @@ printf 'flags\t\t: fpu sse2 pni cx16\n' > "$CPUINFO"
 : > "$TEST_DIR/terminal"
 fails --yes
 grep -Fq 'popcnt ssse3 sse4_1 sse4_2' "$TEST_DIR/terminal"
-diff -r -x camera "$TEST_DIR/original" "$HOTEL_ROOT"
+diff -r -x camera -x node_modules "$TEST_DIR/original" "$HOTEL_ROOT"
 [[ $(snapshots) == 0 ]]
 if grep -q 'systemctl stop' "$TEST_DIR/calls" 2> /dev/null; then exit 1; fi
 run_update --check
 printf '%s\n' "$good_cpu" > "$CPUINFO"
 
-# A failed migration restores the previous emulator, client and database.
+# A failed migration restores the previous emulator, client, website and database.
+# The restored website lacks node_modules, which only website builds need.
 : > "$TEST_DIR/terminal"
 MIGRATION=fail
 fails --yes
-diff -r -x camera "$TEST_DIR/original" "$HOTEL_ROOT"
+diff -r -x camera -x node_modules "$TEST_DIR/original" "$HOTEL_ROOT"
 [[ $(snapshots) == 1 ]]
 grep -q 'DROP DATABASE' "$TEST_DIR/calls"
 grep -Fq 'CREATE TABLE users' "$TEST_DIR/sql-input"
@@ -210,7 +283,7 @@ grep -qi restored "$TEST_DIR/terminal"
 : > "$TEST_DIR/calls"
 MIGRATION=interrupted
 fails --yes
-diff -r -x camera "$TEST_DIR/original" "$HOTEL_ROOT"
+diff -r -x camera -x node_modules "$TEST_DIR/original" "$HOTEL_ROOT"
 [[ $(snapshots) == 2 ]]
 grep -q 'DROP DATABASE' "$TEST_DIR/calls"
 [[ $(grep systemctl "$TEST_DIR/calls" | tail -1) == *'start plusemu'* ]]
@@ -222,7 +295,7 @@ MIGRATION=ok
 run_update --yes
 [[ $(< "$emulator/Plus Emulator") == 'emulator v2.0.0' && -x "$emulator/Plus Emulator" ]]
 [[ -f "$emulator/new-v2.0.0.dll" && ! -e "$emulator/old.dll" ]]
-[[ $(< "$emulator/Database/FreshInstall.sql") == 'schema v2.0.0' ]]
+[[ $(head -1 "$emulator/Database/FreshInstall.sql") == 'schema v2.0.0' ]]
 config=$emulator/Config/config.json
 [[ $(jq -r .Database.Password "$config") == database-secret ]]
 [[ $(jq -r .Database.Timeout "$config") == 30 ]]
@@ -257,6 +330,22 @@ latest=$(find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d | sort | tail -1)
 gunzip -c "$latest/database.sql.gz" | grep -Fq 'CREATE TABLE users'
 [[ -x $UPDATE_COMMAND ]]
 grep -Fq 'update "$@"' "$UPDATE_COMMAND"
+# The website is the new release, built, with the owner's settings, uploads and logos; the release's removed files are gone.
+[[ $(< "$cms/version.txt") == v1.1.0 && -f "$cms/database/migrations/v1.1.0.php" && ! -e "$cms/database/migrations/old.php" ]]
+[[ $(< "$cms/vendor/autoload.php") == v1.1.0 && $(< "$cms/public/build/manifest.json") == v1.1.0 && -d "$cms/node_modules" ]]
+[[ $(< "$cms/.env") == 'APP_KEY="base64:mine"' && -f "$cms/storage/app/public/photo.png" ]]
+[[ -f "$cms/public/assets/images/generated-logos/logo.gif" && ! -e "$cms/bootstrap/cache/config.php" ]]
+grep -qx "ATOM_CMS='v1.1.0'" "$VERSIONS_FILE"
+# The build and the migration run before the new website goes live; owner data and settings are never set up again.
+grep -Eq "^composer install --no-dev --optimize-autoloader in $HOTEL_ROOT/\.update\.[^/]+/cms$" "$TEST_DIR/calls"
+grep -Eq "^npm run build:dusk in $HOTEL_ROOT/\.update\.[^/]+/cms$" "$TEST_DIR/calls"
+grep -Eq "^php artisan migrate --force in $HOTEL_ROOT/\.update\.[^/]+/cms$" "$TEST_DIR/calls"
+grep -qx "php artisan optimize in $cms" "$TEST_DIR/calls"
+if grep -Eq 'atom:(setup|install)|db:seed' "$TEST_DIR/calls"; then exit 1; fi
+latest=$(find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d | sort | tail -1)
+tar tzf "$latest/cms.tar.gz" > "$TEST_DIR/cms-backup"
+grep -qx 'cms/storage/app/public/photo.png' "$TEST_DIR/cms-backup"
+if grep -q '^cms/node_modules/' "$TEST_DIR/cms-backup"; then exit 1; fi
 cp -a "$HOTEL_ROOT" "$TEST_DIR/updated"
 
 # Nothing to do when both components are current.
@@ -269,12 +358,13 @@ grep -qi 'up to date' "$TEST_DIR/terminal"
 # --rollback returns to the state before the last update, database included.
 : > "$TEST_DIR/sql-input"
 run_update --yes --rollback
-diff -r -x camera "$TEST_DIR/original" "$HOTEL_ROOT"
+diff -r -x camera -x node_modules "$TEST_DIR/original" "$HOTEL_ROOT"
 grep -Fq 'CREATE TABLE users' "$TEST_DIR/sql-input"
 [[ ! -e $VERSIONS_FILE && $(snapshots) == 3 ]]
+[[ $(< "$cms/version.txt") == v1.0.0 ]]
 # The rollback saved the state it replaced, so a second rollback undoes it.
 run_update --yes --rollback
-diff -r -x camera "$TEST_DIR/updated" "$HOTEL_ROOT"
+diff -r -x camera -x node_modules "$TEST_DIR/updated" "$HOTEL_ROOT"
 grep -qx "EMULATOR_VERSION='v2.0.0'" "$VERSIONS_FILE"
 
 # Only the newest three backups are kept.
@@ -301,19 +391,19 @@ cp -a "$HOTEL_ROOT" "$TEST_DIR/before-assets"
 run_update --check
 grep -Fq "$pack_version" "$TEST_DIR/terminal"
 if grep -qi 'everything is up to date' "$TEST_DIR/terminal"; then exit 1; fi
-diff -r -x camera "$TEST_DIR/before-assets" "$HOTEL_ROOT"
+diff -r -x camera -x node_modules "$TEST_DIR/before-assets" "$HOTEL_ROOT"
 
 # A damaged pack changes nothing.
 good_sums=$(< "$RELEASES/hotel-files/SHA256SUMS")
 printf '%064d  hotel-files.tar.gz\n' 0 > "$RELEASES/hotel-files/SHA256SUMS"
 fails --yes
-diff -r -x camera "$TEST_DIR/before-assets" "$HOTEL_ROOT"
+diff -r -x camera -x node_modules "$TEST_DIR/before-assets" "$HOTEL_ROOT"
 printf '%s\n' "$good_sums" > "$RELEASES/hotel-files/SHA256SUMS"
 
 # A failed update restores the hotel files too.
 MIGRATION=fail
 fails --yes
-diff -r -x camera "$TEST_DIR/before-assets" "$HOTEL_ROOT"
+diff -r -x camera -x node_modules "$TEST_DIR/before-assets" "$HOTEL_ROOT"
 MIGRATION=ok
 
 # The update installs the stock pack over the hotel files and the emulator's matching clothing data.
@@ -350,7 +440,7 @@ if grep -q 'systemctl stop' "$TEST_DIR/calls"; then exit 1; fi
 
 # --rollback also returns the hotel files.
 run_update --yes --rollback
-diff -r -x camera "$TEST_DIR/before-assets" "$HOTEL_ROOT"
+diff -r -x camera -x node_modules "$TEST_DIR/before-assets" "$HOTEL_ROOT"
 
 # A re-run of the installer refreshes the hotel files when the published pack changed, and keeps added files.
 EMULATOR_VERSION=v2.2.0 CLIENT_VERSION=client-v2.0.0 ASSETS_VERSION=unknown
@@ -627,14 +717,108 @@ cmp "$site" "$TEST_DIR/site-before"
 grep -Fq "$new_rule" "$TEST_DIR/terminal"
 NGINX_TEST=ok
 
+# ---------------------------------------------------------------- the website (Atom CMS)
+
+make_atom_release v1.2.0
+LATEST_ATOM=v1.2.0
+# --check names the new release and the website files the owner changed, which the update replaces.
+printf 'my change\n' >> "$cms/artisan"
+: > "$TEST_DIR/terminal"
+run_update --check
+grep -Fq 'Atom CMS:           v1.1.0 -> ' "$TEST_DIR/terminal"
+grep -Fq v1.2.0 "$TEST_DIR/terminal"
+grep -Fq 'You changed 1 Atom CMS file' "$TEST_DIR/terminal"
+grep -Fq 'Client (Volt):      v5.0.0 (up to date)' "$TEST_DIR/terminal"
+git -C "$cms" checkout -q -- artisan
+cp -a "$HOTEL_ROOT" "$TEST_DIR/before-atom"
+snapshots_before=$(snapshots)
+# A website that does not build stops the update before the hotel is touched.
+ATOM_BUILD=failed
+: > "$TEST_DIR/calls"
+fails --yes
+diff -r -x camera "$TEST_DIR/before-atom" "$HOTEL_ROOT"
+[[ $(snapshots) == "$snapshots_before" ]]
+if grep -q 'systemctl' "$TEST_DIR/calls"; then exit 1; fi
+ATOM_BUILD=ok
+# A failed website migration restores the previous website and the database.
+ATOM_MIGRATION=failed
+: > "$TEST_DIR/calls"
+: > "$TEST_DIR/terminal"
+fails --yes
+diff -r -x camera -x node_modules "$TEST_DIR/before-atom" "$HOTEL_ROOT"
+grep -q 'DROP DATABASE' "$TEST_DIR/calls"
+grep -qi restored "$TEST_DIR/terminal"
+grep -qx "ATOM_CMS='v1.1.0'" "$VERSIONS_FILE"
+ATOM_MIGRATION=ok
+# Only the website changes: the emulator keeps running and players stay connected.
+: > "$TEST_DIR/calls"
+: > "$TEST_DIR/terminal"
+run_update --yes
+[[ $(< "$cms/version.txt") == v1.2.0 && $(< "$cms/public/build/manifest.json") == v1.2.0 ]]
+[[ -f "$cms/storage/app/public/photo.png" && -f "$cms/public/assets/images/generated-logos/logo.gif" ]]
+grep -qx "ATOM_CMS='v1.2.0'" "$VERSIONS_FILE"
+if grep -q 'systemctl stop plusemu' "$TEST_DIR/calls"; then exit 1; fi
+if grep -Fq 'disconnected' "$TEST_DIR/terminal"; then exit 1; fi
+latest=$(find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*' | sort | tail -1)
+[[ -f "$latest/cms.tar.gz" ]]
+: > "$TEST_DIR/terminal"
+run_update --yes
+grep -qi 'everything is up to date' "$TEST_DIR/terminal"
+# A rollback of a website update returns the website, and the backup it makes first holds the website too.
+cp -a "$HOTEL_ROOT" "$TEST_DIR/atom-updated"
+: > "$TEST_DIR/terminal"
+run_update --yes --rollback
+grep -Fq 'website' "$TEST_DIR/terminal"
+diff -r -x camera -x node_modules "$TEST_DIR/before-atom" "$HOTEL_ROOT"
+run_update --yes --rollback
+diff -r -x camera -x node_modules "$TEST_DIR/atom-updated" "$HOTEL_ROOT"
+
+# An emulator without the user_currencies table keeps the website on the last Atom CMS commit that works with it.
+make_atom_release v1.3.0
+LATEST_ATOM=v1.3.0
+cp "$emulator/Database/FreshInstall.sql" "$TEST_DIR/schema"
+printf 'schema old\n' > "$emulator/Database/FreshInstall.sql"
+: > "$TEST_DIR/terminal"
+: > "$TEST_DIR/calls"
+run_update --yes
+grep -Fq 'Atom CMS:           v1.2.0 (kept' "$TEST_DIR/terminal"
+grep -qi 'everything is up to date' "$TEST_DIR/terminal"
+[[ $(< "$cms/version.txt") == v1.2.0 ]]
+cp "$TEST_DIR/schema" "$emulator/Database/FreshInstall.sql"
+
+# A Rust hotel's website builds housekeeping only and keeps no PHP theme builds.
+for name in get_website_source start_atom_services; do eval "$name() { echo '$name' >> \"\$TEST_DIR/calls\"; }"; done
+LATEST_RUST=v1.0.0 LATEST_NUXT=v1.0.0
+printf "BACKEND='rust'\n" >> "$STATE_FILE"
+printf "ATOM_RUST='v1.0.0'\nATOM_NUXT='v1.0.0'\n" >> "$VERSIONS_FILE"
+: > "$TEST_DIR/calls"
+: > "$TEST_DIR/terminal"
+run_update --yes
+[[ $(< "$cms/version.txt") == v1.3.0 && $(< "$cms/public/build-housekeeping/manifest.json") == v1.3.0 ]]
+[[ ! -e "$cms/public/build" && ! -e "$cms/node_modules" ]]
+grep -Eq "^npm run build:housekeeping in $HOTEL_ROOT/\.update\.[^/]+/cms$" "$TEST_DIR/calls"
+if grep -q 'npm run build:dusk' "$TEST_DIR/calls"; then exit 1; fi
+grep -qx "ATOM_CMS='v1.3.0'" "$VERSIONS_FILE" && grep -qx "ATOM_RUST='v1.0.0'" "$VERSIONS_FILE"
+sed -i '/^BACKEND=/d' "$STATE_FILE"
+unset -f get_website_source start_atom_services
+
 # ---------------------------------------------------------------- a new install
 
 (
     HOTEL_ROOT=$TEST_DIR/new-hotel VERSIONS_FILE=$TEST_DIR/new-hotel-versions.env
     mkdir -p "$HOTEL_ROOT"
-    clone() { mkdir -p "$3"; }
+    clone() { mkdir -p "$3"; printf '%s\n' "$2" >> "$TEST_DIR/new-hotel-clones"; }
     preflight
     download_releases
+    # A new hotel gets the newest Atom CMS release, and a rerun keeps the website it has.
+    [[ $(< "$TEST_DIR/new-hotel-clones") == v1.3.0 ]]
+    grep -qx "ATOM_CMS='v1.3.0'" "$VERSIONS_FILE"
+    LATEST_ATOM=v9.0.0
+    download_releases
+    [[ $(tail -1 "$TEST_DIR/new-hotel-clones") == v1.3.0 ]]
+    ATOM_REF=dev download_releases
+    [[ $(tail -1 "$TEST_DIR/new-hotel-clones") == dev ]]
+    grep -qx "ATOM_CMS='dev'" "$VERSIONS_FILE"
     # The owner's folders start empty, also when the releases ship files in them.
     for folder in emulator/plugins client/plugins client/themes; do
         [[ -d $HOTEL_ROOT/$folder && -z $(ls -A "$HOTEL_ROOT/$folder") && $(stat -c %a "$HOTEL_ROOT/$folder") == 755 ]]
