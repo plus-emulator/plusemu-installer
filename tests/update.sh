@@ -24,6 +24,8 @@ UPDATE_COMMAND=$TEST_DIR/bin/plusemu-update
 UPDATE_LOG=$TEST_DIR/update.log
 LOCK_FILE=$TEST_DIR/update.lock
 RELEASES=$TEST_DIR/releases
+UNIT_DIR=$TEST_DIR/systemd
+MANAGER_DIR=$TEST_DIR/plus-manager
 MIGRATION=ok
 NGINX_TEST=ok
 ATOM_REPO=file://$TEST_DIR/atom-source
@@ -36,18 +38,67 @@ CPUINFO=$TEST_DIR/cpuinfo
 printf 'flags\t\t: fpu sse2 pni cx16 ssse3 sse4_1 sse4_2 popcnt\n' > "$CPUINFO"
 load_installer_files() { TEMPLATES=$ROOT/templates; }
 chown() { printf '%s\n' "$*" >> "$TEST_DIR/chown"; }
-systemctl() { printf 'systemctl %s\n' "$*" >> "$TEST_DIR/calls"; }
+pgrep() { return 1; }
+# Every service runs until something stops it.
+mkdir -p "$TEST_DIR/stopped" "$UNIT_DIR"
+touch "$UNIT_DIR/plus-manager.service"
+emulator_stops() { :; }
+systemctl() {
+    local service=${!#}
+    if [ "$1" = is-active ]; then
+        if [ -e "$TEST_DIR/stopped/$service" ]; then echo inactive; return 3; fi
+        echo active
+        return
+    fi
+    printf 'systemctl %s\n' "$*" >> "$TEST_DIR/calls"
+    case $1 in
+        stop)
+            touch "$TEST_DIR/stopped/$service"
+            if [ "$service" = plusemu ]; then emulator_stops; fi ;;
+        start | restart) rm -f "$TEST_DIR/stopped/$service" ;;
+    esac
+}
+# The database is a file. Whatever runs in the hotel writes to it at the moments below, as players and visitors do.
+printf 'CREATE TABLE users (id INT);\n' > "$TEST_DIR/database"
+: > "$TEST_DIR/played"
+website_runs() { [ -d "$HOTEL_ROOT/cms" ] && [ ! -e "$HOTEL_ROOT/cms/storage/framework/maintenance.php" ]; }
+scheduler_runs() { [ -d "$HOTEL_ROOT/cms" ] && [ ! -e "$HOTEL_ROOT/cms/storage/framework/down" ]; }
+players_play() {
+    local writer
+    for writer in plusemu plus-manager website scheduler; do
+        case $writer in
+            website | scheduler) "${writer}_runs" || continue ;;
+            *) if [ -e "$TEST_DIR/stopped/$writer" ]; then continue; fi ;;
+        esac
+        printf '%s wrote %s\n' "$writer" "$(wc -l < "$TEST_DIR/played")" | tee -a "$TEST_DIR/database" >> "$TEST_DIR/played"
+    done
+}
+hotel_runs() { # hotel_runs [service that stays stopped]: everything runs, and the database has everything that players did
+    local lost
+    if ! website_runs || ! scheduler_runs; then echo 'the website is still paused'; return 1; fi
+    if [ "$(ls -A "$TEST_DIR/stopped")" != "${1:-}" ]; then echo "stopped: $(ls -A "$TEST_DIR/stopped")"; return 1; fi
+    if [ -e "$TEST_DIR/etc/update-paused" ]; then echo 'the pause was not removed'; return 1; fi
+    lost=$(grep -vxFf "$TEST_DIR/database" "$TEST_DIR/played") || true
+    if [ -n "$lost" ]; then echo "lost: $lost"; return 1; fi
+}
 nginx() { printf 'nginx %s\n' "$*" >> "$TEST_DIR/calls"; [ "$NGINX_TEST" = ok ]; }
 runuser() {
     printf 'runuser %s\n' "$*" >> "$TEST_DIR/calls"
+    if [[ $* == *--migrate* ]]; then players_play; fi
     if [ "$MIGRATION" = interrupted ]; then kill -TERM "$BASHPID"; fi
+    if [ "$MIGRATION" = ctrl-c ]; then kill -INT "$BASHPID"; fi
     [ "$MIGRATION" = ok ]
 }
-mariadb-dump() { printf 'CREATE TABLE users (id INT);\n'; }
+mariadb-dump() {
+    echo dump >> "$TEST_DIR/calls"
+    cat "$TEST_DIR/database"
+    players_play
+}
 sql() {
     printf 'sql %s\n' "$*" >> "$TEST_DIR/calls"
     if [[ $* == *"'theme'"* ]]; then echo dusk; fi
-    cat >> "$TEST_DIR/sql-input"
+    if [[ $* == *'DROP DATABASE'* ]]; then : > "$TEST_DIR/database"; fi
+    if [ "$*" = plus ]; then tee -a "$TEST_DIR/database" >> "$TEST_DIR/sql-input"; else cat >> "$TEST_DIR/sql-input"; fi
 }
 # The website's tools: each records where it ran, and the release's version.txt marks what it built.
 composer() { printf 'composer %s in %s\n' "$*" "$PWD" >> "$TEST_DIR/calls"; mkdir -p vendor && cp version.txt vendor/autoload.php; }
@@ -64,6 +115,7 @@ npm() {
 }
 php() {
     printf 'php %s in %s\n' "$*" "$PWD" >> "$TEST_DIR/calls"
+    if [ "$*" = 'artisan migrate --force' ]; then players_play; fi
     [[ $* != 'artisan migrate --force' || $ATOM_MIGRATION == ok ]]
 }
 curl() {
@@ -79,6 +131,7 @@ curl() {
         https://github.com/plus-emulator/Volt/releases/latest)
             printf 'https://github.com/plus-emulator/Volt/releases/tag/%s' "$LATEST_CLIENT" ;;
         https://github.com/atom-projects/atom-cms/releases/latest)
+            [ "$LATEST_ATOM" != offline ] || return 6
             printf 'https://github.com/atom-projects/atom-cms/releases/tag/%s' "$LATEST_ATOM" ;;
         https://github.com/atom-projects/atom-rust/releases/latest)
             printf 'https://github.com/atom-projects/atom-rust/releases/tag/%s' "$LATEST_RUST" ;;
@@ -220,7 +273,7 @@ make_atom_release v1.0.0
 cms=$HOTEL_ROOT/cms
 clone "$ATOM_REPO" v1.0.0 "$cms"
 (cd "$cms" && composer install && npm ci && npm run build:dusk)
-mkdir -p "$cms/storage/app/public" "$cms/storage/logs" "$cms/public/assets/images/generated-logos"
+mkdir -p "$cms/storage/app/public" "$cms/storage/framework" "$cms/storage/logs" "$cms/public/assets/images/generated-logos"
 printf 'APP_KEY="base64:mine"\n' > "$cms/.env"
 printf 'upload\n' > "$cms/storage/app/public/photo.png"
 printf 'logo\n' > "$cms/public/assets/images/generated-logos/logo.gif"
@@ -276,7 +329,7 @@ diff -r -x camera -x node_modules "$TEST_DIR/original" "$HOTEL_ROOT"
 [[ $(snapshots) == 1 ]]
 grep -q 'DROP DATABASE' "$TEST_DIR/calls"
 grep -Fq 'CREATE TABLE users' "$TEST_DIR/sql-input"
-[[ $(grep systemctl "$TEST_DIR/calls" | tail -1) == *'start plusemu'* ]]
+hotel_runs
 [[ ! -e $VERSIONS_FILE ]]
 grep -qi restored "$TEST_DIR/terminal"
 
@@ -287,13 +340,37 @@ fails --yes
 diff -r -x camera -x node_modules "$TEST_DIR/original" "$HOTEL_ROOT"
 [[ $(snapshots) == 2 ]]
 grep -q 'DROP DATABASE' "$TEST_DIR/calls"
-[[ $(grep systemctl "$TEST_DIR/calls" | tail -1) == *'start plusemu'* ]]
+hotel_runs
+# So does Ctrl+C.
+MIGRATION=ctrl-c
+fails --yes
+# The backup waits for a scheduled task of the website that already runs. A queue worker never ends, so it does not count.
+(
+    PHP=8.5
+    waited=0
+    pgrep() { echo '71 php artisan queue:work'; if [ "$waited" -lt 2 ]; then echo '72 php artisan schedule:run'; fi; }
+    sleep() { waited=$((waited + 1)); }
+    finish_website_work > "$TEST_DIR/website-work"
+    [[ $waited == 2 ]]
+)
+diff -r -x camera -x node_modules "$TEST_DIR/original" "$HOTEL_ROOT"
+hotel_runs
+find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d | sort | tail -1 | xargs rm -r
+
+# What the owner stopped before the update stays stopped after a failed update and after a rollback.
+touch "$TEST_DIR/stopped/plusemu"
+MIGRATION=fail
+fails --yes
+hotel_runs plusemu
+rm "$TEST_DIR/stopped/plusemu"
+find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d | sort | tail -1 | xargs rm -r
 
 # A successful update installs both releases and keeps every user file and setting.
 MIGRATION=ok
 : > "$TEST_DIR/calls"
 : > "$TEST_DIR/sql-input"
 run_update --yes --update-cms
+hotel_runs
 [[ $(< "$emulator/Plus Emulator") == 'emulator v2.0.0' && -x "$emulator/Plus Emulator" ]]
 [[ -f "$emulator/new-v2.0.0.dll" && ! -e "$emulator/old.dll" ]]
 [[ $(head -1 "$emulator/Database/FreshInstall.sql") == 'schema v2.0.0' ]]
@@ -359,6 +436,9 @@ grep -qi 'up to date' "$TEST_DIR/terminal"
 # --rollback returns to the state before the last update, database included.
 : > "$TEST_DIR/sql-input"
 run_update --yes --rollback
+# A rollback takes the database back on purpose.
+: > "$TEST_DIR/played"
+hotel_runs
 diff -r -x camera -x node_modules "$TEST_DIR/original" "$HOTEL_ROOT"
 grep -Fq 'CREATE TABLE users' "$TEST_DIR/sql-input"
 [[ ! -e $VERSIONS_FILE && $(snapshots) == 3 ]]
@@ -506,8 +586,13 @@ LATEST_CLIENT=v1.0.0
 run_update --check
 grep -Fq 'client-v2.0.0 -> ' "$TEST_DIR/terminal"
 grep -Fq v1.0.0 "$TEST_DIR/terminal"
+: > "$TEST_DIR/calls"
+: > "$TEST_DIR/terminal"
 run_update --yes
 [[ $(< "$client/index.html") == 'client v1.0.0' && $(< "$emulator/Plus Emulator") == 'emulator v2.2.0' ]]
+# The client is not in the database, so nothing stops.
+if grep -q 'systemctl stop' "$TEST_DIR/calls"; then exit 1; fi
+if grep -Fq 'disconnected' "$TEST_DIR/terminal"; then exit 1; fi
 grep -qx "CLIENT_VERSION='v1.0.0'" "$VERSIONS_FILE"
 : > "$TEST_DIR/terminal"
 run_update --yes
@@ -663,10 +748,7 @@ cp -a "$emulator/plugins" "$TEST_DIR/owner/emulator/"
 cp -a "$client/plugins" "$client/themes" "$TEST_DIR/owner/client/"
 # A plugin saves its data while the emulator stops, so that data comes through the update too.
 printf '{"xp": 6}\n' > "$TEST_DIR/owner/emulator/plugins/.data/levels/state.json"
-systemctl() {
-    printf 'systemctl %s\n' "$*" >> "$TEST_DIR/calls"
-    if [ "$*" = 'stop plusemu' ]; then printf '{"xp": 6}\n' > "$emulator/plugins/.data/levels/state.json"; fi
-}
+emulator_stops() { printf '{"xp": 6}\n' > "$emulator/plugins/.data/levels/state.json"; }
 make_air_emulator_release v4.0.0
 make_client_release v5.0.0
 LATEST_EMULATOR=v4.0.0 LATEST_CLIENT=v5.0.0
@@ -732,8 +814,46 @@ run_update --check --update-cms
 grep -Fq 'Atom CMS:           v1.1.0 -> ' "$TEST_DIR/terminal"
 grep -Fq v1.2.0 "$TEST_DIR/terminal"
 grep -Fq 'You changed 1 Atom CMS file' "$TEST_DIR/terminal"
+grep -Fq 'Install the update with: sudo plusemu-update --update-cms' "$TEST_DIR/terminal"
+if grep -Fq 'commit(s) of your own' "$TEST_DIR/terminal"; then exit 1; fi
 grep -Fq 'Client (Volt):      v5.0.0 (up to date)' "$TEST_DIR/terminal"
 git -C "$cms" checkout -q -- artisan
+# Commits of the owner are named too, because the new version does not have them.
+installed_commit=$(git -C "$cms" rev-parse HEAD)
+owner_commit() { # owner_commit <file>
+    printf 'mine\n' > "$cms/$1"
+    git -C "$cms" add "$1"
+    git -C "$cms" -c user.name=Owner -c user.email=owner@example.com commit -qm "$1"
+}
+owner_commit mine.txt
+owner_commit mine-too.txt
+: > "$TEST_DIR/terminal"
+run_update --check --update-cms
+grep -Fq 'You made 2 commit(s) of your own in Atom CMS' "$TEST_DIR/terminal"
+# The history that the owner downloaded is not their work.
+git -C "$cms" fetch -q --unshallow origin
+: > "$TEST_DIR/terminal"
+run_update --check --update-cms
+grep -Fq 'You made 2 commit(s) of your own in Atom CMS' "$TEST_DIR/terminal"
+git -C "$cms" reset -q --hard v1.0.0
+: > "$TEST_DIR/terminal"
+run_update --check --update-cms
+if grep -Fq 'commit(s) of your own' "$TEST_DIR/terminal"; then exit 1; fi
+git -C "$cms" reset -q --hard "$installed_commit"
+
+# When GitHub does not answer, a normal update goes on without Atom CMS. With --update-cms it stops before any change.
+LATEST_ATOM=offline
+: > "$TEST_DIR/terminal"
+run_update --yes
+grep -Fq 'could not check' "$TEST_DIR/terminal"
+grep -qi 'everything is up to date' "$TEST_DIR/terminal"
+: > "$TEST_DIR/calls"
+: > "$TEST_DIR/terminal"
+fails --yes --update-cms
+grep -Fq 'Nothing was changed' "$TEST_DIR/terminal"
+if grep -q 'systemctl' "$TEST_DIR/calls"; then exit 1; fi
+LATEST_ATOM=v1.2.0
+
 cp -a "$HOTEL_ROOT" "$TEST_DIR/before-atom"
 snapshots_before=$(snapshots)
 # A website that does not build stops the update before the hotel is touched.
@@ -753,22 +873,54 @@ diff -r -x camera -x node_modules "$TEST_DIR/before-atom" "$HOTEL_ROOT"
 grep -q 'DROP DATABASE' "$TEST_DIR/calls"
 grep -qi restored "$TEST_DIR/terminal"
 grep -qx "ATOM_CMS='v1.1.0'" "$VERSIONS_FILE"
+hotel_runs
 ATOM_MIGRATION=ok
+# A failure after the new website took its place brings the old one back with its settings and uploads.
+optimize_cms_code=$(declare -f optimize_cms)
+optimize_cms() { players_play; [ "$(< "$cms/version.txt")" != v1.2.0 ]; }
+fails --yes --update-cms
+eval "$optimize_cms_code"
+diff -r -x camera -x node_modules "$TEST_DIR/before-atom" "$HOTEL_ROOT"
+hotel_runs
+
+# ---- a backup that is not complete is never used
+backups_before=$(snapshots)
+tar() { # tar writes the archive BROKEN_TAR without most of its files, and only warns about it
+    if [ -z "${BROKEN_TAR:-}" ] || [[ $* != *-czf* || $* != *"$BROKEN_TAR"* ]]; then command tar "$@"; return; fi
+    local file=$BROKEN_TAR arg
+    for arg in "$@"; do if [[ $arg == *"$file" ]]; then command tar -C "$HOTEL_ROOT" -czf "$arg" cms/.env; fi; done
+    return 1
+}
+for BROKEN_TAR in files.tar.gz cms.tar.gz; do
+    : > "$TEST_DIR/terminal"
+    fails --yes --update-cms
+    grep -Fq 'is incomplete. Nothing was changed' "$TEST_DIR/terminal"
+    rm -r "$BACKUP_ROOT"/*.partial
+    [[ $(snapshots) == "$backups_before" ]]
+    diff -r -x camera -x node_modules "$TEST_DIR/before-atom" "$HOTEL_ROOT"
+    hotel_runs
+done
+unset -f tar
+unset BROKEN_TAR
 # Without --update-cms the update leaves the website alone and says how to update it.
 : > "$TEST_DIR/terminal"
 run_update --yes
 grep -Fq 'v1.2.0 available (update with: sudo plusemu-update --update-cms)' "$TEST_DIR/terminal"
 diff -r -x camera -x node_modules "$TEST_DIR/before-atom" "$HOTEL_ROOT"
 grep -qx "ATOM_CMS='v1.1.0'" "$VERSIONS_FILE"
-# Only the website changes: the emulator keeps running and players stay connected.
+# A website update changes the database, so everything that writes to it stops before the backup. The slow work comes first.
 : > "$TEST_DIR/calls"
 : > "$TEST_DIR/terminal"
 run_update --yes --update-cms
 [[ $(< "$cms/version.txt") == v1.2.0 && $(< "$cms/public/build/manifest.json") == v1.2.0 ]]
 [[ -f "$cms/storage/app/public/photo.png" && -f "$cms/public/assets/images/generated-logos/logo.gif" ]]
 grep -qx "ATOM_CMS='v1.2.0'" "$VERSIONS_FILE"
-if grep -q 'systemctl stop plusemu' "$TEST_DIR/calls"; then exit 1; fi
-if grep -Fq 'disconnected' "$TEST_DIR/terminal"; then exit 1; fi
+call_line() { grep -n -m1 "$1" "$TEST_DIR/calls" | cut -d: -f1; }
+[[ $(call_line 'npm run build:dusk') -lt $(call_line 'systemctl stop plusemu') ]]
+for service in plusemu plus-manager; do [[ $(call_line "systemctl stop $service") -lt $(call_line '^dump') ]]; done
+[[ $(call_line 'artisan optimize in') -lt $(call_line 'systemctl start plusemu') ]]
+grep -Fq 'Players are disconnected' "$TEST_DIR/terminal"
+hotel_runs
 latest=$(find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*' | sort | tail -1)
 [[ -f "$latest/cms.tar.gz" ]]
 : > "$TEST_DIR/terminal"
@@ -780,8 +932,60 @@ cp -a "$HOTEL_ROOT" "$TEST_DIR/atom-updated"
 run_update --yes --rollback
 grep -Fq 'website' "$TEST_DIR/terminal"
 diff -r -x camera -x node_modules "$TEST_DIR/before-atom" "$HOTEL_ROOT"
+# What the owner stopped stays stopped.
+touch "$TEST_DIR/stopped/plusemu" "$TEST_DIR/stopped/plus-manager"
 run_update --yes --rollback
 diff -r -x camera -x node_modules "$TEST_DIR/atom-updated" "$HOTEL_ROOT"
+: > "$TEST_DIR/played"
+hotel_runs $'plus-manager\nplusemu'
+rm "$TEST_DIR/stopped/"*
+
+# A rollback stops before any change when the website of the backup is missing or damaged.
+target=$(find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*' | sort | tail -1)
+cp "$target/cms.tar.gz" "$TEST_DIR/website.tar.gz"
+rollback_refused() {
+    : > "$TEST_DIR/calls"
+    : > "$TEST_DIR/terminal"
+    fails --yes --rollback
+    grep -Fq cms.tar.gz "$TEST_DIR/terminal"
+    grep -Fq 'Nothing was changed' "$TEST_DIR/terminal"
+    if grep -q 'systemctl' "$TEST_DIR/calls"; then return 1; fi
+    diff -r -x camera -x node_modules "$TEST_DIR/atom-updated" "$HOTEL_ROOT"
+}
+head -c 200 "$TEST_DIR/website.tar.gz" > "$target/cms.tar.gz"
+rollback_refused
+rm "$target/cms.tar.gz"
+rollback_refused
+# A backup from an older installer has no list of its files. Its saved version shows that the website changed after it.
+mv "$target/contents" "$TEST_DIR/contents"
+rollback_refused
+mv "$TEST_DIR/contents" "$target/contents"
+cp "$TEST_DIR/website.tar.gz" "$target/cms.tar.gz"
+
+# The next run starts everything that a killed update left stopped, and --check changes nothing.
+printf 'plusemu\nplus-manager\n' > "$TEST_DIR/etc/update-paused"
+touch "$TEST_DIR/stopped/plusemu" "$TEST_DIR/stopped/plus-manager"
+pause_website "$cms"
+run_update --check
+[[ -e $TEST_DIR/stopped/plusemu && -e $TEST_DIR/etc/update-paused ]]
+if website_runs; then exit 1; fi
+run_update --yes
+hotel_runs
+
+# A website that the owner put in maintenance mode stays in it, and the backup keeps that too.
+printf '{"owner": true}\n' > "$cms/storage/framework/down"
+printf '<?php // laravel\n' > "$cms/storage/framework/maintenance.php"
+cp -a "$cms/storage/framework" "$TEST_DIR/owner-maintenance"
+make_atom_release v1.2.1
+LATEST_ATOM=v1.2.1
+ATOM_MIGRATION=failed
+fails --yes --update-cms
+diff -r "$TEST_DIR/owner-maintenance" "$cms/storage/framework"
+ATOM_MIGRATION=ok
+run_update --yes --update-cms
+[[ $(< "$cms/version.txt") == v1.2.1 ]]
+diff -r "$TEST_DIR/owner-maintenance" "$cms/storage/framework"
+rm "$cms/storage/framework/"*
 
 # An emulator without the user_currencies table keeps the website on the last Atom CMS commit that works with it.
 make_atom_release v1.3.0
@@ -791,10 +995,64 @@ printf 'schema old\n' > "$emulator/Database/FreshInstall.sql"
 : > "$TEST_DIR/terminal"
 : > "$TEST_DIR/calls"
 run_update --yes --update-cms
-grep -Fq 'Atom CMS:           v1.2.0 (kept' "$TEST_DIR/terminal"
+grep -Fq 'Atom CMS:           v1.2.1 (kept' "$TEST_DIR/terminal"
 grep -qi 'everything is up to date' "$TEST_DIR/terminal"
-[[ $(< "$cms/version.txt") == v1.2.0 ]]
+[[ $(< "$cms/version.txt") == v1.2.1 ]]
+# A new emulator without the table keeps the website too, and the rest of the update goes on.
+make_air_emulator_release v4.1.0
+printf 'schema old\n' > "$TEST_DIR/build/v4.1.0/Database/FreshInstall.sql"
+tar -C "$TEST_DIR/build/v4.1.0" -czf "$RELEASES/v4.1.0/plusemu-linux-x64.tar.gz" .
+(cd "$RELEASES/v4.1.0" && sha256sum plusemu-linux-x64.tar.gz > SHA256SUMS)
+LATEST_EMULATOR=v4.1.0
+: > "$TEST_DIR/terminal"
+run_update --yes --update-cms
+grep -Fq 'Atom CMS stays at v1.2.1' "$TEST_DIR/terminal"
+[[ $(< "$emulator/Plus Emulator") == 'emulator v4.1.0' && $(< "$cms/version.txt") == v1.2.1 ]]
+hotel_runs
+# The emulator that the same run installs decides, so one run updates both.
+make_air_emulator_release v4.2.0
+LATEST_EMULATOR=v4.2.0
+cp -a "$HOTEL_ROOT" "$TEST_DIR/before-both"
+cp "$VERSIONS_FILE" "$TEST_DIR/versions-before-both"
+run_update --yes --update-cms
+[[ $(< "$emulator/Plus Emulator") == 'emulator v4.2.0' && $(< "$cms/version.txt") == v1.3.0 ]]
+hotel_runs
+rm -r "$HOTEL_ROOT" && mv "$TEST_DIR/before-both" "$HOTEL_ROOT"
+mv "$TEST_DIR/versions-before-both" "$VERSIONS_FILE"
 cp "$TEST_DIR/schema" "$emulator/Database/FreshInstall.sql"
+LATEST_EMULATOR=v4.1.0
+
+# ATOM_REF follows a branch: the update comes again when the branch moved.
+git -C "$atom_source" checkout -q -b dev
+atom_dev() { # atom_dev <text>: a new commit on the branch
+    printf '%s\n' "$1" > "$atom_source/version.txt"
+    git -C "$atom_source" -c user.name=Atom -c user.email=atom@example.com commit -qam "$1"
+}
+atom_dev dev-1
+ATOM_REF=dev run_update --yes --update-cms
+[[ $(< "$cms/version.txt") == dev-1 ]]
+grep -qx "ATOM_CMS='dev'" "$VERSIONS_FILE"
+: > "$TEST_DIR/terminal"
+ATOM_REF=dev run_update --yes --update-cms
+grep -qi 'everything is up to date' "$TEST_DIR/terminal"
+atom_dev dev-2
+: > "$TEST_DIR/terminal"
+ATOM_REF=dev run_update --check
+grep -Fq 'sudo ATOM_REF=dev plusemu-update --update-cms' "$TEST_DIR/terminal"
+owner_commit mine.txt
+: > "$TEST_DIR/terminal"
+ATOM_REF=dev run_update --yes --update-cms
+grep -Fq 'You made 1 commit(s) of your own in Atom CMS' "$TEST_DIR/terminal"
+[[ $(< "$cms/version.txt") == dev-2 ]]
+# A hotel on that branch gets no warning about commits that are not the owner's.
+: > "$TEST_DIR/terminal"
+run_update --check --update-cms
+grep -Fq 'Atom CMS:           dev -> ' "$TEST_DIR/terminal"
+if grep -Fq 'commit(s) of your own' "$TEST_DIR/terminal"; then exit 1; fi
+: > "$TEST_DIR/terminal"
+ATOM_REF=missing fails --yes --update-cms
+grep -Fq 'Nothing was changed' "$TEST_DIR/terminal"
+git -C "$atom_source" checkout -q v1.3.0
 
 # A Rust hotel's website builds housekeeping only and keeps no PHP theme builds.
 for name in get_website_source start_atom_services; do eval "$name() { echo '$name' >> \"\$TEST_DIR/calls\"; }"; done
@@ -817,18 +1075,45 @@ unset -f get_website_source start_atom_services
 (
     HOTEL_ROOT=$TEST_DIR/new-hotel VERSIONS_FILE=$TEST_DIR/new-hotel-versions.env
     mkdir -p "$HOTEL_ROOT"
-    clone() { mkdir -p "$3"; printf '%s\n' "$2" >> "$TEST_DIR/new-hotel-clones"; }
     preflight
+    LATEST_EMULATOR=v4.2.0
+    clone_code=$(declare -f clone)
+    clone() { printf '%s\n' "$2" >> "$TEST_DIR/new-hotel-clones"; }
     download_releases
     # A new hotel gets the newest Atom CMS release, and a rerun keeps the website it has.
     [[ $(< "$TEST_DIR/new-hotel-clones") == v1.3.0 ]]
     grep -qx "ATOM_CMS='v1.3.0'" "$VERSIONS_FILE"
-    LATEST_ATOM=v9.0.0
+    eval "$clone_code"
     download_releases
-    [[ $(tail -1 "$TEST_DIR/new-hotel-clones") == v1.3.0 ]]
+    cms=$HOTEL_ROOT/cms
+    [[ $(< "$cms/version.txt") == v1.3.0 ]]
+    printf 'my change\n' >> "$cms/artisan"
+    git -C "$cms" -c user.name=Owner -c user.email=owner@example.com commit -qam mine
+    printf 'my other change\n' >> "$cms/package.json"
+    cp -a "$cms" "$TEST_DIR/installed-website"
+    for LATEST_ATOM in v1.2.0 offline; do
+        download_releases
+        diff -r "$TEST_DIR/installed-website" "$cms"
+    done
+    # A hotel without a saved version keeps its website too, and the installer does not guess a version.
+    sed -i '/^ATOM_CMS=/d' "$VERSIONS_FILE"
+    download_releases
+    diff -r "$TEST_DIR/installed-website" "$cms"
+    grep -qx "ATOM_CMS=''" "$VERSIONS_FILE"
+    # ATOM_REF chooses another website, but never over the owner's changes.
+    : > "$TEST_DIR/terminal"
+    if (ATOM_REF=dev download_releases); then exit 1; fi
+    grep -Fq 'sudo ATOM_REF=dev plusemu-update --update-cms' "$TEST_DIR/terminal"
+    diff -r "$TEST_DIR/installed-website" "$cms"
+    git -C "$cms" reset -q --hard HEAD~1
     ATOM_REF=dev download_releases
-    [[ $(tail -1 "$TEST_DIR/new-hotel-clones") == dev ]]
+    [[ $(< "$cms/version.txt") == dev-2 ]]
     grep -qx "ATOM_CMS='dev'" "$VERSIONS_FILE"
+    # A website without its .git folder keeps its settings and uploads.
+    rm -rf "$cms/.git"
+    printf 'settings\n' > "$cms/.env"
+    download_releases
+    [[ $(< "$cms/.env") == settings ]]
     # The owner's folders start empty, also when the releases ship files in them.
     for folder in emulator/plugins client/plugins client/themes; do
         [[ -d $HOTEL_ROOT/$folder && -z $(ls -A "$HOTEL_ROOT/$folder") && $(stat -c %a "$HOTEL_ROOT/$folder") == 755 ]]

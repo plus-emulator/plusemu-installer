@@ -136,6 +136,9 @@ stock_ui=$(< "$ui")
 publish de Hallo
 : > "$TEST_DIR/calls"
 language_apply 1
+# An update applies the language again, so it leaves the website language alone, which the owner can change.
+grep -qx 'APP_LOCALE="en"' "$HOTEL_ROOT/cms/.env"
+language_website
 # The owner's plugin list and theme stay.
 [ "$(< "$ui")" = "$stock_ui" ]
 grep -q 'German language pack downloaded and checked' "$TEST_DIR/terminal"
@@ -169,6 +172,7 @@ jq --indent 4 '."base.locale" = "de-AT"' "$renderer" > "$TEST_DIR/renderer" && c
 renderer_after=$(< "$renderer") config_after=$(< "$config")
 : > "$TEST_DIR/calls"
 language_apply 1
+language_website
 [ "$(< "$renderer")" = "$renderer_after" ] && [ "$(< "$config")" = "$config_after" ]
 if grep -q '^sql\|restart\|optimize' "$TEST_DIR/calls"; then exit 1; fi
 
@@ -211,6 +215,7 @@ HOTEL_LANGUAGE=en
 save_state
 : > "$TEST_DIR/calls"
 language_apply 1
+language_website
 [ ! -e "$files/language" ]
 [ "$(< "$ui")" = "$stock_ui" ]
 [ "$(jq -S . "$renderer")" = "$(jq -S . <<< "$stock_renderer")" ]
