@@ -171,6 +171,9 @@ try {
     if (-not (Test-Path "$HotelRoot/cms/storage/framework/down")) { throw 'The website queue does not wait.' }
     Invoke-Rollback
     if ($script:RollbackError -notlike '*No backup found*') { throw "Wrong error without a backup: $script:RollbackError" }
+    # A rollback that cannot start changes nothing and keeps the record.
+    Assert-HotelState 'Stopped Manual Stopped Stopped Disabled'
+    Complete-EarlierUpdate
     Assert-HotelState $running
     if ((Test-Path (Get-RecordFile)) -or (Test-Path "$HotelRoot/cms/storage/framework/down")) { throw 'The pause stayed.' }
 
