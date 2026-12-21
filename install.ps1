@@ -4572,6 +4572,18 @@ function Get-MissingEntries($Archive, [string[]]$Required) {
     return $Required | Where-Object { $_ -and -not $entries.Contains($_) }
 }
 
+function Test-LogName($Name) { return $Name -match '(^|/)logs?/|\.log$' }
+
+# The logs below $HotelRoot\$Parts that a program writes in now.
+function Get-OpenLogs([string[]]$Parts) {
+    $base = (Get-Item -LiteralPath $HotelRoot -Force).FullName.TrimEnd('\', '/').Length + 1
+    foreach ($item in Get-ChildItem -LiteralPath @($Parts | ForEach-Object { Join-Path $HotelRoot $_ }) -Recurse -File -Force -ErrorAction SilentlyContinue) {
+        $name = $item.FullName.Substring($base).Replace('\', '/')
+        if (-not (Test-LogName $name)) { continue }
+        try { [IO.File]::Open($item.FullName, 'Open', 'Read', 'Read').Dispose() } catch { $name }
+    }
+}
+
 # The files below $HotelRoot\$Parts that a backup must hold: not the excluded ones, logs, or files made after $Started.
 function Get-StableFiles([string[]]$Parts, [string[]]$Exclude, $Started) {
     $base = (Get-Item -LiteralPath $HotelRoot -Force).FullName.TrimEnd('\', '/').Length + 1
@@ -4580,7 +4592,7 @@ function Get-StableFiles([string[]]$Parts, [string[]]$Exclude, $Started) {
         $items = if (Test-Path -LiteralPath $path -PathType Container) { Get-ChildItem -LiteralPath $path -Recurse -File -Force -ErrorAction SilentlyContinue } else { Get-Item -LiteralPath $path -Force }
         foreach ($item in $items) {
             $name = $item.FullName.Substring($base).Replace('\', '/')
-            if ($item.CreationTime -gt $Started -or $name -match '(^|/)logs?/|\.log$') { continue }
+            if ($item.CreationTime -gt $Started -or (Test-LogName $name)) { continue }
             if (-not ($Exclude | Where-Object { $name.StartsWith("$_/") })) { $name }
         }
     }
@@ -4602,8 +4614,10 @@ function Get-MissingFiles($Archive, [string[]]$Files) {
 function New-Archive($Archive, [string[]]$Parts, [string[]]$Required, [string[]]$Exclude = @()) {
     $started = Get-Date
     $mode = if ($Archive.EndsWith('.gz')) { '-czf' } else { '-cf' }
-    $code = Invoke-Tar (@('-C', $HotelRoot) + @($Exclude | ForEach-Object { "--exclude=$_" }) + @($mode, $Archive) + $Parts)
-    # tar.exe ends with code 1 when it could not read a file. Only the logs of a program that keeps running may be missing.
+    # tar.exe leaves out the rest of a folder after a file that it cannot open. A program that keeps running holds its logs open, so those are not saved.
+    $openLogs = @(if (-not $script:Record.Paused) { Get-OpenLogs $Parts })
+    $code = Invoke-Tar (@('-C', $HotelRoot) + @($Exclude + $openLogs | ForEach-Object { "--exclude=$_" }) + @($mode, $Archive) + $Parts)
+    # Code 1 means that tar.exe could not read a file, or that a log changed at that moment.
     if (($code -ne 0 -and ($code -ne 1 -or $script:Record.Paused)) -or -not (Test-Path $Archive)) {
         throw "Could not write the backup $Archive (tar exit code $code). Nothing was changed. Close every program that uses a file in $HotelRoot, then run plusemu-update again. See $script:Log"
     }
