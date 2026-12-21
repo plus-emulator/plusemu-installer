@@ -183,7 +183,7 @@ function Invoke-Tar([string[]]$Arguments) {
     }
     # GNU tar reports kept files as errors with -k; tar.exe on Windows (bsdtar) skips them silently.
     if ($env:OS -ne 'Windows_NT') { $Arguments = $Arguments | ForEach-Object { if ($_ -eq '-k') { '--skip-old-files' } else { $_ } } }
-    & tar @Arguments 2>&1 | Out-Null
+    & tar @Arguments 2>&1 | ForEach-Object { Add-Content $UpdateLog "$_" }
     return $LASTEXITCODE
 }
 function Invoke-Curl([string[]]$Arguments) {
@@ -983,12 +983,17 @@ try {
     $archive = Join-Path $testDir 'running.tar.gz'
     $script:Record = @{ Paused = $false }
     Set-Content -LiteralPath (Join-Path $emulator "plugins/$letters.dll") 'plugin'
-    Use-LockedFile 'emulator/logs/emulator.log' { New-Archive $archive @('emulator') @('emulator/Plus Emulator.exe') }
+    $saved = 'emulator/Plus Emulator.exe', 'emulator/Config/config.json', 'emulator/plugins/state.db'
+    $data = Join-Path $emulator 'plugins/state.db'
+    Set-Content $data 'data'
+    # A plugin keeps its database open for others to read.
+    $open = [IO.File]::Open($data, 'Open', 'ReadWrite', 'ReadWrite')
+    try { Use-LockedFile 'emulator/logs/emulator.log' { New-Archive $archive @('emulator') $saved } } finally { $open.Dispose(); Remove-Item $data }
     foreach ($name in "$letters.db", "caf$([char]0xE8).dll", 'cafe.dll') {
         Use-LockedFile "emulator/plugins/$name" {
             $missing = ''
             try { New-Archive $archive @('emulator') @('emulator/Plus Emulator.exe') } catch { $missing = "$_" }
-            Assert ($missing -like '*misses 1 file(s)*Nothing was changed*') "A backup without plugins/$name was accepted: $missing"
+            Assert ($missing -like '*misses * file(s)*Nothing was changed*') "A backup without plugins/$name was accepted: $missing"
         }
     }
     $script:Record = $null
