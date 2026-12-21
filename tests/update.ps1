@@ -1473,6 +1473,7 @@ try {
     Assert ($code -ne 0) "A failed update ended with exit code ${code}: $output"
 
     Write-Host 'PowerShell update checks passed'
+    exit 0
 } catch {
     Write-Host "Failed: $_" -ForegroundColor Red
     Write-Host $_.ScriptStackTrace
