@@ -2126,12 +2126,8 @@ function Set-IisSite {
     if ($script:AirReady) { Set-AirWebsite }
     if (Test-RustBackend) { Set-RustIisRules }
 
-    # IIS needs to read the website, and write Atom's storage and cache.
-    # Well-known SIDs: IIS_IUSRS, IUSR, Administrators, SYSTEM (locale-independent).
-    Run icacls.exe "$HotelRoot\cms" /grant '*S-1-5-32-568:(OI)(CI)RX' '*S-1-5-17:(OI)(CI)RX' /Q
+    Set-CmsPermissions
     Set-HotelPermissions
-    foreach ($dir in "$HotelRoot\cms\storage", "$HotelRoot\cms\bootstrap\cache") { Run icacls.exe $dir /grant "IIS AppPool\$($pool):(OI)(CI)M" /T /Q }
-    Run icacls.exe "$HotelRoot\cms\.env" /inheritance:r /grant:r '*S-1-5-32-544:F' '*S-1-5-18:F' "IIS AppPool\$($pool):R"
     Set-IisLimits $site $isLocal
     Start-Website -Name $site -ErrorAction SilentlyContinue
     if ((Get-WebAppPoolState -Name $pool).Value -eq 'Started') { Restart-WebAppPool -Name $pool } else { Start-WebAppPool -Name $pool }
@@ -2250,6 +2246,14 @@ function Set-IisLimits($Site, [bool]$IsLocal = $false) {
         }
         Add-WebConfigurationProperty -PSPath $apphost -Location $Site -Filter $headers -Name '.' -Value @{ name = $header[0]; value = $header[1] }
     }
+}
+
+# IIS needs to read the website, and write Atom's storage and cache.
+# Well-known SIDs: IIS_IUSRS, IUSR, Administrators, SYSTEM (locale-independent).
+function Set-CmsPermissions {
+    Run icacls.exe "$HotelRoot\cms" /grant '*S-1-5-32-568:(OI)(CI)RX' '*S-1-5-17:(OI)(CI)RX' /Q
+    foreach ($dir in "$HotelRoot\cms\storage", "$HotelRoot\cms\bootstrap\cache") { Run icacls.exe $dir /grant 'IIS AppPool\Hotel:(OI)(CI)M' /T /Q }
+    Run icacls.exe "$HotelRoot\cms\.env" /inheritance:r /grant:r '*S-1-5-32-544:F' '*S-1-5-18:F' 'IIS AppPool\Hotel:R'
 }
 
 function Set-HotelPermissions {
