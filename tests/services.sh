@@ -1,8 +1,8 @@
 # shellcheck shell=bash
 # A systemctl for the tests. Every service runs and starts with the server, until something stops or disables it.
-# BROKEN_SERVICES do not start, and the state of UNREADABLE_SERVICES cannot be read. The calls that change something go to $TEST_DIR/calls.
+# BROKEN_SERVICES do not start, UNENABLED_SERVICES cannot be set to start with the server, and the state of UNREADABLE_SERVICES cannot be read. The calls that change something go to $TEST_DIR/calls.
 mkdir -p "$TEST_DIR/stopped" "$TEST_DIR/disabled"
-BROKEN_SERVICES='' UNREADABLE_SERVICES=''
+BROKEN_SERVICES='' UNENABLED_SERVICES='' UNREADABLE_SERVICES=''
 systemctl() {
     local action=$1 arg now=0 code=0 services=()
     for arg in "${@:2}"; do
@@ -27,7 +27,7 @@ systemctl() {
     printf 'systemctl %s\n' "$*" >> "$TEST_DIR/calls"
     for arg in "${services[@]}"; do
         case $action in
-            enable) rm -f "$TEST_DIR/disabled/$arg" ;;
+            enable) if [[ " $UNENABLED_SERVICES " == *" $arg "* ]]; then code=1; else rm -f "$TEST_DIR/disabled/$arg"; fi ;;
             disable) touch "$TEST_DIR/disabled/$arg" ;;
         esac
         case $action-$now in
@@ -46,3 +46,6 @@ service_runs() { [ ! -e "$TEST_DIR/stopped/$1" ]; }
 # The hotels in the tests have no camera.
 stopped_services() { ls -I plusemu-camera "$TEST_DIR/stopped"; }
 disabled_services() { ls -I plusemu-camera "$TEST_DIR/disabled"; }
+# The tables of a hotel that a backup must have, as mariadb-dump writes them.
+# shellcheck disable=SC2016 # the backticks are SQL
+hotel_tables() { printf 'CREATE TABLE `%s` (\n  id INT\n);\n' users rooms items furniture; }

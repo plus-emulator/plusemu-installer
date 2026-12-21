@@ -90,7 +90,7 @@ call_line() { grep -n -m1 "$1" "$CALLS" | cut -d: -f1; }
 run_health_check() { echo run_health_check >> "$CALLS"; }
 configure_firewall() { :; }
 configure_remote_database() { :; }
-mariadb-dump() { echo dump >> "$CALLS"; printf 'CREATE TABLE users (id INT);\n-- Dump completed on 2026-12-21 10:00:00\n'; }
+mariadb-dump() { echo dump >> "$CALLS"; hotel_tables; echo '-- Dump completed on 2026-12-21 10:00:00'; }
 sql() {
     printf 'sql %s\n' "$*" >> "$CALLS"
     if [[ " $* " == *' -e '* || " $* " == *' -N '* ]]; then echo 1; else cat > /dev/null; fi
@@ -624,7 +624,7 @@ EOF
 pack=$RELEASES/plus-emulator/plusemu-installer/releases/download/hotel-files
 mkdir -p "$pack"
 printf '%s  hotel-files.tar.gz\n' "$(printf '1%.0s' {1..64})" > "$pack/SHA256SUMS"
-printf "EMULATOR_VERSION='v1'\nCLIENT_VERSION='c1'\nASSETS_VERSION='111111111111'\n" > "$VERSIONS_FILE"
+printf "EMULATOR_VERSION='v1'\nCLIENT_VERSION='c1'\nASSETS_VERSION='111111111111'\nATOM_RUST=''\nATOM_NUXT=''\n" > "$VERSIONS_FILE"
 (. "$STATE_FILE"; BACKEND=php LOCAL=no; derive_settings; configure_web)
 cp "$SITE" "$TEST_DIR/php-site"
 cp -a "$HOTEL_ROOT" "$TEST_DIR/php-hotel"
@@ -659,6 +659,33 @@ expect_call 'systemctl disable --now atom-rust atom-nuxt'
 # The restored settings are cached again only when the switch had changed them.
 expect_call 'php artisan optimize'
 NGINX_TEST=ok
+# After a kill, the settings name the website that the hotel then has.
+killed_switch() { # killed_switch <function>: the switch is killed when it gets there
+    set +e
+    (eval "$1() { kill -KILL \"\$BASHPID\"; }"; run_update --rust --yes)
+    local status=$?
+    set -e
+    [ "$status" = 137 ]
+}
+cp "$STATE_FILE" "$TEST_DIR/php-state"
+for moment in save_state save_versions; do
+    killed_switch "$moment"
+    run_update --yes
+    [ "$(state BACKEND)" != rust ]
+    diff -r -x generated-logos -x hotel-files "$TEST_DIR/php-hotel" "$HOTEL_ROOT"
+    same_site "$TEST_DIR/php-site"
+done
+cp -a "$HOTEL_ROOT" "$TEST_DIR/before-switch"
+killed_switch resume_hotel
+run_update --yes
+[ "$(state BACKEND)" = rust ]
+grep -qx "ATOM_RUST='v1.0.0'" "$VERSIONS_FILE"
+[ -z "$(stopped_services)" ] && [ -z "$(disabled_services)" ]
+rm -rf "$HOTEL_ROOT" && mv "$TEST_DIR/before-switch" "$HOTEL_ROOT"
+cp "$TEST_DIR/php-state" "$STATE_FILE"
+cp "$TEST_DIR/php-versions" "$VERSIONS_FILE"
+cp "$TEST_DIR/php-site" "$SITE"
+rm -f "$UNIT_DIR"/atom-*.service
 
 # The switch.
 : > "$CALLS"

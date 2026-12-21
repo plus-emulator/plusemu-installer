@@ -83,13 +83,16 @@ grep -q 'systemctl restart plusemu-camera' "$TEST_DIR/calls"
 
 # After an update, the camera runs again with the files of the new emulator. A camera that the owner stopped stays stopped.
 : > "$TEST_DIR/calls"
-(add_camera_route() { :; }; add_avatar_route() { :; }; website_avatars() { :; }
+(add_camera_route() { :; }; add_avatar_route() { echo avatars >> "$TEST_DIR/calls"; }; website_avatars() { echo avatars >> "$TEST_DIR/calls"; }
     refresh_camera
+    grep -qx avatars "$TEST_DIR/calls"
     grep -q 'systemctl restart plusemu-camera' "$TEST_DIR/calls"
     grep -q 'The camera is running' "$TEST_DIR/terminal"
     systemctl disable --now plusemu-camera
     : > "$CAMERA_ENV"
+    : > "$TEST_DIR/calls"
     refresh_camera
+    if grep -qx avatars "$TEST_DIR/calls"; then echo 'a stopped camera changed the avatar images'; exit 1; fi
     [ "$(env_value CAMERA_RENDERER_SECRET)" = "$bearer" ]
     [ -e "$TEST_DIR/stopped/plusemu-camera" ] && [ -e "$TEST_DIR/disabled/plusemu-camera" ]
     grep -q 'it stays stopped' "$TEST_DIR/terminal"

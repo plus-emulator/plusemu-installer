@@ -145,9 +145,9 @@ try {
     if ((Get-WebAppPoolState -Name Hotel).Value -ne 'Started') { Start-WebAppPool -Name Hotel }
     $action = New-ScheduledTaskAction -Execute "$env:windir\System32\cmd.exe" -Argument '/c exit 0'
     Register-ScheduledTask -TaskName 'Atom CMS scheduler' -Action $action -Trigger (New-ScheduledTaskTrigger -Once -At (Get-Date).AddDays(1)) -User 'SYSTEM' | Out-Null
-    New-Item -ItemType Directory -Force -Path "$HotelRoot/cms/storage/framework", "$HotelRoot/emulator/Config" | Out-Null
+    New-Item -ItemType Directory -Force -Path "$HotelRoot/cms/storage/framework", "$HotelRoot/cms/bootstrap/cache", "$HotelRoot/client/assets", "$HotelRoot/emulator/Config" | Out-Null
     foreach ($file in '.env', 'artisan') { Set-Content "$HotelRoot/cms/$file" 'QUEUE_CONNECTION=database' }
-    Set-Content "$HotelRoot/client/index.html" 'client'
+    foreach ($file in 'client/index.html', 'client/assets/app.js', 'emulator/Config/config.json') { Set-Content "$HotelRoot/$file" 'client' }
     $script:Versions = [ordered]@{ EmulatorVersion = 'v1'; ClientVersion = 'v1'; AssetsVersion = 'v1' }
     Save-Versions
     function Assert-HotelState($Expected) {
@@ -174,7 +174,18 @@ try {
     Assert-HotelState $running
     if ((Test-Path (Get-RecordFile)) -or (Test-Path "$HotelRoot/cms/storage/framework/down")) { throw 'The pause stayed.' }
 
-    # A rollback puts the files and the database back, and leaves the stopped emulator stopped.
+    # A rollback puts the files, their permissions and the database back, and leaves the stopped emulator stopped.
+    Set-HotelPermissions
+    Set-CmsPermissions
+    function Get-Permissions {
+        foreach ($file in 'client', 'client/index.html', 'client/assets/app.js', 'emulator/Plus Emulator.exe', 'emulator/Config', 'emulator/Config/config.json', 'cms/.env') {
+            $rules = (Get-Acl "$HotelRoot/$file").Access | ForEach-Object { "$($_.IdentityReference) $($_.FileSystemRights) $($_.AccessControlType)" } | Sort-Object -Unique
+            "${file}: $($rules -join ', ')"
+        }
+    }
+    $permissions = @(Get-Permissions)
+    $permissions | Write-Host
+    if (@($permissions -like 'client/assets/app.js: *IIS_IUSRS*').Count -ne 1 -or $permissions -match '^(emulator/Config|cms/\.env).*\\(Users|Authenticated Users) ') { throw 'The hotel has wrong permissions before the rollback.' }
     New-Record
     $snapshot = New-Snapshot $false
     Remove-Item (Get-RecordFile)
@@ -184,6 +195,13 @@ try {
     if ($script:RollbackError) { throw "The rollback failed: $script:RollbackError" }
     if ((Get-Content "$HotelRoot/client/index.html") -ne 'client') { throw 'The rollback did not restore the client.' }
     if ("$(Sql "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'plus' AND table_name = 'after_backup'")".Trim() -ne '0') { throw 'The rollback did not restore the database.' }
+    $restored = @(Get-Permissions)
+    if (Compare-Object $permissions $restored) { throw "The rollback changed permissions: $($restored -join '; ')" }
+    foreach ($left in '.restore', '.previous') { if (Test-Path "$HotelRoot/$left") { throw "The rollback left $left" } }
+    New-Item -ItemType Directory -Path "$Downloads/restored/cms" | Out-Null
+    Set-Content "$Downloads/restored/cms/.env" 'APP_KEY=test'
+    Set-RestoredPermissions "$Downloads/restored" @('cms')
+    if (@((Get-Acl "$Downloads/restored/cms/.env").Access).Count -ne 2) { throw 'Restored website settings can be read by other accounts.' }
     if ((Get-Service PlusEMU).Status -ne 'Stopped') { throw 'The rollback started an emulator that was stopped.' }
     Assert-HotelState $running
 } catch {

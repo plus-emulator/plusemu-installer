@@ -61,7 +61,8 @@ function Set-HotelPermissions { }
 function Update-CameraService { }
 function Use-CurrentHabbicons($Client) { }
 function Move-Folder($From, $To) { Move-Item -LiteralPath $From $To }
-function Invoke-DatabaseDump($File) { Set-Content $File 'CREATE TABLE users (id INT);', '-- Dump completed on 2026-01-01  0:00:00' }
+function icacls.exe { $global:LASTEXITCODE = 0 }
+function Invoke-DatabaseDump($File) { Set-Content $File (@('users', 'rooms', 'items', 'furniture' | ForEach-Object { "CREATE TABLE ``$_`` (id INT);" }) + '-- Dump completed on 2026-01-01  0:00:00') }
 function Invoke-DatabaseRestore($File) { }
 function Get-PackVersion { return 'pack1' }
 function Invoke-Tar([string[]]$Arguments) {

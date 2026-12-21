@@ -78,7 +78,7 @@ try {
     function Get-CheckedDownload($Base, $Asset, $File) { Copy-Item (Join-Path $Releases "$($Base.Split('/')[-1])-$Asset") $File; return $true }
     function Invoke-Tar([string[]]$Arguments) { & tar @Arguments 2>&1 | Out-Null; return $LASTEXITCODE }
     function Sql { return '0' }
-    function Invoke-DatabaseDump($File) { $script:Calls.Add('dump'); Set-Content $File @('CREATE TABLE users (id INT);', '-- Dump completed on 2026-01-01  0:00:00') }
+    function Invoke-DatabaseDump($File) { $script:Calls.Add('dump'); Set-Content $File (@('users', 'rooms', 'items', 'furniture' | ForEach-Object { "CREATE TABLE ``$_`` (id INT);" }) + '-- Dump completed on 2026-01-01  0:00:00') }
     function tar.exe { & tar @args }
     function Invoke-DatabaseRestore($File) { $script:Calls.Add('restore database') }
     function Move-Folder($From, $To) { Move-Item -LiteralPath $From $To }
@@ -263,6 +263,21 @@ try {
     Assert (((Get-Content $cmsEnv) -join "`n") -eq ($phpSettings -join "`n")) 'A failed switch changed the settings of Atom CMS'
     Assert (@($script:Calls -match 'artisan optimize$').Count -eq 2) 'The restored settings of Atom CMS were not cached again'
     Assert (Test-Path (Join-Path $cms 'public\build\dusk')) 'A failed switch removed the PHP website themes'
+
+    # After a kill during the switch, the settings name the website that the hotel then has.
+    $completeCode = (Get-Item function:Complete-Update).ScriptBlock
+    foreach ($name in 'Save-State', 'Save-Versions') {
+        $code = (Get-Item "function:$name").ScriptBlock
+        Set-Item "function:$name" { throw 'killed' }
+        function Complete-Update { }
+        Assert-Throws { Invoke-Update -Yes -Rust } 'killed'
+        Set-Item "function:$name" $code
+        Set-Item function:Complete-Update $completeCode
+        Invoke-Update -Yes *> $null
+        Assert ((Get-Content $StateFile -Raw | ConvertFrom-Json).Backend -eq 'php') "A kill in $name left the Rust website in the settings"
+        Assert (-not (Test-Path (Join-Path $HotelRoot 'atom-rust'))) "A kill in $name left the Rust website"
+        Assert (-not (Test-Path (Join-Path $StateDir 'update-record.json'))) 'The next run did not undo the switch'
+    }
 
     # The switch.
     $script:Calls.Clear()
