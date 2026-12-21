@@ -7,24 +7,29 @@ socket. This tool turns the instruction that appends it ("add") into "pop", so t
 host it was given. The launcher (HabboCustomLauncher) then writes the hotel's host, ports and RSA
 key into the client, and appends ".habbo.com" to the host so the cut leaves the real host.
 
-    python3 tools/patch-air-client.py build --out dist             # download Habbo's client and patch it
-    python3 tools/patch-air-client.py build --zip HabboWin.zip --out dist
+    python3 tools/patch-air-client.py build --zip HabboWin.zip --habbo-version 44 --out dist
+    python3 tools/patch-air-client.py build --out dist             # download Habbo's newest client and patch it
     python3 tools/patch-air-client.py publish dist                 # upload dist to the asset bucket
     python3 tools/patch-air-client.py patch HabboAir.swf           # patch one SWF in place
     python3 tools/patch-air-client.py check                        # is the published client Habbo's newest?
 
 The published files live under https://assets.plusemu.dev/air/:
-    air/latest.json                          the manifest the installers read
+    air/builds/<build>.json                  the list for one AIR build, for example WIN63-202612171457-167960893
+    air/latest.json                          the same list for the newest published client
     air/client/<version>/HabboWin.zip        the patched client (the launcher downloads it)
     air/client/<version>/external_variables.txt, external_flash_texts.txt
                                              Habbo's AIR texts, served by the emulator
+
+The emulator accepts one AIR build only, so an installer reads the list of its emulator's build. Publish
+the client of that exact build before the emulator release that moves to it. "build" without --zip takes
+Habbo's newest client, which is often a newer build than the emulator supports.
 
 <version> is Habbo's client version plus this tool's PATCH_REVISION, for example 38-1. Raise
 PATCH_REVISION when the patch changes, so launchers download the client again.
 
 Habbo blocks many data center addresses, so run "build" from a home connection when it fails with
-HTTP 403 or 463. "publish" and "check" need a Cloudflare API token with R2 write (publish) or read
-(check) access in CLOUDFLARE_API_TOKEN, or in the file named by CLOUDFLARE_API_TOKEN_FILE.
+HTTP 403 or 463. "publish" needs a Cloudflare API token with R2 write access in CLOUDFLARE_API_TOKEN, or in the file
+named by CLOUDFLARE_API_TOKEN_FILE. With cache purge access for the zone it also clears the cached lists.
 """
 import argparse
 import hashlib
@@ -32,6 +37,7 @@ import io
 import json
 import os
 import pathlib
+import re
 import struct
 import sys
 import urllib.error
@@ -43,6 +49,7 @@ PATCH_REVISION = 1
 ACCOUNT = '3fdff0e3dfbd383625477d7bfd7e5b7d'
 BUCKET = 'plusemu-assets'
 CDN = 'https://assets.plusemu.dev/'
+ZONE = 'plusemu.dev'
 PREFIX = 'air/'
 HABBO = 'https://www.habbo.com'
 TEXT_FILES = {
@@ -243,6 +250,21 @@ def patch_zip(source, target):
     return state
 
 
+def client_build(raw):
+    """The build name the client sends when it connects, for example WIN63-202612171457-167960893."""
+    signature = raw[:3]
+    if signature == b'CWS':
+        body = zlib.decompress(raw[8:])
+    elif signature == b'FWS':
+        body = raw[8:]
+    else:
+        raise PatchError(f'Unsupported SWF type {signature!r}. Only plain (FWS) and zlib (CWS) SWF files work.')
+    names = sorted(set(re.findall(rb'[A-Z]+[0-9]+-[0-9]{12}-[0-9]+', body)))
+    if len(names) != 1:
+        raise PatchError(f'Expected one build name in the client, found {len(names)}.')
+    return names[0].decode()
+
+
 # ---------------------------------------------------------------------------------------------
 # Downloads and the bucket
 
@@ -279,6 +301,24 @@ def put_object(token, key, data, content_type):
         raise PatchError(f'Uploading {key} failed: {result.get("errors")}')
 
 
+def purge(token, urls):
+    """Clear Cloudflare's cached copies, so installers see the new lists now and not hours later."""
+    headers = {'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'}
+    try:
+        request = urllib.request.Request(f'https://api.cloudflare.com/client/v4/zones?name={ZONE}', headers=headers)
+        with urllib.request.urlopen(request, timeout=60) as response:
+            zones = json.load(response).get('result') or []
+        if len(zones) != 1:
+            raise PatchError(f'the token cannot read the zone {ZONE}')
+        request = urllib.request.Request(f'https://api.cloudflare.com/client/v4/zones/{zones[0]["id"]}/purge_cache',
+                                         data=json.dumps({'files': urls}).encode(), method='POST', headers=headers)
+        with urllib.request.urlopen(request, timeout=60) as response:
+            if not json.load(response).get('success'):
+                raise PatchError('Cloudflare refused the purge')
+    except urllib.error.HTTPError as error:
+        raise PatchError(f'HTTP {error.code}') from error
+
+
 def published_manifest():
     try:
         return json.loads(fetch(CDN + PREFIX + 'latest.json'))
@@ -310,6 +350,8 @@ def build(args):
     zip_path = out / 'HabboWin.zip'
     state = patch_zip(io.BytesIO(source), zip_path)
     print(f'HabboAir.swf: {state}')
+    with zipfile.ZipFile(zip_path) as patched:
+        client = client_build(patched.read('HabboAir.swf'))
 
     version = f'{habbo_version}-{PATCH_REVISION}'
     files = {'HabboWin.zip': zip_path.read_bytes()}
@@ -324,17 +366,20 @@ def build(args):
     manifest = {
         'version': version,
         'habboVersion': habbo_version,
+        'build': client,
         'client': {'url': base + 'HabboWin.zip', 'sha256': sha256(files['HabboWin.zip'])},
         'externalVariables': {'url': base + 'external_variables.txt', 'sha256': sha256(files['external_variables.txt'])},
         'externalFlashTexts': {'url': base + 'external_flash_texts.txt', 'sha256': sha256(files['external_flash_texts.txt'])},
     }
     (out / 'latest.json').write_text(json.dumps(manifest, indent=2) + '\n')
-    print(f'Built AIR client {version} in {out}')
+    print(f'Built AIR client {version} ({client}) in {out}')
 
 
 def publish(args):
     out = pathlib.Path(args.dir)
     manifest = json.loads((out / 'latest.json').read_text())
+    if not re.fullmatch(r'[A-Za-z0-9]+(-[A-Za-z0-9]+)*', str(manifest.get('build', ''))):
+        raise PatchError('latest.json does not name the AIR build of the client. Run "build" again.')
     token = api_token()
     version = manifest['version']
     for name, content_type in (('HabboWin.zip', 'application/zip'),
@@ -347,9 +392,17 @@ def publish(args):
             raise PatchError(f'{name} does not match latest.json. Run "build" again.')
         put_object(token, f'{PREFIX}client/{version}/{name}', data, content_type)
         print(f'Uploaded {PREFIX}client/{version}/{name}')
-    # The manifest goes last, so installers never see a version whose files are not there yet.
-    put_object(token, PREFIX + 'latest.json', (out / 'latest.json').read_bytes(), 'application/json')
-    print(f'Published AIR client {version}: {CDN}{PREFIX}latest.json')
+    # The lists go last, so installers never see a version whose files are not there yet.
+    lists = [f'{PREFIX}builds/{manifest["build"]}.json', PREFIX + 'latest.json']
+    for key in lists:
+        put_object(token, key, (out / 'latest.json').read_bytes(), 'application/json')
+    urls = [CDN + key for key in lists]
+    try:
+        purge(token, urls)
+    except PatchError as error:
+        print(f'Could not clear the cached lists ({error}). Installers can see the old lists for some hours. '
+              f'Purge these addresses in Cloudflare: {" ".join(urls)}')
+    print(f'Published AIR client {version} for {manifest["build"]}: {urls[0]}')
 
 
 def patch(args):
