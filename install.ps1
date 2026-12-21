@@ -17,7 +17,7 @@
 # PLUSEMU_CLOUDFLARE_TOKEN sets up Cloudflare with that API token; it is never saved.
 # PLUSEMU_DISCORD_WEBHOOK sends health alerts to that Discord webhook ("off" turns them off).
 #
-# Update an installed hotel (PlusEMU, the Volt client, the hotel files and Atom CMS) later with:
+# Update an installed hotel (PlusEMU, the Volt client and the hotel files) later with:
 #   plusemu-update [-Check] [-Yes] [-Assets] [-Rollback]
 # or, when that command is missing, with the installer itself:
 #   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/plus-emulator/plusemu-installer/main/install.ps1))) -Update
@@ -762,8 +762,9 @@ function Add-OwnerFolders($Dir, [string[]]$Folders) {
 function Write-UpdateCommand {
     New-Item -ItemType Directory -Force -Path $StateDir | Out-Null
     Write-Utf8 $UpdateCommand @"
-# Installed by the PlusEMU installer. Updates PlusEMU, the Volt client, the hotel files and Atom CMS with the newest installer:
-#   plusemu-update [-Check] [-Yes] [-Assets] [-Rollback]
+# Installed by the PlusEMU installer. Updates PlusEMU, the Volt client and the hotel files with the newest installer:
+#   plusemu-update [-Check] [-Yes] [-UpdateCms] [-Assets] [-Rollback]
+# Atom CMS updates only with: plusemu-update -UpdateCms
 # Switch the hotel's language: plusemu-update -Language <code>
 # Choose the client themes: plusemu-update -Themes
 # Add Plus Manager: plusemu-update -InstallManager
@@ -1250,22 +1251,89 @@ function Get-Releases {
     }
     Add-OwnerFolders $client 'plugins', 'themes'
 
-    if ($AtomRef -ne 'auto' -or -not $script:Versions.AtomCms) {
-        $script:Versions.AtomCms = Get-AtomCmsRef $out
-        if (-not $script:Versions.AtomCms) { throw "Could not find the latest Atom CMS release. Check the server's internet connection." }
+    if (Test-KeepInstalledCms) {
+        Save-Versions
+        Ok 'Atom CMS (already installed)'
+        return
     }
-    $atom = $script:Versions.AtomCms
+    $atom = Get-AtomCmsRef $out
+    if (-not $atom) { throw "Could not find the latest Atom CMS release. Check the server's internet connection." }
+    $script:Versions.AtomCms = $atom
     Clone $AtomRepo $atom (Join-Path $HotelRoot 'cms')
     Save-Versions
     Ok "Atom CMS $($atom.Substring(0, [Math]::Min(12, $atom.Length)))"
+}
+
+# Whether a rerun keeps the installed Atom CMS. Only another ATOM_REF moves it, and never over the owner's changes.
+function Test-KeepInstalledCms {
+    $cms = Join-Path $HotelRoot 'cms'
+    if (-not (Test-Path (Join-Path $cms '.git'))) {
+        if (-not (Test-Path (Join-Path $cms '.env'))) { return $false }
+        if ($AtomRef -ne 'auto') { throw "ATOM_REF cannot change $cms, because it has no .git folder. Run the installer again without ATOM_REF." }
+        return $true
+    }
+    # A download that did not finish has no commit yet.
+    try { $null = Invoke-CmsGit rev-parse -q --verify HEAD } catch { return $false }
+    if ($AtomRef -eq 'auto') { return $true }
+    $commit = Get-AtomRefCommit $AtomRef
+    if (-not $commit) { throw "Could not find $AtomRef in $AtomRepo. Check the name and the server's internet connection." }
+    if ($commit -eq (Get-CmsBaseCommit)) {
+        $script:Versions.AtomCms = $AtomRef
+        return $true
+    }
+    if (@(Get-CmsChangedFiles).Count -or @(Get-CmsOwnCommits).Count) {
+        throw "You changed files in $cms, and ATOM_REF=$AtomRef would replace them. Run the installer again without ATOM_REF. Then update with a backup: `$env:ATOM_REF = '$AtomRef'; plusemu-update -UpdateCms"
+    }
+    return $false
+}
+
+function Invoke-CmsGit {
+    $cms = Join-Path $HotelRoot 'cms'
+    $ErrorActionPreference = 'Continue'   # native stderr is not an error by itself
+    $output = @(& git -c "safe.directory=$($cms.Replace('\', '/'))" -C $cms --no-optional-locks @args 2>> $script:Log)
+    if ($LASTEXITCODE -ne 0) { throw "git $args failed in $cms. See $script:Log" }
+    return $output
+}
+
+function Get-CmsChangedFiles { return Invoke-CmsGit status --porcelain --untracked-files=no }
+
+# The commits of the installed Atom CMS that the owner made, newest first. The installer downloads single commits,
+# which git lists in .git\shallow. A download by the owner leaves remote branches or tags.
+function Get-CmsOwnCommits {
+    $shallow = Join-Path (Join-Path (Join-Path $HotelRoot 'cms') '.git') 'shallow'
+    $downloaded = @(if (Test-Path $shallow) { Get-Content $shallow })
+    return Invoke-CmsGit rev-list HEAD --not --remotes --tags | Where-Object { $_ -notin $downloaded }
+}
+
+# The Atom CMS commit that the installed website, with the owner's commits on top, comes from.
+function Get-CmsBaseCommit {
+    $own = @(Get-CmsOwnCommits)
+    return Invoke-CmsGit rev-list HEAD | Where-Object { $_ -notin $own } | Select-Object -First 1
+}
+
+# The commit that a branch, tag or full commit is at now, or nothing.
+function Get-AtomRefCommit($Ref) {
+    if ($Ref -match '^[0-9a-f]{40}$') { return $Ref }
+    $ErrorActionPreference = 'Continue'   # native stderr is not an error by itself
+    $lines = @(& git ls-remote $AtomRepo $Ref "refs/tags/$Ref^{}" 2>> $script:Log)
+    if ($LASTEXITCODE -ne 0) { return $null }
+    $commits = @{}
+    foreach ($line in $lines) { $commit, $name = "$line" -split '\s+', 2; $commits[$name] = $commit }
+    foreach ($name in "refs/tags/$Ref^{}", "refs/tags/$Ref", "refs/heads/$Ref", $Ref) {
+        if ($commits.ContainsKey($name)) { return $commits[$name] }
+    }
+}
+
+function Test-UserCurrencies($Emulator) {
+    $schema = Join-Path (Join-Path $Emulator 'Database') 'FreshInstall.sql'
+    return (Test-Path $schema) -and [bool](Select-String -Path $schema -Pattern 'CREATE TABLE `user_currencies`' -SimpleMatch -Quiet)
 }
 
 # ATOM_REF when set, $AtomCmsPin for an emulator without user_currencies, otherwise the newest release.
 function Get-AtomCmsRef($Emulator) {
     if ($AtomRef -ne 'auto') { return $AtomRef }
     # Newer Atom CMS reads user_currencies (PlusEMU migration 59); older emulator releases need the last commit before that.
-    $schema = Join-Path (Join-Path $Emulator 'Database') 'FreshInstall.sql'
-    if (-not ((Test-Path $schema) -and (Select-String -Path $schema -Pattern 'CREATE TABLE `user_currencies`' -SimpleMatch -Quiet))) { return $AtomCmsPin }
+    if ($Emulator -and -not (Test-UserCurrencies $Emulator)) { return $AtomCmsPin }
     return Get-ReleaseVersion $AtomCmsRepo ''
 }
 
@@ -1617,7 +1685,10 @@ function Install-Cms {
     $site = Get-SiteUrl
     Push-Location $cms
     New-Item -ItemType Directory -Force -Path (Get-PhpTemp) | Out-Null
-    if (-not (Test-Path $envFile)) { Copy-Item .env.example $envFile }
+    if (-not (Test-Path $envFile)) {
+        Copy-Item .env.example $envFile
+        Set-EnvValue $envFile 'APP_LOCALE' (Get-HotelLanguage)
+    }
     # Laravel trusts the visitor address Cloudflare forwards, but only from Cloudflare itself.
     $proxies = if ($state.Local) { @('127.0.0.1') } else {
         try { Get-CloudflareRanges }
@@ -1637,7 +1708,6 @@ function Install-Cms {
         TRUSTED_PROXIES = ($proxies -join ',')
     }
     if ($script:AirReady) { $settings.AIR_CLIENT_ENABLED = 'true' }
-    $settings.APP_LOCALE = Get-HotelLanguage
     foreach ($key in $settings.Keys) { Set-EnvValue $envFile $key $settings[$key] }
 
     $env:COMPOSER_ALLOW_SUPERUSER = '1'; $env:COMPOSER_NO_INTERACTION = '1'
@@ -1675,7 +1745,7 @@ $user->forceFill(['username' => getenv('ADMIN_USER'), 'mail' => getenv('ADMIN_EM
         badges_path = "$site/hotel-files/c_images/album1584"; furniture_icons_path = "$site/hotel-files/c_images/hof_furni/icons"
     }
     foreach ($key in $values.Keys) { Sql "UPDATE website_settings SET value = '$($values[$key])' WHERE ``key`` = '$key'" 'plus' | Out-Null }
-    if (Test-RustBackend) { Set-PhpHeadless }
+    if (Test-RustBackend) { Set-PhpHeadless; Build-Housekeeping }
     Run "$PhpDir\php.exe" artisan optimize:clear
     Run "$PhpDir\php.exe" artisan optimize
     Pop-Location
@@ -1699,8 +1769,11 @@ function Set-PhpHeadless {
     Set-EnvValue $envFile 'ATOM_CORS_ORIGINS' (Get-SiteUrl)
     # atom-rust names its session cookie from APP_NAME too, so the same name would sign the owner out of one of them.
     Set-EnvValue $envFile 'SESSION_COOKIE' 'atom_housekeeping_session'
+}
+
+function Build-Housekeeping {
     $npm = Join-Path (Split-Path (Get-NodeExe)) 'npm.cmd'
-    Push-Location $cms
+    Push-Location (Join-Path $HotelRoot 'cms')
     try {
         if (-not (Test-Path 'node_modules')) { Run $npm ci --no-audit --no-fund }
         Run $npm run build:housekeeping
@@ -1739,10 +1812,18 @@ function New-StagedCms($Ref, $Dir) {
     $copy = "$Dir.tar"
     New-Item -ItemType Directory -Force -Path $Dir | Out-Null
     # public/storage is a junction on Windows, which tar would copy as a folder; storage:link makes it again.
-    $code = Invoke-Tar @('-C', $cms, '--exclude=./node_modules', '--exclude=./public/storage', '-cf', $copy, '.')
+    $started = Get-Date
+    $created = Invoke-Tar @('-C', $cms, '--exclude=./node_modules', '--exclude=./public/storage', '-cf', $copy, '.')
+    $code = $created
     if ($code -in 0, 1) { $code = Invoke-Tar @('-xf', $copy, '-C', $Dir) }
     Remove-Item $copy -ErrorAction SilentlyContinue
     if ($code -ne 0) { throw "Could not copy Atom CMS (tar exit code $code). Nothing was changed. See $script:Log" }
+    # The live storage folder replaces its copy, so files that the website changes there do not matter.
+    $missing = @('artisan', '.git' | Where-Object { -not (Test-Path (Join-Path $Dir $_)) })
+    if ($created -eq 1) {
+        $missing += @(Get-StableFiles $cms @('') @('node_modules', 'public/storage', 'storage') $started | Where-Object { -not (Test-Path -LiteralPath (Join-Path $Dir $_)) })
+    }
+    if ($missing.Count) { throw "The copy of Atom CMS misses $($missing.Count) file(s), for example $($missing[0]). Nothing was changed. Close every program that uses a file in $cms, then run plusemu-update again." }
     # The old code's cached paths and packages.
     Get-ChildItem (Join-Path (Join-Path $Dir 'bootstrap') 'cache') -Filter '*.php' -ErrorAction SilentlyContinue | Remove-Item
     try { Clone $AtomRepo $Ref $Dir } catch { throw "Could not download Atom CMS $Ref. Nothing was changed. Try again later." }
@@ -1762,28 +1843,54 @@ function New-StagedCms($Ref, $Dir) {
     }
 }
 
-# The database update, then the staged website in place of the installed one. The files that change while
-# the website runs (.env, uploads, logs, logos) move from the installed website into the new one.
+# The database update, then the staged website in place of the installed one. The old website leaves its place first,
+# so it never runs without its settings. Then the files that change while it runs (.env, uploads, logs, logos) move into the new one.
 function Install-StagedCms($New, $Old) {
     $cms = Join-Path $HotelRoot 'cms'
     Push-Location $New
     try { Run "$PhpDir\php.exe" artisan migrate --force }
     catch { throw "The Atom CMS database update failed. Details: $script:Log" }
     finally { Pop-Location }
-    foreach ($path in '.env', 'storage', 'public/assets/images/generated-logos') {
-        $live = Join-Path $cms $path
-        if (-not (Test-Path $live)) { continue }
-        $staged = Join-Path $New $path
-        if (Test-Path $staged) { Remove-Item $staged -Recurse -Force }
-        New-Item -ItemType Directory -Force -Path (Split-Path $staged) | Out-Null
-        Move-Folder $live $staged
-    }
     Move-Folder $cms $Old
-    Move-Item $New $cms
+    $script:RestoreCms = $true
+    $moved = @()
+    try {
+        foreach ($path in '.env', 'storage', 'public/assets/images/generated-logos') {
+            $live = Join-Path $Old $path
+            if (-not (Test-Path $live)) { continue }
+            $staged = Join-Path $New $path
+            if (Test-Path $staged) { Remove-Item $staged -Recurse -Force }
+            New-Item -ItemType Directory -Force -Path (Split-Path $staged) | Out-Null
+            Move-Folder $live $staged
+            $moved += $path
+        }
+        Move-Folder $New $cms
+    } catch {
+        $reason = $_
+        foreach ($path in $moved) { Undo-Move (Join-Path $New $path) (Join-Path $Old $path) }
+        Undo-Move $Old $cms
+        # The old website is whole again, so the restore leaves it alone.
+        $script:RestoreCms = $false
+        throw $reason
+    }
     Set-CmsPermissions
     Set-CmsStorageLink
     Optimize-Cms
     if (Test-RustBackend) { Remove-WebsiteBuilds }
+}
+
+# Moves a file or folder back to its place, or copies it when a program still uses a file in it.
+function Undo-Move($From, $To) {
+    try { Move-Folder $From $To; return }
+    catch { Write-Log "Copying $From back, because it cannot be moved" }
+    Copy-Item -LiteralPath $From $To -Recurse -Force
+    # The copy has the uploads twice when the source holds the public/storage junction.
+    $link = Join-Path (Join-Path $To 'public') 'storage'
+    if (-not (Test-Path $link)) { return }
+    if ((Get-Item -LiteralPath $link -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { [IO.Directory]::Delete($link) }
+    else { Remove-Item -LiteralPath $link -Recurse -Force }
+    Set-CmsPermissions
+    Set-CmsStorageLink
 }
 
 # ---------------------------------------------------------------- the Rust website
@@ -1819,11 +1926,17 @@ function Write-AtomRustEnv($Dir) {
     # IIS connects from 127.0.0.1 and adds the address it got the request from, so atom-rust trusts the proxies Atom CMS trusts, too.
     $proxies = Get-EnvValue $cmsEnv 'TRUSTED_PROXIES'
     if ($proxies -ne '127.0.0.1') { $proxies = "127.0.0.1,$proxies" }
-    if (-not (Test-Path $envFile)) { Copy-Item (Join-Path $Dir '.env.example') $envFile }
+    if (Test-Path $envFile) {
+        $locale = Get-EnvValue $envFile 'APP_LOCALE'
+    } else {
+        Copy-Item (Join-Path $Dir '.env.example') $envFile
+        $locale = Get-EnvValue $cmsEnv 'APP_LOCALE'
+    }
+    if (-not $locale) { $locale = Get-HotelLanguage }
     # Sessions live in files: atom-rust's database sessions do not fit the tables it shares with Atom CMS.
     $settings = [ordered]@{
         APP_NAME = $state.HotelName; APP_ENV = 'production'; APP_DEBUG = 'false'; APP_URL = $site
-        APP_KEY = Get-EnvValue $cmsEnv 'APP_KEY'; APP_LOCALE = Get-HotelLanguage
+        APP_KEY = Get-EnvValue $cmsEnv 'APP_KEY'; APP_LOCALE = $locale
         DATABASE_URL = "mariadb://hotel:$([Uri]::EscapeDataString($state.DbPassword))@127.0.0.1:3306/plus"; DB_CONNECTION = 'mariadb'
         SERVER_HOST = '127.0.0.1'; SERVER_PORT = '8100'; SESSION_DRIVER = 'file'; CACHE_STORE = 'memory'; SESSION_SECURE_COOKIE = $https
         TRUSTED_PROXIES = $proxies; ATOM_FRONTEND_URL = $site; ATOM_CORS_ORIGINS = $site; NITRO_CLIENT_PATH = "$site/client"
@@ -3220,7 +3333,8 @@ function Set-LanguageWebsite {
     $envFile = Join-Path $cms '.env'
     if (-not (Test-Path $envFile)) { return }
     $code = Get-HotelLanguage
-    if (@(Get-Content $envFile) -contains "APP_LOCALE=`"$code`"") { return }
+    $files = @($envFile, (Join-Path (Join-Path $HotelRoot 'atom-rust') '.env') | Where-Object { Test-Path $_ })
+    if (-not ($files | Where-Object { (Get-EnvValue $_ 'APP_LOCALE') -ne $code })) { return }
     Set-WebsiteSetting 'APP_LOCALE' $code
     Push-Location $cms
     try {
@@ -3231,7 +3345,7 @@ function Set-LanguageWebsite {
     }
 }
 
-# The hotel in the chosen language. With -Restart a running emulator restarts when its settings or names changed.
+# The client, the emulator and the furniture names in the hotel's language. With -Restart a running emulator restarts when its settings or names changed.
 function Set-HotelLanguage([switch]$Restart) {
     $code = Get-HotelLanguage
     $name = Get-LanguageName $code
@@ -3247,7 +3361,6 @@ function Set-HotelLanguage([switch]$Restart) {
     }
     if ((Get-ActiveLanguage) -ne 'en') { Write-LanguageProductData }
     Set-LanguageClientConfig (Join-Path (Join-Path (Join-Path $HotelRoot 'client') 'configuration') 'renderer-config.json')
-    Set-LanguageWebsite
     $changed = $false
     $config = Join-Path (Join-Path (Join-Path $HotelRoot 'emulator') 'Config') 'config.json'
     if (Test-Path $config) {
@@ -3287,6 +3400,7 @@ function Invoke-SetLanguage {
         $script:TotalSteps = 1
         $script:Step = 0
         Step "Switching the hotel to $(Get-LanguageName (Get-HotelLanguage))"
+        Set-LanguageWebsite
         Set-HotelLanguage -Restart
         Say ''
         if ((Get-ActiveLanguage) -eq (Get-HotelLanguage)) {
@@ -4188,35 +4302,177 @@ function Invoke-Migration($Dir) {
     try { Run (Join-Path $Dir 'Plus Emulator.exe') --migrate } finally { Pop-Location }
 }
 
+# While an update can still go back to its backup, nothing may write to the hotel database: a restore would undo it.
+
+# What Suspend-Hotel stopped. It stays when an update is killed, so the next run starts everything again.
+function Get-PausedFile { return Join-Path $StateDir 'update-paused.txt' }
+
+function Test-ServiceStopped($Name) { return "$((Get-Service $Name -ErrorAction SilentlyContinue).Status)" -eq 'Stopped' }
+
+# Stops everything that writes to the hotel database and remembers what ran.
+# PlusManagerSystem keeps running: it does not use the database, and an update started in Plus Manager runs inside it.
+function Suspend-Hotel {
+    if (-not $script:HotelPaused) {
+        $ran = @(if (Test-Path (Get-PausedFile)) { Get-Content (Get-PausedFile) })
+        if (-not (Test-ServiceStopped 'PlusEMU')) { $ran += 'PlusEMU' }
+        foreach ($name in 'PlusManager', 'AtomNuxt', 'AtomRust') {
+            if ((Get-Service $name -ErrorAction SilentlyContinue) -and -not (Test-ServiceStopped $name)) { $ran += $name }
+        }
+        $ran += @(Get-RunningWebsiteParts)
+        Set-Content (Get-PausedFile) @($ran | Select-Object -Unique)
+        $script:HotelPaused = $true
+    }
+    if (Get-Service PlusManager -ErrorAction SilentlyContinue) { Stop-Service PlusManager }
+    Stop-EmulatorService
+    Stop-AtomServices
+    Suspend-Website
+}
+
+# Starts what Suspend-Hotel stopped.
+function Resume-Hotel {
+    $file = Get-PausedFile
+    if (-not (Test-Path $file)) { return }
+    $ran = @(Get-Content $file)
+    foreach ($name in 'website pool', 'website', 'PlusEMU', 'AtomRust', 'AtomNuxt', 'PlusManager', 'website scheduler') {
+        if ($name -notin $ran) { continue }
+        try {
+            if ($name -like 'website*') { Import-Module WebAdministration }
+            switch ($name) {
+                'website pool' { if ((Get-IisState 'pool') -ne 'Started') { Start-WebAppPool -Name 'Hotel' } }
+                'website' { if ((Get-IisState 'site') -ne 'Started') { Start-Website -Name 'Hotel' } }
+                'website scheduler' { Enable-ScheduledTask -TaskName 'Atom CMS scheduler' | Out-Null }
+                'PlusEMU' { Start-EmulatorService }
+                default { Start-Service $name }
+            }
+        } catch {
+            Write-Log "Starting $name failed: $_"
+            Say "      Could not start: $name. See $script:Log" 'Yellow'
+        }
+    }
+    Remove-Item $file
+    $script:HotelPaused = $false
+}
+
+# Whether Suspend-Hotel stopped it.
+function Test-HotelRan($Name) { return (Test-Path (Get-PausedFile)) -and $Name -in @(Get-Content (Get-PausedFile)) }
+
+# The state of the IIS site or application pool of the website, or nothing when the hotel has none.
+function Get-IisState($Kind) {
+    try {
+        if ($Kind -eq 'site') { return "$((Get-Website -Name 'Hotel').State)" }
+        return "$((Get-WebAppPoolState -Name 'Hotel').Value)"
+    } catch { return '' }
+}
+
+function Get-RunningWebsiteParts {
+    Import-Module WebAdministration
+    if ((Get-IisState 'pool') -eq 'Started') { 'website pool' }
+    if ((Get-IisState 'site') -eq 'Started') { 'website' }
+    $task = Get-ScheduledTask -TaskName 'Atom CMS scheduler' -ErrorAction SilentlyContinue
+    if ($task -and "$($task.State)" -ne 'Disabled') { 'website scheduler' }
+}
+
+# Tasks of the website that run now. Queue workers never end.
+function Get-WebsiteTasks {
+    return @(Get-CimInstance Win32_Process -Filter "Name='php.exe'" | Where-Object { $_.CommandLine -match 'artisan' -and $_.CommandLine -notmatch 'queue:' })
+}
+
+function Suspend-Website {
+    Import-Module WebAdministration
+    if (Get-ScheduledTask -TaskName 'Atom CMS scheduler' -ErrorAction SilentlyContinue) { Disable-ScheduledTask -TaskName 'Atom CMS scheduler' | Out-Null }
+    for ($i = 0; $i -lt 60 -and @(Get-WebsiteTasks).Count; $i++) { Start-Sleep 1 }
+    if ((Get-IisState 'site') -eq 'Started') { Stop-Website -Name 'Hotel' }
+    if ((Get-IisState 'pool') -eq 'Started') { Stop-WebAppPool -Name 'Hotel' }
+    for ($i = 0; $i -lt 60 -and (Get-IisState 'pool') -notin '', 'Stopped'; $i++) { Start-Sleep 1 }
+    if ((Get-IisState 'pool') -notin '', 'Stopped') { throw 'The website did not stop. Stop the Hotel application pool in IIS Manager, then run plusemu-update again.' }
+}
+
+# The files below $Root\$Parts that a copy must hold: not the excluded ones, logs, or files made after $Started.
+function Get-StableFiles($Root, [string[]]$Parts, [string[]]$Exclude, $Started) {
+    $base = (Get-Item -LiteralPath $Root -Force).FullName.TrimEnd('\', '/').Length + 1
+    foreach ($part in $Parts) {
+        $path = if ($part) { Join-Path $Root $part } else { $Root }
+        $items = if (Test-Path -LiteralPath $path -PathType Container) { Get-ChildItem -LiteralPath $path -Recurse -File -Force -ErrorAction SilentlyContinue } else { Get-Item -LiteralPath $path -Force }
+        foreach ($item in $items) {
+            $name = $item.FullName.Substring($base).Replace('\', '/')
+            if ($item.CreationTime -gt $Started -or $name -match '(^|/)logs?/|\.log$') { continue }
+            if (-not ($Exclude | Where-Object { $name.StartsWith("$_/") })) { $name }
+        }
+    }
+}
+
+# The files and folders in an archive. Fails when the archive cannot be read to its end.
+function Get-ArchiveEntries($Archive) {
+    $ErrorActionPreference = 'Continue'   # native stderr is not an error by itself
+    $entries = @(& tar.exe -tf $Archive 2>> $script:Log)
+    if ($LASTEXITCODE -ne 0) { throw "$Archive is damaged (tar exit code $LASTEXITCODE)." }
+    return $entries
+}
+
+# An archive of these parts of the hotel, checked. $Required are files and folders that it must hold.
+function New-Archive($Archive, [string[]]$Parts, [string[]]$Required, [string[]]$Exclude = @()) {
+    $started = Get-Date
+    $compressed = $Archive.EndsWith('.gz')
+    $mode = if ($compressed) { '-czf' } else { '-cf' }
+    $code = Invoke-Tar (@('-C', $HotelRoot) + @($Exclude | ForEach-Object { "--exclude=$_" }) + @($mode, $Archive) + $Parts)
+    # tar.exe ends with code 1 when a log changed while it was read, but also after a fatal error. Then the archive itself decides.
+    if (($code -ne 0 -and -not ($compressed -and $code -eq 1)) -or -not (Test-Path $Archive)) { throw "Could not write the backup $Archive (tar exit code $code). Nothing was changed. See $script:Log" }
+    $entries = New-Object 'Collections.Generic.HashSet[string]'
+    foreach ($entry in Get-ArchiveEntries $Archive) { [void]$entries.Add("$entry".TrimEnd('/')) }
+    $missing = @($Parts + $Required | Where-Object { $_ -and -not $entries.Contains($_) })
+    if ($code -eq 1) {
+        # tar.exe prints names with other than plain letters in its own way, so those cannot be compared.
+        $missing += @(Get-StableFiles $HotelRoot $Parts $Exclude $started | Where-Object { $_ -notmatch '[^ -~]' -and -not $entries.Contains($_) })
+    }
+    if ($missing.Count) {
+        throw "The backup misses $($missing.Count) file(s), for example $($missing[0]). Nothing was changed. Close every program that uses a file in $HotelRoot, then run plusemu-update again."
+    }
+}
+
 function New-Snapshot($WithHotelFiles, $WithCms) {
     $snapshot = Join-Path $BackupRoot (Get-Date).ToUniversalTime().ToString('yyyyMMdd-HHmmss-fff')
     $partial = "$snapshot.partial"
     New-Item -ItemType Directory -Force -Path $partial | Out-Null
     Invoke-DatabaseDump (Join-Path $partial 'database.sql')
     # The emulator's own database backups stay in place and are not copied again.
-    # Exit code 1 only means a file changed while it was read, for example a log of the running emulator.
     $parts = @('emulator', 'client')
     foreach ($part in 'client-themes', 'atom-rust', 'atom-nuxt', 'cms/.env') {
         if (Test-Path (Join-Path $HotelRoot $part)) { $parts += $part }
     }
-    $code = Invoke-Tar (@('-C', $HotelRoot, '--exclude=emulator/backups', '-czf', (Join-Path $partial 'files.tar.gz')) + $parts)
-    if ($code -notin 0, 1) { throw "Backing up the program files failed (tar exit code $code). See $script:Log" }
-    if ($WithHotelFiles) {
-        if ((Invoke-Tar @('-C', $HotelRoot, '-cf', (Join-Path $partial 'hotel-files.tar'), 'hotel-files')) -ne 0) { throw "Backing up the hotel files failed. See $script:Log" }
-    }
+    New-Archive (Join-Path $partial 'files.tar.gz') $parts @('emulator/Plus Emulator.exe') @('emulator/backups')
+    if ($WithHotelFiles) { New-Archive (Join-Path $partial 'hotel-files.tar') @('hotel-files') }
     # node_modules is only needed to build the website again.
     if ($WithCms) {
-        $code = Invoke-Tar @('-C', $HotelRoot, '--exclude=cms/node_modules', '--exclude=cms/public/storage', '-czf', (Join-Path $partial 'cms.tar.gz'), 'cms')
-        if ($code -notin 0, 1) { throw "Backing up the website failed (tar exit code $code). See $script:Log" }
+        $required = @('cms/.env', 'cms/.git', 'cms/artisan', 'cms/storage' | Where-Object { Test-Path (Join-Path $HotelRoot $_) })
+        New-Archive (Join-Path $partial 'cms.tar.gz') @('cms') $required @('cms/node_modules', 'cms/public/storage')
     }
     if (Test-Path $VersionsFile) { Copy-Item $VersionsFile (Join-Path $partial 'versions.json') }
+    Set-Content (Join-Path $partial 'contents.txt') @(Get-ChildItem $partial -File | ForEach-Object Name)
     Move-Item $partial $snapshot
     return $snapshot
 }
 
-function Restore-Snapshot($Snapshot, $RestoreDatabase) {
-    Stop-EmulatorService
-    Stop-AtomServices
+# What is wrong with a backup: a file that is missing or cannot be read. Nothing when the backup is good.
+function Get-SnapshotProblem($Snapshot) {
+    $files = @('files.tar.gz', 'database.sql') + @(Get-ChildItem $Snapshot -File | Where-Object { $_.Name -match '\.tar(\.gz)?$' } | ForEach-Object Name)
+    $contents = Join-Path $Snapshot 'contents.txt'
+    $versions = Join-Path $Snapshot 'versions.json'
+    if (Test-Path $contents) {
+        $files += @(Get-Content $contents)
+    } elseif (Test-Path $versions) {
+        # Older backups have no list of their files. When Atom CMS changed after the backup, the backup must hold the previous one.
+        $saved = (Get-Content $versions -Raw -Encoding UTF8 | ConvertFrom-Json).AtomCms
+        if ($saved -and $saved -ne $script:Versions.AtomCms) { $files += 'cms.tar.gz' }
+    }
+    foreach ($name in $files | Select-Object -Unique) {
+        $file = Join-Path $Snapshot $name
+        if (-not (Test-Path $file) -or -not (Get-Item $file).Length) { return "The backup misses $file." }
+        if ($name -match '\.tar(\.gz)?$') { try { $null = Get-ArchiveEntries $file } catch { return "$_" } }
+    }
+}
+
+# The hotel stays paused after it.
+function Restore-Snapshot($Snapshot, $RestoreDatabase, $RestoreCms = $true) {
     $staging = Join-Path $HotelRoot '.restore'
     if (Test-Path $staging) { Remove-Item $staging -Recurse -Force }
     New-Item -ItemType Directory -Path $staging | Out-Null
@@ -4229,32 +4485,39 @@ function Restore-Snapshot($Snapshot, $RestoreDatabase) {
         if ((Invoke-Tar @('-xf', (Join-Path $Snapshot 'hotel-files.tar'), '-C', $staging)) -ne 0) { throw "Could not unpack the hotel files of $Snapshot." }
         $names += 'hotel-files'
     }
-    if (Test-Path (Join-Path $Snapshot 'cms.tar.gz')) {
+    if ($RestoreCms -and (Test-Path (Join-Path $Snapshot 'cms.tar.gz'))) {
         if ((Invoke-Tar @('-xzf', (Join-Path $Snapshot 'cms.tar.gz'), '-C', $staging)) -ne 0) { throw "Could not unpack the website of $Snapshot." }
         $names += 'cms'
     }
+    Suspend-Hotel
     # The current folders are moved aside first, so a folder Windows does not allow to move leaves the hotel unchanged.
     $previous = Join-Path $staging 'previous'
     New-Item -ItemType Directory -Path $previous | Out-Null
     $moved = @()
+    $placed = @()
     try {
         # The release's themes of the current client and the Rust website go aside too, also when the backup has none.
         foreach ($name in @($names + 'client-themes', 'atom-rust', 'atom-nuxt' | Select-Object -Unique)) {
             $dir = Join-Path $HotelRoot $name
             if (Test-Path $dir) { Move-Folder $dir (Join-Path $previous $name); $moved += $name }
         }
+        foreach ($name in $names) { Move-Folder (Join-Path $staging $name) (Join-Path $HotelRoot $name); $placed += $name }
+        # The emulator's own database backups are not in the snapshot. An unfinished update may have left them in its work folder.
+        $restoredBackups = Join-Path (Join-Path $HotelRoot 'emulator') 'backups'
+        $sources = @(Join-Path (Join-Path $previous 'emulator') 'backups')
+        if ($script:Work) { $sources += (Join-Path (Join-Path $script:Work 'emulator.old') 'backups'), (Join-Path (Join-Path $script:Work 'emulator') 'backups') }
+        $backups = $sources | Where-Object { Test-Path $_ } | Select-Object -First 1
+        if ($backups -and -not (Test-Path $restoredBackups)) { Move-Folder $backups $restoredBackups }
     } catch {
-        foreach ($name in $moved) { Move-Item (Join-Path $previous $name) (Join-Path $HotelRoot $name) }
+        $reason = $_
+        # A restored folder that cannot move away again stays, because its previous version has no other place.
+        foreach ($name in $placed) {
+            try { Move-Folder (Join-Path $HotelRoot $name) (Join-Path $staging $name) } catch { $moved = @($moved -ne $name) }
+        }
+        foreach ($name in $moved) { Undo-Move (Join-Path $previous $name) (Join-Path $HotelRoot $name) }
         Remove-Item $staging -Recurse -Force -ErrorAction SilentlyContinue
-        throw
+        throw $reason
     }
-    # The emulator's own database backups are not in the snapshot. An unfinished update may have left them in its work folder.
-    $stagedBackups = Join-Path (Join-Path $staging 'emulator') 'backups'
-    $sources = @(Join-Path (Join-Path $previous 'emulator') 'backups')
-    if ($script:Work) { $sources += (Join-Path (Join-Path $script:Work 'emulator.old') 'backups'), (Join-Path (Join-Path $script:Work 'emulator') 'backups') }
-    $backups = $sources | Where-Object { Test-Path $_ } | Select-Object -First 1
-    if ($backups -and -not (Test-Path $stagedBackups)) { Move-Item $backups $stagedBackups }
-    foreach ($name in $names) { Move-Item (Join-Path $staging $name) (Join-Path $HotelRoot $name) }
     # The website's settings are cached, so changed ones are cached again. The file keeps its permissions.
     $savedEnv = Join-Path (Join-Path $staging 'cms') '.env'
     $cmsEnv = Join-Path (Join-Path $HotelRoot 'cms') '.env'
@@ -4266,11 +4529,8 @@ function Restore-Snapshot($Snapshot, $RestoreDatabase) {
     if ($RestoreDatabase) { Invoke-DatabaseRestore (Join-Path $Snapshot 'database.sql') }
     if (Test-Path (Join-Path $Snapshot 'versions.json')) { Copy-Item (Join-Path $Snapshot 'versions.json') $VersionsFile -Force }
     else { Remove-Item $VersionsFile -ErrorAction SilentlyContinue }
-    Start-EmulatorService
     if ($envChanged -or $names -contains 'cms') { Optimize-Cms }
-    if (Test-Path (Join-Path $HotelRoot 'atom-rust')) {
-        Start-Service AtomRust, AtomNuxt
-    } else {
+    if (-not (Test-Path (Join-Path $HotelRoot 'atom-rust'))) {
         # A switch that did not finish goes back to the PHP website.
         $services = @(Get-Service AtomNuxt, AtomRust -ErrorAction SilentlyContinue)
         foreach ($service in $services) { Run sc.exe delete $service.Name }
@@ -4285,28 +4545,28 @@ function Remove-OldSnapshots {
     if ($snapshots.Count -gt $KeepBackups) { $snapshots[0..($snapshots.Count - $KeepBackups - 1)] | Remove-Item -Recurse -Force }
 }
 
-# Runs at the end of every update: undoes an unfinished update and removes temporary files.
-function Complete-Update {
+# Runs at the end of every update: undoes an unfinished update, starts the hotel again and removes temporary files.
+function Complete-Update([switch]$Check) {
     $snapshot = $script:RestoreFrom
     $script:RestoreFrom = $null
     if ($snapshot) {
         Say ''
         Say "  Restoring the previous version from $snapshot ..."
         try {
-            Restore-Snapshot $snapshot $script:RestoreDatabase
+            $problem = Get-SnapshotProblem $snapshot
+            if ($problem) { throw $problem }
+            Restore-Snapshot $snapshot $script:RestoreDatabase $script:RestoreCms
             Say '  Your hotel was restored to the version it had before this update.' 'Green'
         } catch {
             Write-Log "RESTORE ERROR: $_"
-            try { Start-EmulatorService } catch { }
+            Resume-Hotel
             Say "  The automatic restore failed. Your backup is in $snapshot" 'Red'
             Say "  (files.tar.gz and database.sql). The previous files are also in $($script:Work)."
             Say "  Ask for help on DevBest with the log: $script:Log"
             return
         }
-    } elseif ($script:EmulatorStopped) {
-        try { Start-EmulatorService } catch { }
     }
-    $script:EmulatorStopped = $false
+    if (-not $Check) { Resume-Hotel }
     if ($script:Work -and (Test-Path $script:Work)) { Remove-Item $script:Work -Recurse -Force }
     $script:Work = $null
 }
@@ -4346,6 +4606,8 @@ function Confirm-Update($Question) {
 function Restore-LastBackup {
     $target = Get-ChildItem $BackupRoot -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^\d{8}-\d{6}-\d{3}$' } | Sort-Object Name | Select-Object -Last 1
     if (-not $target) { throw "No backup found in $BackupRoot. Nothing was changed." }
+    $problem = Get-SnapshotProblem $target.FullName
+    if ($problem) { throw "The newest backup cannot be restored: $problem Nothing was changed." }
     $name = $target.Name
     $versions = 'unknown versions'
     $saved = $null
@@ -4361,6 +4623,7 @@ function Restore-LastBackup {
     Say ''
     Say "Restore the backup from $($name.Substring(0, 4))-$($name.Substring(4, 2))-$($name.Substring(6, 2)) $($name.Substring(9, 2)):$($name.Substring(11, 2)) UTC ($versions)." 'White'
     Say '  The database goes back to that moment too: game changes made since then are lost.' 'Yellow'
+    Say '  Players are disconnected, and the website is offline until the restore is done.'
     if ($withHotelFiles) { Say '  The hotel files go back to that moment as well.' 'Yellow' }
     if ($withCms) { Say '  The website (Atom CMS) and its uploads go back to that moment as well.' 'Yellow' }
     Confirm-Update 'Restore this backup?'
@@ -4369,18 +4632,18 @@ function Restore-LastBackup {
     $script:TotalSteps = 2
     $script:Step = 0
     Step 'Backing up the current state'
-    # Set first, so the service starts again when stopping it fails.
-    $script:EmulatorStopped = $true
-    Stop-EmulatorService
+    Suspend-Hotel
     $snapshot = New-Snapshot $withHotelFiles $withCms
     Ok "Saved in $snapshot"
     Step 'Restoring the backup'
     $script:RestoreFrom = $snapshot
     $script:RestoreDatabase = $true
+    $script:RestoreCms = $true
     Restore-Snapshot $target.FullName $true
     $script:RestoreFrom = $null
-    $script:EmulatorStopped = $false
-    if (-not (Wait-Emulator)) { throw "The restored emulator didn't start. See $(Join-Path (Join-Path (Join-Path $HotelRoot 'emulator') 'service') 'shawl_for_PlusEMU_rCURRENT.log')" }
+    $emulatorRan = Test-HotelRan 'PlusEMU'
+    Resume-Hotel
+    if ($emulatorRan -and -not (Wait-Emulator)) { throw "The restored emulator didn't start. See $(Join-Path (Join-Path (Join-Path $HotelRoot 'emulator') 'service') 'shawl_for_PlusEMU_rCURRENT.log')" }
     Remove-OldSnapshots
     Ok "Restored $($target.FullName)"
     Sync-RestoredClientThemes
@@ -4438,6 +4701,19 @@ function Update-HotelFiles([switch]$Check) {
     Say '  Run that when new clothing does not show.'
 }
 
+# Whether a new Atom CMS is out: new, current, kept (the emulator is too old for a new one) or unknown (could not check).
+function Get-CmsState($Latest) {
+    if (-not $Latest) { return 'unknown' }
+    if ($AtomRef -ne 'auto') {
+        # A branch keeps its name when it moves, so the commits decide.
+        $commit = Get-AtomRefCommit $AtomRef
+        if (-not $commit) { return 'unknown' }
+        if ($commit -eq (Get-CmsBaseCommit)) { return 'current' }
+    } elseif ($Latest -eq $AtomCmsPin) { return 'kept' }
+    elseif ($script:Versions.AtomCms -eq $Latest) { return 'current' }
+    return 'new'
+}
+
 function Update-Hotel([switch]$Check) {
     $latestEmulator = Get-ReleaseVersion $EmulatorRepo $EmulatorUrl
     if (-not $latestEmulator) { throw "Could not find the latest PlusEMU release. Check the server's internet connection." }
@@ -4461,17 +4737,24 @@ function Update-Hotel([switch]$Check) {
     $updateNuxt = $installed.AtomNuxt -ne $latestNuxt
     $cms = Join-Path $HotelRoot 'cms'
     $latestCms = $null
+    $cmsState = ''
+    $cmsCommand = 'plusemu-update -UpdateCms'
     $updateCms = $false
     $cmsChanges = 0
+    $cmsCommits = 0
     if (Test-Path (Join-Path $cms '.git')) {
-        $latestCms = Get-AtomCmsRef (Join-Path $HotelRoot 'emulator')
-        if (-not $latestCms) { throw "Could not find the latest Atom CMS release. Check the server's internet connection." }
+        if ($AtomRef -ne 'auto') { $cmsCommand = "`$env:ATOM_REF = '$AtomRef'; plusemu-update -UpdateCms" }
+        # The emulator that this run installs decides which Atom CMS fits, not the one it replaces.
+        $latestCms = Get-AtomCmsRef $(if (-not $updateEmulator -and -not $updateAssets) { Join-Path $HotelRoot 'emulator' })
+        $cmsState = Get-CmsState $latestCms
+        if ($cmsState -eq 'unknown' -and $CmsRequested) {
+            throw "Could not find the latest Atom CMS release. Check the server's internet connection and ATOM_REF. Nothing was changed."
+        }
         # Atom CMS updates only on request, because owners often change its files.
-        $updateCms = $CmsRequested -and $latestCms -ne $AtomCmsPin -and $installed.AtomCms -ne $latestCms
+        $updateCms = $CmsRequested -and $cmsState -eq 'new'
         if ($updateCms) {
-            $ErrorActionPreference = 'Continue'   # native stderr is not an error by itself
-            $cmsChanges = @(& git -C $cms --no-optional-locks status --porcelain --untracked-files=no 2>> $script:Log).Count
-            $ErrorActionPreference = 'Stop'
+            $cmsChanges = @(Get-CmsChangedFiles).Count
+            $cmsCommits = @(Get-CmsOwnCommits).Count
         }
     }
     $installedCms = if ($installed.AtomCms) { $installed.AtomCms } else { 'unknown' }
@@ -4504,12 +4787,18 @@ function Update-Hotel([switch]$Check) {
             Say "  You changed $cmsChanges Atom CMS file(s). The update replaces them with the new release's files." 'Yellow'
             Say "  The backup keeps your versions. See them with: git -C $cms status" 'Yellow'
         }
-    } elseif ($latestCms -eq $AtomCmsPin) {
+        if ($cmsCommits) {
+            Say "  You made $cmsCommits commit(s) of your own in Atom CMS. The new version does not have them." 'Yellow'
+            Say "  The backup keeps them. See them with: git -C $cms log" 'Yellow'
+        }
+    } elseif ($cmsState -eq 'kept') {
         Say "  Atom CMS:           $installedCms (kept: a newer Atom CMS needs a newer emulator)"
-    } elseif ($latestCms -and $installed.AtomCms -ne $latestCms) {
-        Say "  Atom CMS:           $installedCms -> $latestCms available (update with: plusemu-update -UpdateCms)"
-    } elseif ($latestCms) {
-        Say "  Atom CMS:           $installedCms (up to date)"
+    } elseif ($cmsState -eq 'new') {
+        Say "  Atom CMS:           $installedCms -> $latestCms available (update with: $cmsCommand)"
+    } elseif ($cmsState -eq 'current') {
+        Say "  Atom CMS:           $(if ($installed.AtomCms) { $installed.AtomCms } else { $latestCms }) (up to date)"
+    } elseif ($cmsState -eq 'unknown') {
+        Say "  Atom CMS:           $installedCms (could not check for a new version; it stays as it is)"
     }
     Show-ManagerUpdate
     if (-not $updateEmulator -and -not $updateClient -and -not $updateAssets -and -not $updateRust -and -not $updateNuxt -and -not $updateCms) {
@@ -4528,13 +4817,14 @@ function Update-Hotel([switch]$Check) {
     }
     if ($Check) {
         Say ''
-        Say '  Install the update with: plusemu-update'
+        Say "  Install the update with: $(if ($updateCms) { $cmsCommand } else { 'plusemu-update' })"
         return
     }
     Say ''
     Say '  Your settings and added files are kept, and a backup is made first.'
     if ($updateAssets) { Say '  Stock hotel files are replaced by the new ones. Files you added to hotel-files are kept.' }
-    if ($updateEmulator) { Say '  Players are disconnected for about a minute.' }
+    $updateDatabase = $updateEmulator -or $updateCms -or $updateRust
+    if ($updateDatabase) { Say '  Players are disconnected, and the website is offline for a few minutes while the new versions are installed.' }
     Confirm-Update 'Update now?'
     # The installed client keeps its release's themes; a new client brings its own, so the question waits for its download.
     if (-not $updateClient) { $themesSelected = Select-ClientThemes $shipped }
@@ -4582,6 +4872,10 @@ function Update-Hotel([switch]$Check) {
         Expand-AtomNuxt $latestNuxt (Join-Path $script:Work 'atom-nuxt')
         Ok "Atom Nuxt $latestNuxt"
     }
+    if ($updateCms -and $AtomRef -eq 'auto' -and $updateEmulator -and -not (Test-UserCurrencies $newEmulator)) {
+        $updateCms = $false
+        Say "      Atom CMS stays at $(if ($installed.AtomCms) { $installed.AtomCms } else { 'its version' }): a newer Atom CMS needs a newer emulator than $latestEmulator." 'Yellow'
+    }
     if ($updateCms) {
         New-StagedCms $latestCms (Join-Path $script:Work 'cms')
         Ok "Atom CMS $latestCms (your settings and uploads are kept)"
@@ -4589,10 +4883,8 @@ function Update-Hotel([switch]$Check) {
     if ($updateClient) { $themesSelected = Select-ClientThemes $newThemes }
 
     Step 'Backing up your hotel'
-    if ($updateEmulator) {
-        $script:EmulatorStopped = $true
-        Stop-EmulatorService
-    }
+    $atomStopped = Test-ServiceStopped 'AtomRust'
+    if ($updateDatabase) { Suspend-Hotel }
     if ($updateAssets) { New-Item -ItemType Directory -Force -Path $hotelFiles | Out-Null }
     $snapshot = New-Snapshot $updateAssets $updateCms
     Ok "Your hotel is saved in $snapshot"
@@ -4648,24 +4940,31 @@ function Update-Hotel([switch]$Check) {
     if ($updateNuxt) { Install-Folder (Join-Path $script:Work 'atom-nuxt') 'atom-nuxt' }
     if ($updateRust -or $updateNuxt) {
         Start-AtomServices
-        Ok "atom-rust $latestRust and Atom Nuxt $latestNuxt run (your .env and sessions are kept)"
+        Ok "atom-rust $latestRust and Atom Nuxt $latestNuxt work (your .env and sessions are kept)"
+        # The emulator can still fail, so visitors change nothing before it runs.
+        if ($updateDatabase -or $atomStopped) { Stop-AtomServices }
     }
     Set-HotelPermissions
 
-    Step 'Starting the emulator'
-    if ($updateEmulator) {
+    Step 'Starting the hotel'
+    if (-not $updateClient) { Use-CurrentHabbicons $client }
+    if (-not $updateDatabase) {
+        Ok 'The emulator kept running'
+    } elseif (Test-HotelRan 'PlusEMU') {
         Start-EmulatorService
         if (-not (Wait-Emulator)) { throw "The new emulator didn't start. See $(Join-Path (Join-Path $emulator 'service') 'shawl_for_PlusEMU_rCURRENT.log')" }
-        $script:EmulatorStopped = $false
         Ok 'The emulator is running'
-        Update-CameraService
     } else {
-        Ok 'The emulator kept running'
-        # The camera draws photos with the client, so it loads the new one.
-        if ($updateClient -and (Get-Service PlusEMUCamera -ErrorAction SilentlyContinue)) { Restart-Service PlusEMUCamera }
+        Ok 'The emulator was stopped before the update, so it stays stopped. Start it with: Start-Service PlusEMU'
     }
-    if (-not $updateClient) { Use-CurrentHabbicons $client }
     $script:RestoreFrom = $null
+    Resume-Hotel
+    if ($updateEmulator) {
+        Update-CameraService
+    # The camera draws photos with the client, so it loads the new one.
+    } elseif ($updateClient -and (Get-Service PlusEMUCamera -ErrorAction SilentlyContinue)) {
+        Restart-Service PlusEMUCamera
+    }
     if ($themesSelected) { Save-State }
     # The update is done here, so a problem with the language pack never restores the previous version.
     if ((Get-HotelLanguage) -ne 'en' -or (Get-FurniLanguage) -ne 'en') { Set-HotelLanguage -Restart }
@@ -4738,6 +5037,7 @@ function Switch-ToRust {
     Say "  The website changes to Atom Nuxt $latestNuxt (the pages) and atom-rust $latestRust (the API)."
     Say "  Housekeeping stays at $site/housekeeping. Accounts, rooms and all other data stay."
     Say '  A backup is made first. If a step fails, the hotel goes back to the PHP website.'
+    Say '  Players are disconnected, and the website is offline for a few minutes.'
     Confirm-Update 'Switch the website now?'
     if ($state.Local) { Assert-FreePorts }
     Assert-UpdateSpace $false
@@ -4749,9 +5049,11 @@ function Switch-ToRust {
     Step 'Downloading the Rust website'
     Expand-AtomRust $latestRust (Join-Path $script:Work 'atom-rust')
     Expand-AtomNuxt $latestNuxt (Join-Path $script:Work 'atom-nuxt')
+    Build-Housekeeping
     Ok "atom-rust $latestRust and Atom Nuxt $latestNuxt"
 
     Step 'Backing up your hotel'
+    Suspend-Hotel
     $snapshot = New-Snapshot $false
     Ok "Your hotel is saved in $snapshot"
     $script:RestoreFrom = $snapshot
@@ -4769,6 +5071,7 @@ function Switch-ToRust {
     Set-RustIisRules
     Set-HotelPermissions
     $script:RestoreFrom = $null
+    Resume-Hotel
     Ok "IIS serves the Rust website at $site"
 
     Step 'Checking the hotel'
@@ -4822,7 +5125,8 @@ function Invoke-Update([switch]$Check, [switch]$Yes, [switch]$Rollback, [switch]
         Read-Versions
         $script:RestoreFrom = $null
         $script:RestoreDatabase = $false
-        $script:EmulatorStopped = $false
+        $script:RestoreCms = $false
+        $script:HotelPaused = $false
         $script:Work = $null
         try {
             if ($Rust) { Switch-ToRust }
@@ -4836,7 +5140,7 @@ function Invoke-Update([switch]$Check, [switch]$Yes, [switch]$Rollback, [switch]
             }
             else { Update-Hotel -Check:$Check }
         } finally {
-            Complete-Update
+            Complete-Update -Check:$Check
         }
         $manager = Join-Path $StateDir 'manager'
         if (-not $Check -and (Test-Path "$manager/.plusemu-installer")) { Grant-ManagerAccess $manager }
@@ -5595,6 +5899,8 @@ function Install-Hotel($SetupToken = (Read-SetupToken)) {
     Install-Camera
     Install-Cms
     if (Test-RustBackend) { Install-RustWebsite }
+    # A rerun without a chosen language keeps the website language that the owner set.
+    if ($Language -or (Get-Setting 'PLUSEMU_LANGUAGE' '')) { Set-LanguageWebsite }
     Set-HotelLanguage -Restart
     Set-IisSite
     $offerR2 = (Get-Setting 'PLUSEMU_YES' '0') -ne '1' -and -not (Test-Path $BackupScript) -and -not (Test-Path (Join-Path $StateDir 'r2.conf'))
@@ -5613,6 +5919,7 @@ function Install-Hotel($SetupToken = (Read-SetupToken)) {
         catch { Say "  Manager setup did not finish. $_ Retry with plusemu-update -InstallManager." 'Yellow' }
     }
     if ($state.Air) { Complete-AirClient }
+    Resume-Hotel   # after an update that was killed
     Complete-Install
 }
 
