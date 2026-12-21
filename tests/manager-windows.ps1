@@ -145,7 +145,7 @@ try {
     if ((Get-WebAppPoolState -Name Hotel).Value -ne 'Started') { Start-WebAppPool -Name Hotel }
     $action = New-ScheduledTaskAction -Execute "$env:windir\System32\cmd.exe" -Argument '/c exit 0'
     Register-ScheduledTask -TaskName 'Atom CMS scheduler' -Action $action -Trigger (New-ScheduledTaskTrigger -Once -At (Get-Date).AddDays(1)) -User 'SYSTEM' | Out-Null
-    New-Item -ItemType Directory -Force -Path "$HotelRoot/cms/storage/framework" | Out-Null
+    New-Item -ItemType Directory -Force -Path "$HotelRoot/cms/storage/framework", "$HotelRoot/emulator/Config" | Out-Null
     foreach ($file in '.env', 'artisan') { Set-Content "$HotelRoot/cms/$file" 'QUEUE_CONNECTION=database' }
     Set-Content "$HotelRoot/client/index.html" 'client'
     $script:Versions = [ordered]@{ EmulatorVersion = 'v1'; ClientVersion = 'v1'; AssetsVersion = 'v1' }
