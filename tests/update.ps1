@@ -46,6 +46,10 @@ $script:Step = 0; $TotalSteps = 10
 $Releases = Join-Path $testDir 'releases'
 $script:Migration = 'ok'
 $script:Calls = [Collections.Generic.List[string]]::new()
+$PhpDir = 'C:\PHP'
+$AtomRef = 'auto'
+$AtomCmsRepo = 'atom-projects/atom-cms'
+$AtomCmsPin = 'e9918ed69d4f255511623d69a47e9b2f8e200a28'
 
 # External programs and Windows-only steps are replaced; everything else is the real installer code.
 function Assert-Administrator { }
@@ -66,6 +70,7 @@ function Start-EmulatorService { $Calls.Add('start') }
 function Wait-Emulator { return $true }
 function Get-Service { }
 function Set-HotelPermissions { $Calls.Add('permissions') }
+function Set-CmsPermissions { $Calls.Add('cms permissions') }
 # Windows does not allow moving a folder while a program uses a file in it; the first moves of a locked folder fail.
 $script:LockedMoves = @{}
 function Move-Folder($From, $To) {
@@ -99,6 +104,9 @@ function Invoke-Curl([string[]]$Arguments) {
         }
         'https://github.com/plus-emulator/Volt/releases/latest' {
             return @{ Code = 0; Output = "https://github.com/plus-emulator/Volt/releases/tag/$script:LatestClient" }
+        }
+        'https://github.com/atom-projects/atom-cms/releases/latest' {
+            return @{ Code = 0; Output = "https://github.com/atom-projects/atom-cms/releases/tag/$script:LatestAtom" }
         }
         'https://github.com/*/releases/download/*' {
             $file = Join-Path $Releases ($url -replace '^https://github.com/[^/]+/[^/]+/releases/download/', '')
@@ -639,15 +647,156 @@ try {
     Invoke-TestUpdate -Yes
     Assert ($Terminal -match 'Everything is up to date' -and (Get-Content $BackupScript -Raw).Contains('client/themes')) 'An up-to-date run did not bring the newest backup command'
 
+    # The website (Atom CMS) of a hotel an older installer made: a checkout with its build, the owner's settings, uploads and logos.
+    $atomSource = Join-Path $testDir 'atom-source'
+    $AtomRepo = "file:///$($atomSource.TrimStart('/').Replace('\', '/'))"
+    function Invoke-Git { $ErrorActionPreference = 'Continue'; $output = & git @args 2>&1; if ($LASTEXITCODE) { throw "git $args failed: $output" } }
+    # Each release has its own migration, and the first release's migration is removed later.
+    function New-AtomRelease($Tag) {
+        if (-not (Test-Path (Join-Path $atomSource '.git'))) {
+            New-Item -ItemType Directory -Force (Join-Path $atomSource 'database/migrations'), (Join-Path $atomSource 'resources/themes/dusk'), (Join-Path $atomSource 'bootstrap/cache') | Out-Null
+            Invoke-Git init -q $atomSource
+            Set-Content (Join-Path $atomSource '.gitignore') ('/vendor', '/node_modules', '/public/build', '/public/build-housekeeping', '/public/assets/images/generated-logos', '/storage/*', '/bootstrap/cache/*.php', '.env')
+            Set-Content (Join-Path $atomSource 'package.json') '{"scripts": {"build:dusk": "vite", "build:housekeeping": "vite"}}'
+            Set-Content (Join-Path $atomSource 'artisan') 'artisan'
+            Set-Content (Join-Path $atomSource 'database/migrations/old.php') 'old'
+            Set-Content (Join-Path $atomSource 'bootstrap/cache/.gitignore') ''
+            Set-Content (Join-Path $atomSource 'resources/themes/dusk/app.css') ''
+        } else {
+            Remove-Item (Join-Path $atomSource 'database/migrations/old.php') -ErrorAction SilentlyContinue
+        }
+        Set-Content (Join-Path $atomSource 'version.txt') $Tag
+        Set-Content (Join-Path $atomSource "database/migrations/$Tag.php") $Tag
+        Invoke-Git -C $atomSource add -A
+        Invoke-Git -C $atomSource -c user.name=Atom -c user.email=atom@example.com commit -qm $Tag
+        Invoke-Git -C $atomSource tag $Tag
+    }
+    # The website's tools: each records where it ran, and the release's version.txt marks what it built.
+    $script:AtomBuild = 'ok'; $script:AtomMigration = 'ok'
+    function Run {
+        param([string]$Exe, [Parameter(ValueFromRemainingArguments = $true)][string[]]$Arguments)
+        $name = Split-Path $Exe -Leaf
+        $Calls.Add("$name $($Arguments -join ' ') in $((Get-Location).Path)")
+        switch ($name) {
+            'git' { Invoke-Git @Arguments }
+            'composer.bat' { New-Item -ItemType Directory -Force vendor | Out-Null; Copy-Item version.txt (Join-Path vendor 'autoload.php') }
+            'npm.cmd' {
+                if ($Arguments[0] -eq 'ci') {
+                    if (Test-Path node_modules) { Remove-Item node_modules -Recurse -Force }
+                    New-Item -ItemType Directory node_modules | Out-Null
+                } else {
+                    if ($script:AtomBuild -ne 'ok') { throw 'The build failed' }
+                    $out = if ($Arguments[1] -eq 'build:housekeeping') { 'public/build-housekeeping' } else { 'public/build' }
+                    New-Item -ItemType Directory -Force $out | Out-Null
+                    Copy-Item version.txt (Join-Path $out 'manifest.json')
+                }
+            }
+            'php.exe' { if (($Arguments -join ' ') -eq 'artisan migrate --force' -and $script:AtomMigration -ne 'ok') { throw 'The website migration failed' } }
+            default { if ($name -ne 'Plus Emulator.exe' -or $Arguments[0] -ne '--check-runtime') { throw "Unexpected program: $Exe $Arguments" } }
+        }
+    }
+    function Sql([string]$Query, [string]$Database = '') { $Calls.Add("sql $Query"); if ($Query -like "*'theme'*") { return 'dusk' } return '0' }
+    function Get-WebsiteTree { return ((Get-Tree $HotelRoot) -split "`n" | Where-Object { $_ -notmatch 'node_modules' }) -join "`n" }
+    $schema = Join-Path (Join-Path $emulator 'Database') 'FreshInstall.sql'
+    Set-Content $schema 'schema v4.0.0', 'CREATE TABLE `user_currencies` (id INT);'
+    New-AtomRelease 'v1.0.0'
+    $cms = Join-Path $HotelRoot 'cms'
+    Clone $AtomRepo 'v1.0.0' $cms
+    Push-Location $cms
+    try { Run composer.bat install; Run npm.cmd ci; Run npm.cmd run build:dusk } finally { Pop-Location }
+    New-Item -ItemType Directory -Force (Join-Path $cms 'storage/app/public'), (Join-Path $cms 'public/assets/images/generated-logos') | Out-Null
+    Set-Content (Join-Path $cms '.env') 'APP_KEY="base64:mine"'
+    Set-Content (Join-Path $cms 'storage/app/public/photo.png') 'upload'
+    Set-Content (Join-Path $cms 'public/assets/images/generated-logos/logo.gif') 'logo'
+    Set-Content (Join-Path $cms 'bootstrap/cache/config.php') '<?php return [];'
+    New-AtomRelease 'v1.1.0'
+    $script:LatestAtom = 'v1.1.0'
+
+    # -Check names the new release and the website files the owner changed, which the update replaces.
+    Add-Content (Join-Path $cms 'artisan') 'my change'
+    $beforeAtom = Get-WebsiteTree
+    $Calls.Clear()
+    Invoke-TestUpdate -Check
+    Assert ($Terminal.Contains('Atom CMS:           unknown -> v1.1.0')) "Check did not name the new website: $Terminal"
+    Assert ($Terminal.Contains('You changed 1 Atom CMS file')) "Check did not name the changed website file: $Terminal"
+    Assert ((Get-WebsiteTree) -ceq $beforeAtom) 'Check changed the website'
+    Invoke-Git -C $cms checkout -q -- artisan
+    $beforeAtom = Get-WebsiteTree
+    $snapshotsBefore = (Get-Snapshots).Count
+
+    # A website that does not build stops the update before the hotel is touched.
+    $script:AtomBuild = 'failed'
+    Assert (Test-UpdateFails -Yes) 'A website that did not build was accepted'
+    Assert ($LastError -like '*did not build*') "Wrong build error: $LastError"
+    Assert ((Get-WebsiteTree) -ceq $beforeAtom) 'A failed website build changed the hotel'
+    Assert ((Get-Snapshots).Count -eq $snapshotsBefore) 'A failed website build made a backup'
+    $script:AtomBuild = 'ok'
+
+    # A failed website migration restores the previous website and the database.
+    $script:AtomMigration = 'failed'; $Calls.Clear()
+    Assert (Test-UpdateFails -Yes) 'A failed website migration was reported as success'
+    Assert ((Get-WebsiteTree) -ceq $beforeAtom) "A failed website migration left changed files"
+    Assert ($Calls -contains 'restore database') 'The database was not restored after a failed website migration'
+    Assert ($Terminal -match '(?i)restored') "The restore was not reported: $Terminal"
+    $script:AtomMigration = 'ok'
+
+    # The update installs the built release; the owner's settings, uploads and logos stay, and nothing is set up again.
+    $Calls.Clear()
+    Invoke-TestUpdate -Yes
+    Assert ((Get-Text (Join-Path $cms 'version.txt')) -eq 'v1.1.0' -and -not (Test-Path (Join-Path $cms 'database/migrations/old.php'))) 'The new website release was not installed'
+    Assert ((Get-Text (Join-Path $cms 'vendor/autoload.php')) -eq 'v1.1.0' -and (Get-Text (Join-Path $cms 'public/build/manifest.json')) -eq 'v1.1.0') 'The new website was not built'
+    Assert ((Get-Text (Join-Path $cms '.env')) -eq 'APP_KEY="base64:mine"' -and (Test-Path (Join-Path $cms 'storage/app/public/photo.png')) -and (Test-Path (Join-Path $cms 'public/assets/images/generated-logos/logo.gif'))) 'The website settings, uploads or logos were lost'
+    Assert (-not (Test-Path (Join-Path $cms 'bootstrap/cache/config.php'))) 'The old code''s cached settings were kept'
+    Assert ((Get-Versions).AtomCms -eq 'v1.1.0') "The website version was not recorded: $(Get-Content $VersionsFile -Raw)"
+    $work = [regex]::Escape((Join-Path $HotelRoot '.update-'))
+    Assert ($Calls | Where-Object { $_ -match "^php\.exe artisan migrate --force in $work[0-9a-f]+[\\/]cms$" }) "The migration did not run on the staged website: $($Calls -join '; ')"
+    Assert ($Calls -contains "php.exe artisan optimize in $cms" -and $Calls -contains 'cms permissions') 'The website was not optimized or did not get its permissions'
+    Assert ($Calls -contains "php.exe artisan storage:link in $cms") 'The website did not get its storage link again'
+    Assert (-not ($Calls | Where-Object { $_ -match 'atom:(setup|install)|db:seed' })) 'The update set the website up again'
+    Assert (-not ($Calls -contains 'stop')) 'A website-only update stopped the emulator'
+    $backup = (Get-Snapshots)[-1].FullName
+    Assert (Test-Path (Join-Path $backup 'cms.tar.gz')) 'The backup misses the website'
+    Invoke-TestUpdate -Yes
+    Assert ($Terminal -match 'Everything is up to date') "An up-to-date website was updated again: $Terminal"
+    # A rollback returns the website, and the backup it makes first holds the website too.
+    $afterAtom = Get-WebsiteTree
+    Invoke-TestUpdate -Yes -Rollback
+    Assert ($Terminal -match 'website') "The rollback did not name the website: $Terminal"
+    Assert ((Get-WebsiteTree) -ceq $beforeAtom) 'The rollback did not restore the website'
+    Invoke-TestUpdate -Yes -Rollback
+    Assert ((Get-WebsiteTree) -ceq $afterAtom) 'The second rollback did not return to the updated website'
+
+    # An emulator without the user_currencies table keeps the website on the last Atom CMS commit that works with it.
+    New-AtomRelease 'v1.2.0'
+    $script:LatestAtom = 'v1.2.0'
+    Set-Content $schema 'schema old'
+    Invoke-TestUpdate -Yes
+    Assert ($Terminal.Contains('Atom CMS:           v1.1.0 (kept') -and $Terminal -match 'Everything is up to date') "An old emulator's website was updated: $Terminal"
+    Set-Content $schema 'schema v4.0.0', 'CREATE TABLE `user_currencies` (id INT);'
+
     # A new install creates the owner's folders empty, also when the releases ship files in them.
     & {
         $HotelRoot = Join-Path $testDir 'new install'
         $VersionsFile = Join-Path $HotelRoot 'versions.json'
         New-Item -ItemType Directory $HotelRoot | Out-Null
         $AtomRepo = 'atomcms/atom'; $AtomRef = 'auto'
-        function Clone($Repo, $Ref, $Dir) { New-Item -ItemType Directory -Force $Dir | Out-Null }
+        $script:Clones = @()
+        function Clone($Repo, $Ref, $Dir) { New-Item -ItemType Directory -Force $Dir | Out-Null; $script:Clones += $Ref }
+        Get-EmulatorRelease *> $null
+        # A new hotel gets the newest Atom CMS release, or the pinned commit for an emulator without user_currencies.
+        Get-Releases *> $null
+        Assert ($script:Clones[-1] -eq $AtomCmsPin -and (Get-Versions).AtomCms -eq $AtomCmsPin) "An old emulator did not get the pinned website: $($script:Clones -join ', ')"
+        Remove-Item $VersionsFile
+        Add-Content (Join-Path (Join-Path (Join-Path $HotelRoot 'emulator') 'Database') 'FreshInstall.sql') 'CREATE TABLE `user_currencies` (id INT);'
         Get-EmulatorRelease *> $null
         Get-Releases *> $null
+        Assert ($script:Clones[-1] -eq 'v1.2.0' -and (Get-Versions).AtomCms -eq 'v1.2.0') "A new hotel did not get the newest website: $($script:Clones -join ', ')"
+        # A rerun keeps the website it has, unless ATOM_REF names another one.
+        $script:LatestAtom = 'v9.0.0'
+        Get-Releases *> $null
+        Assert ($script:Clones[-1] -eq 'v1.2.0') 'A rerun moved the website to a newer release'
+        & { $AtomRef = 'dev'; Get-Releases *> $null }
+        Assert ($script:Clones[-1] -eq 'dev' -and (Get-Versions).AtomCms -eq 'dev') 'ATOM_REF did not choose the website'
         foreach ($folder in 'emulator/plugins', 'client/plugins', 'client/themes') {
             $path = Join-Path $HotelRoot $folder
             Assert ((Test-Path $path -PathType Container) -and -not (Get-ChildItem -Force $path)) "$folder is missing or not empty"
