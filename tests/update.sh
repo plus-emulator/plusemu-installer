@@ -241,6 +241,7 @@ grep -Fq v2.0.0 "$TEST_DIR/terminal"
 grep -Fq client-v2.0.0 "$TEST_DIR/terminal"
 # A website installed without a saved version counts as older than every release.
 grep -Fq 'Atom CMS:           unknown -> ' "$TEST_DIR/terminal"
+grep -Fq 'available (update with: sudo plusemu-update --update-cms)' "$TEST_DIR/terminal"
 grep -Fq v1.1.0 "$TEST_DIR/terminal"
 diff -r -x camera -x node_modules "$TEST_DIR/original" "$HOTEL_ROOT"
 [[ $(snapshots) == 0 && ! -e "$TEST_DIR/calls" ]]
@@ -292,7 +293,7 @@ grep -q 'DROP DATABASE' "$TEST_DIR/calls"
 MIGRATION=ok
 : > "$TEST_DIR/calls"
 : > "$TEST_DIR/sql-input"
-run_update --yes
+run_update --yes --update-cms
 [[ $(< "$emulator/Plus Emulator") == 'emulator v2.0.0' && -x "$emulator/Plus Emulator" ]]
 [[ -f "$emulator/new-v2.0.0.dll" && ! -e "$emulator/old.dll" ]]
 [[ $(head -1 "$emulator/Database/FreshInstall.sql") == 'schema v2.0.0' ]]
@@ -719,12 +720,15 @@ NGINX_TEST=ok
 
 # ---------------------------------------------------------------- the website (Atom CMS)
 
+# The rollbacks above left the website on its first version; bring it to the current release first.
+run_update --yes --update-cms
+grep -qx "ATOM_CMS='v1.1.0'" "$VERSIONS_FILE"
 make_atom_release v1.2.0
 LATEST_ATOM=v1.2.0
 # --check names the new release and the website files the owner changed, which the update replaces.
 printf 'my change\n' >> "$cms/artisan"
 : > "$TEST_DIR/terminal"
-run_update --check
+run_update --check --update-cms
 grep -Fq 'Atom CMS:           v1.1.0 -> ' "$TEST_DIR/terminal"
 grep -Fq v1.2.0 "$TEST_DIR/terminal"
 grep -Fq 'You changed 1 Atom CMS file' "$TEST_DIR/terminal"
@@ -735,7 +739,7 @@ snapshots_before=$(snapshots)
 # A website that does not build stops the update before the hotel is touched.
 ATOM_BUILD=failed
 : > "$TEST_DIR/calls"
-fails --yes
+fails --yes --update-cms
 diff -r -x camera "$TEST_DIR/before-atom" "$HOTEL_ROOT"
 [[ $(snapshots) == "$snapshots_before" ]]
 if grep -q 'systemctl' "$TEST_DIR/calls"; then exit 1; fi
@@ -744,16 +748,22 @@ ATOM_BUILD=ok
 ATOM_MIGRATION=failed
 : > "$TEST_DIR/calls"
 : > "$TEST_DIR/terminal"
-fails --yes
+fails --yes --update-cms
 diff -r -x camera -x node_modules "$TEST_DIR/before-atom" "$HOTEL_ROOT"
 grep -q 'DROP DATABASE' "$TEST_DIR/calls"
 grep -qi restored "$TEST_DIR/terminal"
 grep -qx "ATOM_CMS='v1.1.0'" "$VERSIONS_FILE"
 ATOM_MIGRATION=ok
+# Without --update-cms the update leaves the website alone and says how to update it.
+: > "$TEST_DIR/terminal"
+run_update --yes
+grep -Fq 'v1.2.0 available (update with: sudo plusemu-update --update-cms)' "$TEST_DIR/terminal"
+diff -r -x camera -x node_modules "$TEST_DIR/before-atom" "$HOTEL_ROOT"
+grep -qx "ATOM_CMS='v1.1.0'" "$VERSIONS_FILE"
 # Only the website changes: the emulator keeps running and players stay connected.
 : > "$TEST_DIR/calls"
 : > "$TEST_DIR/terminal"
-run_update --yes
+run_update --yes --update-cms
 [[ $(< "$cms/version.txt") == v1.2.0 && $(< "$cms/public/build/manifest.json") == v1.2.0 ]]
 [[ -f "$cms/storage/app/public/photo.png" && -f "$cms/public/assets/images/generated-logos/logo.gif" ]]
 grep -qx "ATOM_CMS='v1.2.0'" "$VERSIONS_FILE"
@@ -780,7 +790,7 @@ cp "$emulator/Database/FreshInstall.sql" "$TEST_DIR/schema"
 printf 'schema old\n' > "$emulator/Database/FreshInstall.sql"
 : > "$TEST_DIR/terminal"
 : > "$TEST_DIR/calls"
-run_update --yes
+run_update --yes --update-cms
 grep -Fq 'Atom CMS:           v1.2.0 (kept' "$TEST_DIR/terminal"
 grep -qi 'everything is up to date' "$TEST_DIR/terminal"
 [[ $(< "$cms/version.txt") == v1.2.0 ]]
@@ -793,7 +803,7 @@ printf "BACKEND='rust'\n" >> "$STATE_FILE"
 printf "ATOM_RUST='v1.0.0'\nATOM_NUXT='v1.0.0'\n" >> "$VERSIONS_FILE"
 : > "$TEST_DIR/calls"
 : > "$TEST_DIR/terminal"
-run_update --yes
+run_update --yes --update-cms
 [[ $(< "$cms/version.txt") == v1.3.0 && $(< "$cms/public/build-housekeeping/manifest.json") == v1.3.0 ]]
 [[ ! -e "$cms/public/build" && ! -e "$cms/node_modules" ]]
 grep -Eq "^npm run build:housekeeping in $HOTEL_ROOT/\.update\.[^/]+/cms$" "$TEST_DIR/calls"

@@ -25,6 +25,7 @@
 # PLUSEMU_SSH_KEY gives the public key to an unattended run.
 # PLUSEMU_MANAGER=1 adds Plus Manager. On an installed hotel run sudo plusemu-update --install-manager.
 # Update Plus Manager to its newest release with: sudo plusemu-update --update-manager
+# Atom CMS updates only with: sudo plusemu-update --update-cms
 # --with-air (or PLUSEMU_AIR=1) sets up the Habbo AIR client for players who use HabboCustomLauncher. Updates keep it on.
 # On an installed hotel, turn it on with: sudo plusemu-update --with-air
 # --language <code> (or PLUSEMU_LANGUAGE) shows the client texts, furniture names and website in that language:
@@ -6124,13 +6125,14 @@ switch_to_rust() { # --rust on an installed PHP hotel: the website moves to Atom
 
 update_main() {
     local check=0 action='' arg folder latest_emulator latest_client latest_assets latest_rust='' latest_nuxt='' latest_cms=''
-    local update_emulator=0 update_client=0 update_assets=0 update_rust=0 update_nuxt=0 update_cms=0 cms_changes=0
+    local update_emulator=0 update_client=0 update_assets=0 update_rust=0 update_nuxt=0 update_cms=0 cms_changes=0 with_cms=0
     while [ "$#" -gt 0 ]; do
         arg=$1
         shift
         case "$arg" in
             --check) check=1 ;;
             --yes) PLUSEMU_YES=1 ;;
+            --update-cms) with_cms=1 ;;
             --with-assets) ;; # the hotel files are always updated now; older guides still name this option
             --setup-backups) die "Run --setup-backups on its own." ;;
             --assets | --rollback | --rust | --install-camera | --with-air | --themes | --language | --language=*)
@@ -6148,7 +6150,7 @@ update_main() {
                     fi
                 fi
                 ;;
-            *) die "Unknown option: $arg. Usage: plusemu-update [--check] [--yes] [--assets] [--rollback] [--setup-backups] [--install-camera] [--install-manager] [--update-manager] [--with-air] [--language <code>] [--themes] [--rust]" ;;
+            *) die "Unknown option: $arg. Usage: plusemu-update [--check] [--yes] [--assets] [--rollback] [--setup-backups] [--install-camera] [--install-manager] [--update-manager] [--update-cms] [--with-air] [--language <code>] [--themes] [--rust]" ;;
         esac
     done
     if [[ $check == 1 && -n $action && $action != --assets ]]; then
@@ -6217,7 +6219,8 @@ update_main() {
     fi
     if [ -d "$HOTEL_ROOT/cms/.git" ]; then
         latest_cms=$(atom_cms_ref "$HOTEL_ROOT/emulator") || die "Could not find the latest Atom CMS release. Check the server's internet connection."
-        if [ "$latest_cms" != "$ATOM_CMS_PIN" ] && [ "$ATOM_CMS" != "$latest_cms" ]; then
+        # Atom CMS updates only on request, because owners often change its files.
+        if [ "$with_cms" = 1 ] && [ "$latest_cms" != "$ATOM_CMS_PIN" ] && [ "$ATOM_CMS" != "$latest_cms" ]; then
             update_cms=1
             cms_changes=$(git -C "$HOTEL_ROOT/cms" --no-optional-locks status --porcelain --untracked-files=no | wc -l)
         fi
@@ -6261,6 +6264,8 @@ update_main() {
         fi
     elif [ "$latest_cms" = "$ATOM_CMS_PIN" ]; then
         say "  Atom CMS:           ${ATOM_CMS:-unknown} (kept: a newer Atom CMS needs a newer emulator)"
+    elif [ -n "$latest_cms" ] && [ "$ATOM_CMS" != "$latest_cms" ]; then
+        say "  Atom CMS:           ${ATOM_CMS:-unknown} -> $latest_cms available (update with: sudo plusemu-update --update-cms)"
     elif [ -n "$latest_cms" ]; then
         say "  Atom CMS:           $ATOM_CMS (up to date)"
     fi

@@ -676,7 +676,7 @@ It makes a backup first. If a step fails, the hotel goes back to the PHP website
 - Both services start by themselves when the server starts. Your setup guide shows the command that starts everything by hand, for example `sudo systemctl start mariadb nginx php8.5-fpm plusemu redis-server atom-rust atom-nuxt`.
 - Atom CMS in headless mode: it builds only the housekeeping, not the website themes. Its scheduler keeps running, so atom-rust runs no scheduler of its own.
 - nginx keeps every hotel route (client, hotel files, camera, avatars, AIR, the game connection, the emulator's `/api/` paths). After them: Atom CMS static files and `/housekeeping` and Livewire go to PHP, `/api/` and `/install` go to atom-rust, `/_nuxt/` comes from disk with a cache of one year, and every other page comes from Atom Nuxt.
-- `plusemu-update` also installs new atom-rust and Atom Nuxt releases, keeps atom-rust's `.env` and sessions, and runs its database migrations. New Atom CMS releases come too, for the housekeeping.
+- `plusemu-update` also installs new atom-rust and Atom Nuxt releases, keeps atom-rust's `.env` and sessions, and runs its database migrations. New Atom CMS releases for the housekeeping come only with `--update-cms`.
 - The health check also checks both services and Redis, and the scheduled backup also saves atom-rust's `.env`.
 - Your own copy of the source code of both, at the installed releases, in `/var/www/hotel/source/atom-rust` and `/var/www/hotel/source/atom-nuxt`. It belongs to the account that ran `sudo`. See [Change the Rust website](#change-the-rust-website).
 
@@ -724,7 +724,7 @@ Then build and copy again as above. The installer downloads the source code only
 
 ## One-command updates
 
-Hotels set up with this installer update the emulator, the client, the hotel files and the Atom CMS website in place, on Linux and on Windows.
+Hotels set up with this installer update the emulator, the client and the hotel files in place, on Linux and on Windows. Atom CMS updates only when you ask for it with `--update-cms` (Windows: `-UpdateCms`), because many owners change its files.
 
 **Linux, first time only:**
 ```bash
@@ -746,13 +746,21 @@ sudo plusemu-update
 plusemu-update
 ```
 
+**Update Atom CMS too:**
+```bash
+sudo plusemu-update --update-cms
+```
+```powershell
+plusemu-update -UpdateCms
+```
+
 **What it does**
 - Downloads and checks the new releases before touching anything.
 - Backs up the database, emulator, client and hotel files to `/var/backups/plusemu/` or `C:\ProgramData\PlusEMU\backups\` (newest 3 kept). When Atom CMS changes, the backup holds the website folder too, without `node_modules`.
 - Installs the new versions and runs the database migrations.
 - Installs the newest hotel files pack (furniture, clothing, effects, badges, texts, icons, sounds, about 550 MB) whenever it changed, so the hotel never misses stock content. Files you added to `hotel-files` stay. The emulator's clothing data (`Config/figuredata.xml`) is replaced by the release's one that matches the pack.
 - Keeps your `Config/` and `configuration/` files and anything you added. New settings are added, your own values stay.
-- Updates Atom CMS to its newest release. A hotel installed without a saved Atom CMS version gets it too. The installer builds the new version next to the running website, so the website stays online until the new version is ready. Then it runs the Atom CMS database migrations and puts the new version in place. It keeps your `.env`, `storage` (uploads and logs) and generated logos. It never runs the Atom CMS setup again, so your settings, news and accounts stay. On a [Rust hotel](#rust-website) it builds the housekeeping only. A hotel whose emulator has no `user_currencies` table keeps its Atom CMS version.
+- With `--update-cms` (Windows: `-UpdateCms`), updates Atom CMS to its newest release. Without it, the update only says when a new Atom CMS release is out. A hotel installed without a saved Atom CMS version gets it too. The installer builds the new version next to the running website, so the website stays online until the new version is ready. Then it runs the Atom CMS database migrations and puts the new version in place. It keeps your `.env`, `storage` (uploads and logs) and generated logos. It never runs the Atom CMS setup again, so your settings, news and accounts stay. On a [Rust hotel](#rust-website) it builds the housekeeping only. A hotel whose emulator has no `user_currencies` table keeps its Atom CMS version.
 - Replaces your changes to Atom CMS's own files (for example an edited theme file) with the files of the new release. The check and the update say how many files you changed, and the update backup keeps them.
 - Keeps your [plugins and themes](#plugins-and-themes) as they are: `emulator/plugins`, `client/plugins` and your own folders in `client/themes`. A release never brings files into the plugin folders.
 - Asks which [client looks](#client-themes) players can pick, with your last choice already set, and installs the new version of each picked theme. New themes start on.
