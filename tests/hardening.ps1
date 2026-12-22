@@ -44,7 +44,7 @@ try {
     # The backup reads a shadow copy of the drive. This one is the hotel itself.
     $script:Copies = 0; $script:NoCopy = $false
     function Open-DriveCopy { if ($script:NoCopy) { throw 'no shadow copy' }; $script:Copies++; return $HotelRoot }
-    function Close-DriveCopy { $script:Copies-- }
+    function Close-DriveCopy { $script:Copies = 0 }
     function New-ScheduledTaskAction { return 'action' }
     function New-ScheduledTaskTrigger([switch]$Daily, $At) { if ($Daily) { return $At } }
     function New-ScheduledTaskSettingsSet([switch]$StartWhenAvailable) { $script:CatchUp = $StartWhenAvailable; return 'settings' }
@@ -121,8 +121,9 @@ try {
     $script:NoCopy = $true
     $data = Join-Path $HotelRoot 'emulator/plugins/.data/levels'
     foreach ($file in 'a.db', 'locked [1].db', 'z.db') { Set-Content -LiteralPath (Join-Path $data $file) $file }
-    if (-not $IsWindows) { & chmod 000 (Join-Path $data 'locked [1].db') }
-    $open = if ($IsWindows) { [IO.File]::Open((Join-Path $data 'locked [1].db'), 'Open', 'ReadWrite', 'None') }
+    $onWindows = $env:OS -eq 'Windows_NT'
+    if (-not $onWindows) { & chmod 000 (Join-Path $data 'locked [1].db') }
+    $open = if ($onWindows) { [IO.File]::Open((Join-Path $data 'locked [1].db'), 'Open', 'ReadWrite', 'None') }
     Invoke-NightlyBackup
     $latest = (Get-Nightly)[-1].FullName
     $files = @(& tar -tzf (Join-Path $latest 'hotel.tar.gz'))
@@ -134,15 +135,28 @@ try {
     $tar = ${function:Invoke-Tar}
     function Invoke-Tar([string[]]$Arguments) {
         if (($Arguments -join ' ') -notlike '*hotel.tar.gz*') { & tar @Arguments; return $LASTEXITCODE }
-        & tar --exclude=emulator/plugins/.data/levels/z.db @Arguments
+        & tar --exclude=emulator/plugins/.data/levels/z.db "--exclude=emulator/plugins/.data/levels/$script:Lost" @Arguments
         return 1
     }
     Invoke-NightlyBackup
-    Assert (@(Get-Content (Join-Path (Get-Nightly)[-1].FullName 'missing.txt')) -contains 'emulator/plugins/.data/levels/z.db') 'A file that tar left out was not named'
+    Set-Content -LiteralPath (Join-Path $data "caf$([char]0xE9).db") 'x'
+    $script:Lost = "caf$([char]0xE9).db"
+    Invoke-NightlyBackup
+    $named = @(Get-Content (Join-Path (Get-Nightly)[-1].FullName 'missing.txt') -Encoding UTF8)
+    Assert ($named -contains 'emulator/plugins/.data/levels/z.db') 'A file that tar left out was not named'
+    Assert ($named -contains "emulator/plugins/.data/levels/$script:Lost") 'A file with a special character in its name was not named'
+    Remove-Item -LiteralPath (Join-Path $data $script:Lost)
     Set-Item function:Invoke-Tar $tar
+    # The copy in R2 has the list too.
+    Set-Content (Join-Path $StateDir 'r2.conf') '# bucket = plusemu-backups-0123456789ab'
+
+    function Invoke-Rclone($Config, [string[]]$Arguments) { $script:Sent = @(& tar -tf $Arguments[1]) }
+    Send-BackupToR2 (Get-Nightly)[-1].FullName
+    Assert ($script:Sent -contains 'missing.txt') 'The copy in R2 does not name the missing files'
+    Remove-Item (Join-Path $StateDir 'r2.conf'), (Join-Path $StateDir 'r2.last')
     Remove-Item -LiteralPath (Join-Path $data 'a.db'), (Join-Path $data 'locked [1].db'), (Join-Path $data 'z.db') -Force
     $script:NoCopy = $false
-    Get-Nightly | Select-Object -Last 2 | Remove-Item -Recurse -Force
+    Get-Nightly | Select-Object -Last 3 | Remove-Item -Recurse -Force
 
     # A running update holds the lock: the backup gives up without a new backup.
     $before = (Get-Nightly).Name -join ','

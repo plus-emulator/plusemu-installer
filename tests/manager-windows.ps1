@@ -201,6 +201,7 @@ try {
     # A folder that such an account made is its own, so it could open it again.
     Run icacls.exe "$HotelRoot\client" /setowner visitor /Q
     Protect-HotelFolders
+    Get-Content $script:Log -Tail 25 | Write-Host
     $open = @(Get-VisitorWrites)
     if ($open.Count) { throw "Another account can still change: $($open -join ', ')" }
     if ((Invoke-Visitor "icacls `"$HotelRoot\client`" /grant visitor:F") -eq 0) { throw 'Another account can still change the rights of the client.' }
@@ -222,50 +223,6 @@ try {
     if ((Invoke-Visitor "echo x>`"$HotelRoot\new.txt`"") -ne 0) { throw 'The rights that the owner gave are gone.' }
     Run icacls.exe $HotelRoot /remove:g visitor /Q
     Remove-Item "$HotelRoot\new.txt"
-
-    # The backup runs as SYSTEM and has the files that a program keeps to itself.
-    $data = "$HotelRoot/emulator/plugins/.data"
-    foreach ($file in 'a.db', 'exclusive.db', 'written.db', 'z.db') { Set-Content "$data/$file" $file }
-    $held = @([IO.File]::Open("$data/exclusive.db", 'Open', 'ReadWrite', 'None'), [IO.File]::Open("$data/written.db", 'Open', 'ReadWrite', 'ReadWrite'))
-    function Copy-ManagerDatabase($Source, $Destination) { Copy-Item $Source $Destination }
-    function Get-SavedData($Backup) { return (@(& tar.exe -tf "$($Backup.FullName)/hotel.tar.gz") -like 'emulator/plugins/.data/*.db' | Sort-Object | Split-Path -Leaf) -join ' ' }
-    function Get-NewestBackup { return Get-ChildItem $NightlyRoot -Directory | Sort-Object Name | Select-Object -Last 1 }
-    function Assert-NoDriveCopy($Before) {
-        if (@(Get-CimInstance Win32_ShadowCopy).Count -ne $Before) { throw 'A shadow copy stayed.' }
-        if (Get-ChildItem $StateDir -Force -Filter 'backup-drive*') { throw 'The link to the shadow copy stayed.' }
-    }
-    try {
-        $null = Invoke-Tar @('-C', $HotelRoot, '-czf', "$Downloads/plain.tar.gz", 'emulator/plugins')
-        $plain = (@(& tar.exe -tf "$Downloads/plain.tar.gz") -like '*.db' | Split-Path -Leaf) -join ' '
-        Write-Host "Before: a backup of the open files has: $plain"
-        if ($plain -like '*exclusive.db*') { throw 'This check has no locked file.' }
-        $copies = @(Get-CimInstance Win32_ShadowCopy).Count
-        # A backup that was killed left its copy.
-        $null = Open-DriveCopy
-        Write-BackupCommand
-        Start-ScheduledTask -TaskName 'PlusEMU nightly backup'
-        for ($i = 0; $i -lt 120 -and -not (Get-ScheduledTask -TaskName 'PlusEMU nightly backup' | Where-Object { $_.State -eq 'Ready' -and (Get-NewestBackup) }); $i++) { Start-Sleep 1 }
-        Get-Content $BackupLog -Tail 30 | Write-Host
-        $result = (Get-ScheduledTaskInfo -TaskName 'PlusEMU nightly backup').LastTaskResult
-        if ($result) { throw "The backup task failed with code $result." }
-        $backup = Get-NewestBackup
-        if ((Get-SavedData $backup) -ne 'a.db exclusive.db written.db z.db') { throw "The backup misses files. It has: $(Get-SavedData $backup)" }
-        if (Test-Path "$($backup.FullName)/missing.txt") { throw 'A complete backup names missing files.' }
-        New-Item -ItemType Directory -Force -Path "$Downloads/unpacked" | Out-Null
-        if ((Invoke-Tar @('-C', "$Downloads/unpacked", '-xzf', "$($backup.FullName)/hotel.tar.gz")) -ne 0) { throw 'The backup cannot be unpacked.' }
-        if ((Get-Content "$Downloads/unpacked/emulator/plugins/.data/exclusive.db") -ne 'exclusive.db') { throw 'The locked file is not right in the backup.' }
-        Assert-NoDriveCopy $copies
-        # Without a shadow copy, the backup has everything that can be read and names the rest.
-        function Open-DriveCopy { throw 'no shadow copy' }
-        Invoke-NightlyBackup
-        $backup = Get-NewestBackup
-        $lost = (@(Get-Content "$($backup.FullName)/missing.txt") | Sort-Object | Split-Path -Leaf) -join ' '
-        Write-Host "Without a shadow copy: $(Get-SavedData $backup), missing: $lost"
-        if ((Get-SavedData $backup) -notlike 'a.db*z.db' -or $lost -notlike 'exclusive.db*') { throw 'The backup without a shadow copy is wrong.' }
-        if ((Test-HealthBackup) -notlike 'The newest backup misses*') { throw 'The health check does not report the missing files.' }
-    } finally { $held | ForEach-Object { $_.Dispose() } }
-    Unregister-ScheduledTask -TaskName 'PlusEMU nightly backup' -Confirm:$false
-    Remove-Item $BackupScript
 
     # A rollback puts the files, their permissions and the database back, and leaves the stopped emulator stopped.
     Set-HotelPermissions

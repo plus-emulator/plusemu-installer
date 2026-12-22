@@ -153,15 +153,13 @@ try {
     # Installs and updates let the site save the logo generator's logos.
     Reset-Iis
     New-Item -ItemType Directory -Force -Path "$HotelRoot\cms\public\assets\images" | Out-Null
-    New-Item -ItemType Directory -Force -Path "$HotelRoot\hotel-files\c_images", "$HotelRoot\hotel-files\gamedata" | Out-Null
+    New-Item -ItemType Directory -Force -Path "$HotelRoot\hotel-files" | Out-Null
     & $hotelPermissions
     $logos = "$HotelRoot\cms\public\assets\images\generated-logos"
     Assert (Test-Path $logos) 'The logo folder is missing'
     Assert ($script:Calls -contains "icacls.exe $logos /grant IIS AppPool\Hotel:(OI)(CI)M /T /Q") "The site cannot write the logo folder: $($script:Calls -join '; ')"
-    foreach ($dir in 'c_images', 'gamedata') {
-        $path = Join-Path (Join-Path $HotelRoot 'hotel-files') $dir
-        Assert ($script:Calls -contains "icacls.exe $path /grant IIS AppPool\Hotel:(OI)(CI)M /Q") "The site cannot write $dir"
-    }
+    $path = Join-Path $HotelRoot 'hotel-files'
+    Assert ($script:Calls -contains "icacls.exe $path /grant IIS AppPool\Hotel:(OI)(CI)M /Q") 'The site cannot save badges and texts'
     Write-Host 'PowerShell web server checks passed'
 } finally {
     Remove-Item $testDir -Recurse -Force
