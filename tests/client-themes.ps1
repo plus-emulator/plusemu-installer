@@ -56,7 +56,7 @@ function Set-Service { }
 function Wait-Emulator { return $true }
 function Get-Service($Name) { if ($Name -eq 'PlusEMU') { $emulatorService } }
 function tar.exe { & tar @args }
-foreach ($name in 'Import-Module', 'Get-Website', 'Get-WebAppPoolState', 'Get-ScheduledTask', 'Get-WebsiteCommands') { Set-Item "function:$name" { } }
+foreach ($name in 'Import-Module', 'Get-Website', 'Get-WebAppPoolState', 'Get-ScheduledTask', 'Get-WebsiteCommands', 'Test-SchedulerRuns') { Set-Item "function:$name" { } }
 function Set-HotelPermissions { }
 function Update-CameraService { }
 function Use-CurrentHabbicons($Client) { }

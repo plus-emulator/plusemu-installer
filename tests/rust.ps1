@@ -93,6 +93,7 @@ try {
     function Stop-WebAppPool { $script:PoolState = 'Stopped' }
     function Start-WebAppPool { $script:PoolState = 'Started' }
     function Get-WebsiteCommands { return @() }
+    function Test-SchedulerRuns { return $false }
     # Everything that writes to the hotel database stops before the backup and starts after $After.
     function Assert-Paused($After) {
         $order = "Wrong order: $($script:Calls -join '; ')"
@@ -273,7 +274,8 @@ try {
         Assert-Throws { Invoke-Update -Yes -Rust } 'killed'
         Set-Item "function:$name" $code
         Set-Item function:Complete-Update $completeCode
-        Invoke-Update -Yes *> $null
+        Assert-Throws { Invoke-Update -Yes } 'plusemu-update -Rollback'
+        Invoke-Update -Yes -Rollback *> $null
         Assert ((Get-Content $StateFile -Raw | ConvertFrom-Json).Backend -eq 'php') "A kill in $name left the Rust website in the settings"
         Assert (-not (Test-Path (Join-Path $HotelRoot 'atom-rust'))) "A kill in $name left the Rust website"
         Assert (-not (Test-Path (Join-Path $StateDir 'update-record.json'))) 'The next run did not undo the switch'
@@ -433,6 +435,15 @@ try {
         foreach ($name in 'AtomRust', 'AtomNuxt') { Assert (($script:Services[$name].Status -eq 'Stopped') -eq ($name -eq $case[0])) "$name did not keep its state when $($case[0]) was stopped" }
         Assert (-not ($script:Calls -match '^(Start|Stop)-Service AtomRust|emulator|website$')) "The update touched more than Atom Nuxt: $($script:Calls -join '; ')"
     }
+    # Its backup has only Atom Nuxt, so a rollback changes and stops nothing else. A copy that the owner made stays.
+    $owned = New-Item -ItemType Directory (Join-Path $HotelRoot 'atom-nuxt.old')
+    $script:Calls.Clear()
+    Invoke-Update -Yes -Rollback *> $null
+    Assert ((Get-NuxtVersion) -eq 'nuxt v0.4.0' -and (Get-Content $VersionsFile -Raw | ConvertFrom-Json).AtomNuxt -eq 'v0.4.0') 'The rollback did not bring Atom Nuxt back'
+    Assert (-not ($script:Calls -match 'Service AtomRust|emulator|website$|dump|restore database')) "The rollback touched more than Atom Nuxt: $($script:Calls -join '; ')"
+    Invoke-Update -Yes *> $null
+    Assert ((Get-NuxtVersion) -eq 'nuxt v0.5.0' -and (Test-Path $owned.FullName)) 'The update removed a folder of the owner'
+    Remove-Item $owned.FullName -Recurse
     # When the new Atom Nuxt does not start, only that folder goes back.
     Start-Service AtomRust, AtomNuxt
     New-Releases 'v0.6.0'

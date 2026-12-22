@@ -670,7 +670,8 @@ killed_switch() { # killed_switch <function>: the switch is killed when it gets 
 cp "$STATE_FILE" "$TEST_DIR/php-state"
 for moment in save_state save_versions; do
     killed_switch "$moment"
-    run_update --yes
+    if (run_update --yes); then exit 1; fi
+    run_update --yes --rollback
     [ "$(state BACKEND)" != rust ]
     diff -r -x generated-logos -x hotel-files "$TEST_DIR/php-hotel" "$HOTEL_ROOT"
     same_site "$TEST_DIR/php-site"
@@ -823,6 +824,14 @@ run_update --yes
 [ "$(nuxt_version)" = 'nuxt v4.0.0 dusk' ]
 [ "$(stopped_services)" = atom-rust ]
 expect_no_call 'systemctl .*(atom-rust|plusemu)$'
+# Its backup has only Atom Nuxt, so a rollback changes and stops nothing else.
+: > "$CALLS"
+run_update --rollback --yes
+[ "$(nuxt_version)" = 'nuxt v3.0.0 dusk' ] && grep -qx "ATOM_NUXT='v3.0.0'" "$VERSIONS_FILE"
+[ "$(stopped_services)" = atom-rust ]
+expect_no_call 'systemctl .*(atom-rust|plusemu)$|DROP DATABASE|^dump'
+run_update --yes
+[ "$(nuxt_version)" = 'nuxt v4.0.0 dusk' ]
 rm "$TEST_DIR/stopped/atom-rust"
 # When the new Atom Nuxt does not start, only that folder goes back.
 make_nuxt_release v5.0.0

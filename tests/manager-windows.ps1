@@ -189,6 +189,7 @@ try {
     $permissions = @(Get-Permissions)
     Write-Host ($permissions -join "`n")
     if (@($permissions -like 'client/assets/app.js: *IIS_IUSRS*').Count -ne 1 -or $permissions -match '^(emulator/Config|cms/\.env).*\\(Users|Authenticated Users) ') { throw 'The hotel has wrong permissions before the rollback.' }
+    Set-Content (Join-Path (New-Item -ItemType Directory "$HotelRoot/.previous").FullName 'file') 'mine'
     New-Record
     $snapshot = New-Snapshot $false
     Remove-Item (Get-RecordFile)
@@ -200,7 +201,8 @@ try {
     if ("$(Sql "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'plus' AND table_name = 'after_backup'")".Trim() -ne '0') { throw 'The rollback did not restore the database.' }
     $restored = @(Get-Permissions)
     if (Compare-Object $permissions $restored) { throw "The rollback changed permissions: $($restored -join '; ')" }
-    foreach ($left in '.restore', '.previous') { if (Test-Path "$HotelRoot/$left") { throw "The rollback left $left" } }
+    if ((Get-Content "$HotelRoot/.previous/file") -ne 'mine') { throw 'The rollback removed a folder of the owner.' }
+    if (Get-ChildItem $HotelRoot -Force -Filter '.update-*') { throw 'The rollback left its work folder.' }
     # A restore closes the settings of the website before they go to their place.
     $unpacked = Join-Path $HotelRoot '.restore'
     New-Item -ItemType Directory -Path "$unpacked\cms" | Out-Null
@@ -210,6 +212,48 @@ try {
     if (($readers -join ', ') -ne 'BUILTIN\Administrators, NT AUTHORITY\SYSTEM') { throw "These accounts can use restored website settings: $($readers -join ', ')" }
     Remove-Item $unpacked -Recurse
     if ((Get-Service PlusEMU).Status -ne 'Stopped') { throw 'The rollback started an emulator that was stopped.' }
+    Assert-HotelState $running
+
+    # The backup of a client update has only the client, so a file that a plugin keeps to itself does not matter, and the database stays.
+    New-Item -ItemType Directory -Force -Path "$HotelRoot/emulator/plugins" | Out-Null
+    Set-Content "$HotelRoot/emulator/plugins/data.db" 'data'
+    $lock = [IO.File]::Open("$HotelRoot/emulator/plugins/data.db", 'Open', 'ReadWrite', 'None')
+    try {
+        New-Record
+        $snapshot = New-Snapshot $false $false @('client', 'client-themes')
+        Remove-Item (Get-RecordFile)
+        if (((Get-ChildItem $snapshot | Sort-Object Name).Name -join ' ') -ne 'files.tar.gz parts.txt SHA256SUMS versions.json') { throw "Wrong backup of a client update: $((Get-ChildItem $snapshot).Name)" }
+        Set-Content "$HotelRoot/client/index.html" 'changed'
+        Sql 'CREATE TABLE plus.after_backup (id INT);'
+        Invoke-Rollback
+    } finally { $lock.Dispose() }
+    if ($script:RollbackError) { throw "The rollback of the client failed: $script:RollbackError" }
+    if ((Get-Content "$HotelRoot/client/index.html") -ne 'client') { throw 'The rollback did not restore the client.' }
+    if ("$(Sql "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'plus' AND table_name = 'after_backup'")".Trim() -ne '1') { throw 'The rollback of the client changed the database.' }
+    if (Compare-Object $permissions @(Get-Permissions)) { throw "The rollback of the client changed permissions: $(@(Get-Permissions) -join '; ')" }
+    Assert-HotelState $running
+
+    # The scheduled task of the website counts while it runs, also when it was disabled in the meantime.
+    $name = 'Atom CMS scheduler'
+    if (Test-SchedulerRuns) { throw 'A scheduled task that waits counts as a task that runs.' }
+    Set-ScheduledTask -TaskName $name -Action (New-ScheduledTaskAction -Execute "$env:windir\System32\ping.exe" -Argument '-n 120 127.0.0.1') | Out-Null
+    Start-ScheduledTask -TaskName $name
+    for ($i = 0; $i -lt 20 -and -not (Test-SchedulerRuns); $i++) { Start-Sleep 1 }
+    if (-not (Test-SchedulerRuns)) { throw 'The running scheduled task was not seen.' }
+    Disable-ScheduledTask -TaskName $name | Out-Null
+    if (-not (Test-SchedulerRuns)) { throw 'The running scheduled task was not seen after it was disabled.' }
+    Stop-ScheduledTask -TaskName $name
+    for ($i = 0; $i -lt 20 -and (Test-SchedulerRuns); $i++) { Start-Sleep 1 }
+    if (Test-SchedulerRuns) { throw 'A scheduled task that ended counts as a task that runs.' }
+    Enable-ScheduledTask -TaskName $name | Out-Null
+    # Only commands with the full path of this website count.
+    $php = "$Downloads\php.exe"
+    Copy-Item "$env:windir\System32\cmd.exe" $php
+    $commands = @(foreach ($site in "$HotelRoot\cms", 'C:\Shop') { Start-Process $php "/c ping -n 60 127.0.0.1 >nul & rem $site\artisan queue:work" -PassThru -WindowStyle Hidden })
+    try {
+        $found = @(Get-WebsiteCommands | ForEach-Object { $_.ProcessId })
+        if (($found -join ' ') -ne "$($commands[0].Id)") { throw "Wrong commands of this website: $($found -join ' '), not $($commands[0].Id)" }
+    } finally { $commands | Stop-Process -Force }
     Assert-HotelState $running
 } catch {
     Get-Service PlusManager, PlusManagerSystem -ErrorAction SilentlyContinue

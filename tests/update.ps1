@@ -108,6 +108,7 @@ function Disable-ScheduledTask { $script:Stopped['scheduler'] = $true }
 function Enable-ScheduledTask { $script:Stopped.Remove('scheduler') }
 $script:WebsiteCommands = @()
 function Get-WebsiteCommands { return $script:WebsiteCommands }
+function Test-SchedulerRuns { return $false }
 # The update is killed at this moment: nothing of it runs after that, also no cleanup.
 $script:KillAt = ''
 function Stop-AtMoment($Moment) {
@@ -154,6 +155,7 @@ function Move-Folder($From, $To) {
     }
     Move-Item -LiteralPath $From $To
     if ($From -eq (Join-Path $HotelRoot 'emulator')) { Stop-AtMoment 'move' }
+    if ($To -eq (Join-Path $HotelRoot 'emulator')) { Stop-AtMoment 'files' }
 }
 function Invoke-DatabaseDump($File) {
     Stop-AtMoment 'pause'
@@ -181,7 +183,7 @@ $script:BrokenTar = ''
 $script:LockedFile = ''
 function Invoke-Tar([string[]]$Arguments) {
     $ErrorActionPreference = 'Continue'   # native stderr is not an error by itself
-    if ($script:LockedFile -and $Arguments -cmatch '^-c' -and $Arguments -notcontains './artisan' -and $Arguments -notcontains "--exclude=$($script:LockedFile.Substring($HotelRoot.Length + 1))" -and $env:OS -ne 'Windows_NT') {
+    if ($script:LockedFile -and $Arguments -cmatch '^-c' -and $Arguments -notcontains './artisan' -and ($Arguments | Where-Object { $script:LockedFile.StartsWith((Join-Path $HotelRoot "$_/")) }) -and $env:OS -ne 'Windows_NT') {
         & tar "--exclude=$(Split-Path $script:LockedFile -Leaf)" @Arguments 2>&1 | Out-Null
         return 1
     }
@@ -873,6 +875,14 @@ try {
     Invoke-Git -C $cms fetch -q --unshallow origin
     Invoke-TestUpdate -Check
     Assert ($Terminal.Contains('You made 2 commit(s) of your own in Atom CMS')) "Downloaded history counted as commits of the owner: $Terminal"
+    # Without the commit that was installed, a tag hides them.
+    $savedVersions = Get-Content $VersionsFile -Raw
+    Set-Content $VersionsFile ($savedVersions -replace '"AtomCmsCommit": *"[^"]*"', '"AtomCmsCommit": ""')
+    Invoke-Git -C $cms tag my-theme
+    Invoke-TestUpdate -Check
+    Assert ($Terminal.Contains('cannot tell whether you made commits')) "The installer guessed the number of commits: $Terminal"
+    Set-Content $VersionsFile $savedVersions -NoNewline
+    Invoke-Git -C $cms tag -d my-theme
     Invoke-Git -C $cms reset -q --hard $installedCommit
 
     # When GitHub does not answer, a normal update goes on without Atom CMS. With -UpdateCms it stops before any change.
@@ -939,12 +949,10 @@ try {
     foreach ($file in '.env', 'storage/app/public/photo.png', 'public/assets/images/generated-logos/logo.gif') { Assert (Test-Path (Join-Path $cms $file)) "The live website lost $file" }
     # The hotel is half restored, so nothing starts until the next run can finish the restore.
     Assert ($script:Stopped.Count -eq 5 -and $script:Manual.Count -eq 2) "A half restored hotel was started: $(@($script:Stopped.Keys) -join ', ') are stopped"
-    Assert ($Terminal.Contains($BackupRoot) -and $Terminal.Contains('try the restore again with: plusemu-update')) "The failed restore did not say what to do: $Terminal"
+    Assert ($Terminal.Contains($BackupRoot) -and $Terminal.Contains('try the restore again with: plusemu-update -Rollback')) "The failed restore did not say what to do: $Terminal"
     $script:LockedMoves = @{}
     . ([scriptblock]::Create(($ast.FindAll({ $args[0] -is [Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -eq 'Set-CmsStorageLink' }, $false)[0]).Extent.Text))
-    $script:LatestAtom = 'offline'; $script:CmsRequested = $false
-    Invoke-TestUpdate -Yes
-    $script:LatestAtom = 'v1.1.0'; $script:CmsRequested = $true
+    Invoke-TestUpdate -Yes -Rollback
     Assert ((Get-WebsiteTree) -ceq $beforeAtom) 'The next run did not finish the restore'
     Assert-HotelRuns
     Remove-Item $HotelRoot -Recurse -Force
@@ -992,15 +1000,8 @@ try {
     }
     Assert ((Get-WebsiteTree) -ceq $beforeAtom) 'A locked upload changed the hotel'
     Assert-HotelRuns
-    # The backup of a program that keeps running may lack the open log of its service, and nothing else.
+    # A backup lacks no file that another program keeps to itself.
     $archive = Join-Path $testDir 'running.tar.gz'
-    $script:Record = @{ Paused = $false }
-    $data = Join-Path $emulator 'plugins/state.db'
-    Set-Content $data 'data'
-    # A plugin keeps its database open for others to read.
-    $open = [IO.File]::Open($data, 'Open', 'ReadWrite', 'ReadWrite')
-    try { Use-LockedFile 'emulator/service/shawl_for_PlusEMU_rCURRENT.log' { New-Archive $archive @('emulator') @('emulator/Plus Emulator.exe', 'emulator/Config/config.json', 'emulator/plugins/state.db') } }
-    finally { $open.Dispose(); Remove-Item $data }
     Set-Content -LiteralPath (Join-Path $emulator "plugins/$($letters)2.db") 'data'
     foreach ($name in "plugins/$letters.db", 'plugins/logs/data.log', 'plugins/cafe.dll') {
         Use-LockedFile "emulator/$name" {
@@ -1009,9 +1010,7 @@ try {
             Assert ($refused -like '*backup*Nothing was changed*') "A backup without $name was accepted: $refused"
         }
     }
-    $script:Record = $null
     Remove-Item -LiteralPath (Join-Path $emulator "plugins/$($letters)2.db"), (Join-Path $emulator 'plugins/logs') -Recurse
-    Remove-Item (Join-Path $emulator 'service') -Recurse
 
     # The update installs the built release; the owner's settings, uploads and logos stay, and nothing is set up again.
     $Calls.Clear()
@@ -1110,13 +1109,13 @@ try {
     Assert ((Get-WebsiteTree) -ceq $afterAtom) 'A rollback with a locked client changed the hotel'
     Assert-HotelRuns
     # When a restored folder cannot leave again, the hotel is mixed. Then nothing starts until the backup from just before the rollback is back.
-    $restored = Join-Path $HotelRoot '.restore'
+    $restored = Join-Path $HotelRoot '.update-*restore?'
     $beforeMixed = Get-WebsiteTree
-    $script:LockedMoves = @{ (Join-Path $restored 'client') = 999; $emulator = 0 }
+    $script:LockedMoves = @{ "$($restored)client" = 999; $emulator = 0 }
     $moveCode = (Get-Item function:Move-Folder).ScriptBlock
     function Move-Folder($From, $To) {
         & $moveCode $From $To
-        if ($From -eq (Join-Path $restored 'emulator')) { $script:LockedMoves[$emulator] = 999 }
+        if ($From -like "$($restored)emulator") { $script:LockedMoves[$emulator] = 999 }
     }
     Assert (Test-UpdateFails -Yes -Rollback) 'A rollback that failed halfway was reported as success'
     Assert ($script:Stopped.Count -eq 5 -and $Terminal.Contains('try the restore again with: plusemu-update')) "A mixed hotel was started: $Terminal"
@@ -1381,14 +1380,36 @@ try {
     Assert-UpdatedHotel 'The run after a killed update'
     Assert-HotelRuns
 
-    # Killed in the migration.
+    # The update did not reach the database, so a plain run puts the files back by itself and leaves the database alone.
     Reset-Hotel
-    Stop-UpdateAt 'migration'
+    Stop-UpdateAt 'move'
+    Start-Service 'PlusManager'
+    Invoke-Players
     Use-OldReleases
     Invoke-TestUpdate -Yes
-    Assert ($Calls -contains 'restore database' -and $Terminal -match 'restored to the version it had before') "A killed migration was not undone: $Terminal"
-    Assert-SameHotel 'A kill in the migration'
+    Assert ((Get-Restores) -eq 0 -and $Terminal -match 'restored to the version it had before') "A kill after a move was not undone: $Terminal"
+    Assert-SameHotel 'A plain run after a kill at a move'
     Assert-HotelRuns
+
+    # Killed in the migration. Someone can have started the hotel by hand and stopped it again, so only the owner takes the database back.
+    foreach ($case in 'stopped', 'runs') {
+        Reset-Hotel
+        Stop-UpdateAt 'migration'
+        Start-EmulatorService
+        Invoke-Players
+        if ($case -eq 'stopped') { Stop-EmulatorService }
+        $recordBefore = Get-Content $recordFile -Raw
+        $databaseBefore = $script:Database -join "`n"
+        $Calls.Clear()
+        Assert (Test-UpdateFails -Yes) 'A plain run took the database back'
+        Assert (-not $Calls.Count -and ($script:Database -join "`n") -ceq $databaseBefore -and (Get-Content $recordFile -Raw) -ceq $recordBefore) "A plain run changed the hotel: $($Calls -join '; ')"
+        Assert ($LastError.Contains('plusemu-update -Rollback') -and $Terminal -match 'what players did since 20[0-9-]+ [0-9:]+ UTC is lost') "The run did not say what to do: $LastError $Terminal"
+        Invoke-TestUpdate -Yes -Rollback
+        Assert ((Get-Restores) -eq 1 -and $Terminal -match 'restored to the version it had before') "A killed migration was not undone: $Terminal"
+        Assert-SameHotel 'A kill in the migration'
+        $script:Played = @()
+        Assert-HotelRuns
+    }
 
     # Players can come in from the moment that the new emulator starts, so nothing takes the database back by itself after that.
     foreach ($case in 'runs', 'reboot') {
@@ -1434,21 +1455,12 @@ try {
     Assert-SameHotel 'A new emulator that does not start'
     Assert-HotelRuns
 
-    # The owner starts the hotel by hand after a killed update. A restore would undo what players do from then on, so the owner decides.
-    Reset-Hotel
-    Stop-UpdateAt 'migration'
-    Start-EmulatorService
-    $Calls.Clear()
-    Assert (Test-UpdateFails -Yes) 'A restore undid the progress of players without a question'
-    Assert ($LastError.Contains('plusemu-update -Rollback') -and -not $Calls.Count) "Wrong error for a hotel started by hand: $LastError"
     # No means that nothing changes. Yes restores the backup once, after one question.
     $askCode = (Get-Item function:Ask).ScriptBlock
     function Ask($Question) { $script:Asked += $Question; return $script:Answer }
     foreach ($moment in 'migration', 'start') {
         Reset-Hotel
         Stop-UpdateAt $moment
-        Start-EmulatorService
-        Invoke-Players
         $recordBefore = Get-Content $recordFile -Raw
         $Calls.Clear()
         $script:Asked = @(); $script:Answer = 'n'
@@ -1464,25 +1476,74 @@ try {
     }
     Set-Item function:Ask $askCode
 
-    # A rollback that was killed is finished by another one. Without that option the hotel goes back to the version before the rollback.
-    foreach ($finish in $true, $false) {
-        Reset-Hotel
-        Invoke-TestUpdate -Yes
-        Stop-UpdateAt 'restore' -Rollback
-        $Calls.Clear()
-        Invoke-TestUpdate -Yes -Rollback:$finish
-        Assert ((Get-Restores) -eq 1) "A killed rollback restored $(Get-Restores) times"
-        if ($finish) { Assert-SameHotel 'A finished rollback' } else { Assert-UpdatedHotel 'An undone rollback' }
-        if ($finish) { $script:Played = @() }
-        Assert-HotelRuns
+    # A rollback that was killed is finished by another one. A plain run only does something when the database did not change yet.
+    foreach ($moment in 'files', 'restore') {
+        foreach ($finish in $true, $false) {
+            Reset-Hotel
+            Invoke-TestUpdate -Yes
+            Stop-UpdateAt $moment -Rollback
+            $Calls.Clear()
+            if ($moment -eq 'restore' -and -not $finish) {
+                Assert (Test-UpdateFails -Yes) 'A plain run finished a rollback'
+                Assert (-not $Calls.Count) "A plain run changed the hotel: $($Calls -join '; ')"
+                continue
+            }
+            Invoke-TestUpdate -Yes -Rollback:$finish
+            Assert ((Get-Restores) -eq [int]$finish) "A killed rollback restored $(Get-Restores) times"
+            if ($finish) { Assert-SameHotel 'A finished rollback'; $script:Played = @() } else { Assert-UpdatedHotel 'An undone rollback' }
+            Assert-HotelRuns
+        }
     }
+    # Players can be in an emulator that runs without an answer on its web port, so the rollback stays and is not undone.
+    Reset-Hotel
+    Invoke-TestUpdate -Yes
+    $script:BrokenEmulator = $oldReleases[0]
+    $Calls.Clear()
+    Invoke-TestUpdate -Yes -Rollback
+    Assert ((Get-Restores) -eq 1) "The rollback restored $(Get-Restores) times"
+    Assert-SameHotel 'A rollback without an answer'
+    Assert ($Terminal -match 'Not everything runs: PlusEMU' -and $Terminal.Contains($UpdateLog) -and -not $script:Stopped['PlusEMU']) "The rollback did not warn: $Terminal"
+    $script:BrokenEmulator = ''
+    Use-OldReleases
+    Invoke-TestUpdate -Yes
+    Assert-SameHotel 'The run after a rollback without an answer'
+    $script:Played = @()
+    Assert-HotelRuns
+
+    # The backup of a client update has only the client, so nothing reads the emulator, and a rollback keeps what players did.
+    Reset-Hotel
+    $script:LatestEmulator = $oldReleases[0]
+    Use-LockedFile 'emulator/plugins/locked.db' { Invoke-TestUpdate -Yes }
+    Assert ((Get-Text (Join-Path $client 'index.html')) -eq 'client v7.0.0') "A locked plugin stopped a client update: $Terminal"
+    $backup = (Get-Snapshots)[-1].FullName
+    Assert (((Get-ChildItem $backup | Sort-Object Name).Name -join ' ') -eq 'files.tar.gz parts.txt SHA256SUMS versions.json' -and (Get-Text (Join-Path $backup 'parts.txt')) -eq 'client client-themes') "Wrong backup of a client update: $((Get-ChildItem $backup).Name -join ' ')"
+    Invoke-Players
+    Set-Content $VersionsFile ((Get-Content $VersionsFile -Raw) -replace '"AssetsVersion": *"[^"]*"', '"AssetsVersion": "later"')
+    $Calls.Clear()
+    Invoke-TestUpdate -Yes -Rollback
+    Assert ($Terminal.Contains('only these folders go back: client client-themes')) "The rollback did not say what goes back: $Terminal"
+    Assert (-not ($Calls -match '^(stop|start|dump|restore database)')) "The rollback of a client stopped the hotel: $($Calls -join '; ')"
+    Assert ((Get-WebsiteTree) -ceq $beforeKill -and (Get-Versions).AssetsVersion -eq 'later' -and (Get-Versions).ClientVersion -eq $oldReleases[1]) 'The rollback did not restore only the client'
+    Assert-HotelRuns
+    Invoke-TestUpdate -Yes -Rollback
+    Assert ((Get-Text (Join-Path $client 'index.html')) -eq 'client v7.0.0') 'A second rollback did not undo the first one'
+    Assert-HotelRuns
+
+    # An update removes only the folder that it made itself.
+    Reset-Hotel
+    $owned = '.restore', '.previous', '.emulator-backups', '.update-mine'
+    foreach ($name in $owned) { Set-Content (Join-Path (New-Item -ItemType Directory (Join-Path $HotelRoot $name)).FullName 'file') 'mine' }
+    Invoke-TestUpdate -Yes
+    Invoke-TestUpdate -Yes -Rollback
+    $script:Migration = 'fail'
+    Assert (Test-UpdateFails -Yes) 'A failed migration was reported as success'
+    foreach ($name in $owned) { Assert ((Get-Text (Join-Path $HotelRoot "$name/file")) -eq 'mine') "The update removed $name" }
 
     # The restore needs only the record and the backup, not the versions file. Without a restore, damaged versions count as unknown.
     Reset-Hotel
     Stop-UpdateAt 'migration'
     Set-Content $VersionsFile '{"EmulatorVersion": "v6'
-    Use-OldReleases
-    Invoke-TestUpdate -Yes
+    Invoke-TestUpdate -Yes -Rollback
     Assert-SameHotel 'A kill with a damaged versions file'
     Assert-HotelRuns
     Set-Content $VersionsFile '{"EmulatorVersion": "v6'
@@ -1491,17 +1552,16 @@ try {
     Assert-UpdatedHotel 'An update with a damaged versions file'
     Assert-HotelRuns
 
-    # The database is back, but the record cannot say so. Then nothing starts, because the next run restores the backup again.
+    # The database is back, but the record cannot say so. Then nothing starts, because the next rollback restores the backup again.
     Reset-Hotel
     $script:Migration = 'fail'
     $saveCode = (Get-Item function:Save-Record).ScriptBlock
     function Save-Record { if ($script:Record.Step -eq 'starting') { throw 'The disk is full' }; & $saveCode }
     Assert (Test-UpdateFails -Yes) 'A failed update was reported as success'
     Set-Item function:Save-Record $saveCode
-    Assert ($script:Stopped.Count -eq 5 -and $Terminal.Contains('then run: plusemu-update')) "The hotel started without a saved record: $Terminal"
+    Assert ($script:Stopped.Count -eq 5 -and $Terminal.Contains('then run: plusemu-update -Rollback')) "The hotel started without a saved record: $Terminal"
     $script:Migration = 'ok'
-    Use-OldReleases
-    Invoke-TestUpdate -Yes
+    Invoke-TestUpdate -Yes -Rollback
     Assert-SameHotel 'A restore without a saved record'
     Assert-HotelRuns
 
@@ -1511,9 +1571,9 @@ try {
     Assert (Test-UpdateFails -Yes) 'A failed update was reported as success'
     $script:Migration = 'ok'; $script:ImportFails = $false
     Assert ($script:Stopped.Count -eq 5 -and $script:Manual.Count -eq 2) 'A hotel without its database was started'
-    Assert ($Terminal.Contains("Your backup is in $BackupRoot") -and $Terminal.Contains('try the restore again with: plusemu-update')) "The failed restore did not say what to do: $Terminal"
-    Use-OldReleases
-    Invoke-TestUpdate -Yes
+    Assert ($Terminal.Contains("Your backup is in $BackupRoot") -and $Terminal.Contains('try the restore again with: plusemu-update -Rollback')) "The failed restore did not say what to do: $Terminal"
+    Assert (Test-UpdateFails -Yes) 'A plain run restored the database'
+    Invoke-TestUpdate -Yes -Rollback
     Assert-SameHotel 'A second restore'
     Assert-HotelRuns
 
@@ -1580,7 +1640,7 @@ try {
     Reset-Hotel
     # A queue worker ends its job and restarts first, whatever keeps its queue. Players stay in the hotel until all work is done.
     function New-Command($Id, $Arguments) { return [pscustomobject]@{ ProcessId = $Id; CreationDate = [datetime]'2026-12-21'; CommandLine = "php.exe artisan $Arguments" } }
-    foreach ($work in 'schedule:run', 'queue:work beanstalkd', 'queue:work --force') {
+    foreach ($work in 'queue:work beanstalkd', 'queue:work --force') {
         $script:WebsiteCommands = @((New-Command 1 'queue:listen'), (New-Command 2 'schedule:work'), (New-Command 3 'queue:work redis'), (New-Command 4 $work))
         $Calls.Clear()
         Assert (Test-UpdateFails -Yes) "A backup was made during: $work"
@@ -1590,7 +1650,52 @@ try {
         Assert-SameHotel $work
         Assert-HotelRuns
     }
+    # The update waits for a task that already runs while the hotel and the website stay open. Players stay until it is done.
+    $sleepCode = (Get-Item function:Start-Sleep).ScriptBlock
+    function Start-Sleep($Seconds) { if ($Seconds -eq 5) { $script:Waited++; Assert (-not $script:Stopped.Count) 'The hotel closed while a task ran' } }
+    foreach ($case in 'command', 'scheduler') {
+        foreach ($length in 100, 1000) {
+            Reset-Hotel
+            $script:Waited = 0
+            function Get-WebsiteCommands { if ($case -eq 'command' -and $script:Waited -lt $length) { New-Command 5 'import:furni' } }
+            function Test-SchedulerRuns { return $case -eq 'scheduler' -and $script:Waited -lt $length }
+            $name = if ($case -eq 'command') { 'import:furni' } else { 'Atom CMS scheduler' }
+            if ($length -eq 100) {
+                Invoke-TestUpdate -Yes
+                Assert ($Terminal -match "still runs: .*$name") "The update did not say what it waits for: $Terminal"
+                Assert-UpdatedHotel "An update that waited for the $case"
+            } else {
+                Assert (Test-UpdateFails -Yes) 'The update waited for ever'
+                Assert ($LastError -like "*after 15 minutes: *$name*Nothing was changed*" -and -not ($Calls -match '^(dump|stop)')) "Wrong error for a long task: $LastError"
+                Assert-SameHotel 'A long task'
+            }
+            Assert-HotelRuns
+        }
+    }
+    # A task that starts just before the pause stops the update before the backup.
+    Reset-Hotel
+    function Get-WebsiteCommands { }
+    function Test-SchedulerRuns { return [bool]$script:Stopped['website'] }
+    Assert (Test-UpdateFails -Yes) 'A backup was made while a task ran'
+    Assert ($LastError -like '*Atom CMS scheduler*' -and $Calls -notcontains 'dump' -and $Calls -notcontains 'stop') "Wrong error for a late task: $LastError"
+    Assert-SameHotel 'A late task'
+    Assert-HotelRuns
+    Set-Item function:Start-Sleep $sleepCode
+    function Get-WebsiteCommands { return $script:WebsiteCommands }
+    function Test-SchedulerRuns { return $false }
+    # Another website can use the same PHP, so only commands with the full path of this one count.
+    & {
+        . ([scriptblock]::Create(($ast.FindAll({ $args[0] -is [Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -eq 'Get-WebsiteCommands' }, $false)[0]).Extent.Text))
+        $HotelRoot = 'C:\Hotel'
+        function Join-Path($Path, $ChildPath) { return "$Path\$ChildPath" }
+        $mine = 'php.exe C:\Hotel\cms\artisan queue:work', '"C:\PHP\php.exe" "c:/hotel/cms/artisan" schedule:run', 'php.exe C:\Hotel\cms\artisan'
+        $other = 'php.exe artisan queue:work', 'php.exe C:\Shop\artisan queue:work', 'php.exe D:\C:\Hotel\cms\artisan-old x', 'php.exe C:\Hotel\cms\artisan.old x'
+        function Get-CimInstance { foreach ($line in $mine + $other) { [pscustomobject]@{ CommandLine = $line; ExecutablePath = "$PhpDir\php.exe" } } }
+        $found = @(Get-WebsiteCommands | ForEach-Object { $_.CommandLine })
+        Assert (($found -join '; ') -ceq ($mine -join '; ')) "Wrong commands of this website: $($found -join '; ')"
+    }
     # A row that an earlier job left in the queue does not count.
+    Reset-Hotel
     $sqlCode = (Get-Item function:Sql).ScriptBlock
     function Sql([string]$Query, [string]$Database = '') { if ($Query -like '*reserved_at*') { return '1' }; & $sqlCode $Query $Database }
     $script:WebsiteCommands = @((New-Command 1 'queue:listen'), (New-Command 3 'queue:work redis'))
