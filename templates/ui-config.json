@@ -1022,14 +1022,14 @@
     "notification": {
         "notification.admin.transient": {
             "display": "POP_UP",
-            "image": "${image.library.url}/album1358/frank_wave_001.gif"
+            "image": "${image.library.url}album1358/frank_wave_001.gif"
         },
         "notification.builders_club.membership_expired": {
             "display": "POP_UP"
         },
         "notification.builders_club.membership_expires": {
             "display": "POP_UP",
-            "image": "${image.library.url}/notifications/builders_club_room_locked_small.png"
+            "image": "${image.library.url}notifications/builders_club_room_locked_small.png"
         },
         "notification.builders_club.membership_extended": {
             "delivery": "PERSISTENT",
@@ -1038,27 +1038,27 @@
         "notification.builders_club.membership_made": {
             "delivery": "PERSISTENT",
             "display": "POP_UP",
-            "image": "${image.library.url}/notifications/builders_club_membership_extended.png"
+            "image": "${image.library.url}notifications/builders_club_membership_extended.png"
         },
         "notification.builders_club.membership_renewed": {
             "delivery": "PERSISTENT",
             "display": "POP_UP",
-            "image": "${image.library.url}/notifications/builders_club_membership_extended.png"
+            "image": "${image.library.url}notifications/builders_club_membership_extended.png"
         },
         "notification.builders_club.room_locked": {
             "display": "BUBBLE",
-            "image": "${image.library.url}/notifications/builders_club_room_locked_small.png"
+            "image": "${image.library.url}notifications/builders_club_room_locked_small.png"
         },
         "notification.builders_club.room_unlocked": {
             "display": "BUBBLE"
         },
         "notification.builders_club.visit_denied_for_owner": {
             "display": "BUBBLE",
-            "image": "${image.library.url}/notifications/builders_club_room_locked_small.png"
+            "image": "${image.library.url}notifications/builders_club_room_locked_small.png"
         },
         "notification.builders_club.visit_denied_for_visitor": {
             "display": "POP_UP",
-            "image": "${image.library.url}/notifications/builders_club_room_locked.png"
+            "image": "${image.library.url}notifications/builders_club_room_locked.png"
         },
         "notification.campaign.credit.donation": {
             "display": "BUBBLE"
@@ -1125,7 +1125,7 @@
         "notification.gifting.valentine": {
             "delivery": "PERSISTENT",
             "display": "BUBBLE",
-            "image": "${image.library.url}/notifications/polaroid_photo.png"
+            "image": "${image.library.url}notifications/polaroid_photo.png"
         },
         "notification.items.enabled": true,
         "notification.mute.forbidden.time": {
@@ -1133,7 +1133,7 @@
         },
         "notification.npc.gift.received": {
             "display": "BUBBLE",
-            "image": "${image.library.url}/album1584/X1517.gif"
+            "image": "${image.library.url}album1584/X1517.gif"
         }
     }
 }
