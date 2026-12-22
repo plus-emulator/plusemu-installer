@@ -198,6 +198,9 @@ try {
     if ($open.Count -ne $targets.Count) { throw "This check cannot find open folders: $($open -join ', ')" }
     Remove-Item "$HotelRoot\new.txt", "$HotelRoot\emulator\new.dll"
     Set-Content "$HotelRoot/client/index.html" 'client'
+    function Get-ClientPage { return (Get-ProbeResult @('-sS', '-w', ' %{http_code}', 'https://hotel.test/index.html')).Output -replace '\s+', ' ' }
+    $before = Get-ClientPage
+    if ($before -ne 'client 200') { throw "This check cannot read the client through IIS: $before" }
     # A folder that such an account made is its own, so it could open it again.
     Run icacls.exe "$HotelRoot\client" /setowner visitor /Q
     Protect-HotelFolders
@@ -215,8 +218,8 @@ try {
     foreach ($path in 'hotel-files/gamedata/ExternalTexts.json', 'hotel-files/c_images/album1584') { Assert-Rights $path 'IIS APPPOOL\Hotel' }
     foreach ($path in '', 'client/index.html', 'emulator/Plus Emulator.exe') { Assert-Rights $path 'NT AUTHORITY\SYSTEM'; Assert-Rights $path 'BUILTIN\Administrators' }
     # IIS still serves the client.
-    $client = Get-ProbeResult @('-fsS', 'https://hotel.test/index.html')
-    if ($client.Code -ne 0 -or $client.Output -notmatch 'client') { throw "IIS cannot read the client: $($client.Output)" }
+    $after = Get-ClientPage
+    if ($after -ne $before) { throw "IIS answered '$before' for the client before, and '$after' now." }
     # Rights that the owner of the hotel gives later stay.
     Run icacls.exe $HotelRoot /grant 'visitor:(OI)(CI)M' /Q
     Protect-HotelFolders

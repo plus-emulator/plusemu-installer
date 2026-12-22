@@ -108,7 +108,7 @@ try {
         $backup = Get-NewestBackup
         $lost = (@(Get-Content "$($backup.FullName)/missing.txt") | Sort-Object | Split-Path -Leaf) -join ' '
         Write-Host "Without a shadow copy: $(Get-SavedData $backup), missing: $lost"
-        if ((Get-SavedData $backup) -notlike 'a.db*z.db' -or $lost -notlike 'exclusive.db*') { throw 'The backup without a shadow copy is wrong.' }
+        if ((Get-SavedData $backup) -ne 'a.db written.db z.db' -or $lost -ne 'exclusive.db') { throw 'The backup without a shadow copy is wrong.' }
         if ((Test-HealthBackup) -notlike 'The newest backup misses*') { throw 'The health check does not report the missing files.' }
     } finally { $held | ForEach-Object { $_.Dispose() } }
     Write-Host 'PowerShell Windows folder and backup checks passed'
