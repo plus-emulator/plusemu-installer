@@ -1133,6 +1133,9 @@ function Install-Toolchains {
 
     Install-NodeJs
 
+    # The installer and the website run PHP as an administrator and as SYSTEM.
+    New-Item -ItemType Directory -Force -Path $PhpDir | Out-Null
+    try { Close-Folder $PhpDir } catch { Write-Log "Protecting $PhpDir failed: $_ The end of this run tries again." }
     if (-not (Test-Path "$PhpDir\php-cgi.exe")) {
         # PHP needs the Visual C++ runtime.
         Download 'https://aka.ms/vs/17/release/vc_redist.x64.exe' "$Downloads\vc_redist.x64.exe"
@@ -1142,10 +1145,6 @@ function Install-Toolchains {
         $build = $releases.'8.5'.'nts-vs17-x64'.zip
         Download "https://downloads.php.net/~windows/releases/$($build.path)" "$Downloads\php.zip"
         if ((Get-FileHash "$Downloads\php.zip" -Algorithm SHA256).Hash -ne $build.sha256.ToUpper()) { throw 'The PHP download is damaged. Run the installer again.' }
-        if (-not (Test-Path $PhpDir)) {
-            New-Item -ItemType Directory -Path $PhpDir | Out-Null
-            Close-Folder $PhpDir
-        }
         Expand-Archive "$Downloads\php.zip" $PhpDir -Force
     }
     New-Item -ItemType Directory -Force -Path "$PhpDir\extras\ssl" | Out-Null
@@ -2481,17 +2480,18 @@ function Protect-Folder($Dir) { Run icacls.exe $Dir /inheritance:r /grant:r '*S-
 # The administrator who runs this can still edit the files without "Run as administrator".
 # A list in $StateDir says what is done, so rights that the owner of the hotel changes later stay.
 function Close-Folder($Dir) {
+    $folder = Get-Item $Dir
     $list = Join-Path $StateDir 'closed-folders.txt'
     $done = @(if (Test-Path $list) { Get-Content $list })
+    $id = Get-FolderId $folder
     $user = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     $isSystem = $user -eq 'S-1-5-18'
-    if ($Dir -in $done) {
-        if ($isSystem -or "$Dir $user" -in $done) { return }
+    if ($id -in $done) {
+        if ($isSystem -or "$id $user" -in $done) { return }
         Run icacls.exe $Dir /grant "*${user}:(OI)(CI)M" /Q
-        Add-Content $list "$Dir $user" -Encoding ASCII
+        Add-Content $list "$id $user" -Encoding ASCII
         return
     }
-    $folder = Get-Item $Dir
     $current = $folder.GetAccessControl('Access')
     $raw = New-Object Security.AccessControl.RawSecurityDescriptor -ArgumentList $current.GetSecurityDescriptorBinaryForm(), 0
     $readOnly = 0x1200A9
@@ -2522,9 +2522,12 @@ function Close-Folder($Dir) {
     $closed.SetAccessRuleProtection($true, $false)
     $folder.SetAccessControl($closed)
     Close-OldFiles $folder $user
-    Add-Content $list (@($Dir) + @(if (-not $isSystem) { "$Dir $user" })) -Encoding ASCII
+    Add-Content $list (@($id) + @(if (-not $isSystem) { "$id $user" })) -Encoding ASCII
     Write-Log "Only administrators and the hotel's services can change files in $Dir now."
 }
+
+# A folder that is made again is another folder.
+function Get-FolderId($Folder) { return "$($Folder.FullName) $($Folder.CreationTimeUtc.Ticks)" }
 
 # Everyone, Interactive, Authenticated Users, Users, Power Users and Domain Users.
 function Test-BroadGroup($Sid) { return $Sid -in 'S-1-1-0', 'S-1-5-4', 'S-1-5-11', 'S-1-5-32-545', 'S-1-5-32-547' -or $Sid -match '^S-1-5-21-.*-513$' }
@@ -2533,26 +2536,40 @@ function Test-BroadGroup($Sid) { return $Sid -in 'S-1-1-0', 'S-1-5-4', 'S-1-5-11
 function Close-OldFiles($Folder, $User) {
     # Administrators, SYSTEM and the accounts of services and of IIS.
     $trusted = '^S-1-5-(18|19|20|17|32-544|80-.*|82-.*)$'
-    $own = @()
+    # Creator Owner, the built-in Administrator and Domain Admins.
+    $known = '^S-1-(3-.*|5-21-.*-(500|512))$'
+    $own = @(); $failed = @()
     $waiting = New-Object 'Collections.Generic.Stack[object]'
     $waiting.Push($Folder)
     while ($waiting.Count) {
         $item = $waiting.Pop()
         try {
-            $rights = $item.GetAccessControl('Access, Owner')
+            try { $rights = $item.GetAccessControl('Access, Owner') }
+            catch {
+                # An administrator can take a folder whose rights leave administrators out.
+                Run icacls.exe $item.FullName /setowner '*S-1-5-32-544' /Q
+                $rights = $item.GetAccessControl('Access, Owner')
+            }
             $owner = $rights.GetOwner([Security.Principal.SecurityIdentifier]).Value
             if ($owner -ne $User -and $owner -notmatch $trusted) { Run icacls.exe $item.FullName /setowner '*S-1-5-32-544' /Q }
             foreach ($rule in $rights.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier])) {
-                if ("$($rule.AccessControlType)" -eq 'Allow' -and (Test-BroadGroup $rule.IdentityReference.Value) -and ([int]$rule.FileSystemRights -band 0x500D0156)) { $own += $item.FullName; break }
+                $sid = $rule.IdentityReference.Value
+                if ("$($rule.AccessControlType)" -eq 'Allow' -and ([int]$rule.FileSystemRights -band 0x500D0156) -and $sid -ne $User -and $sid -notmatch $trusted -and $sid -notmatch $known) {
+                    $own += "$($item.FullName) ($sid)"
+                }
             }
             if ($item -is [IO.DirectoryInfo]) {
                 foreach ($child in $item.GetFileSystemInfos()) { if (-not ($child.Attributes -band [IO.FileAttributes]::ReparsePoint)) { $waiting.Push($child) } }
             }
-        } catch { Write-Log "Could not check the rights of $($item.FullName): $_" }
+        } catch { $failed += "$($item.FullName): $_" }
     }
     if ($own) {
-        Say "  $($own.Count) file(s) or folder(s) have rights of their own that let other accounts of this PC change them, such as $($own[0]). They stay as they are. See $script:Log" 'Yellow'
-        foreach ($path in $own) { Write-Log "Other accounts can change: $path" }
+        Say "  $($own.Count) right(s) that somebody gave by hand let other accounts of this PC change files, such as $($own[0]). They stay as they are. See $script:Log" 'Yellow'
+        foreach ($path in $own) { Write-Log "Another account can change: $path" }
+    }
+    if ($failed) {
+        Say "  The rights of $($failed.Count) file(s) or folder(s) could not be checked, so another account may still be able to change them. See $script:Log" 'Yellow'
+        foreach ($path in $failed) { Write-Log "Rights not checked: $path" }
     }
 }
 
@@ -2562,7 +2579,7 @@ function Test-ManagerInstalled { return (Test-Path "$StateDir/manager/.plusemu-i
 function Protect-HotelFolders {
     try {
         $list = Join-Path $StateDir 'closed-folders.txt'
-        if (-not (Test-Path $list) -or $HotelRoot -notin @(Get-Content $list)) {
+        if (-not (Test-Path $list) -or (Get-FolderId (Get-Item $HotelRoot)) -notin @(Get-Content $list)) {
             Say "  Closing $HotelRoot and $PhpDir for the other accounts of this PC. This is done once and can take a few minutes."
             Set-HotelPermissions
             if (Test-ManagerInstalled) { Grant-ManagerAccess (Join-Path $StateDir 'manager') }
@@ -2599,10 +2616,13 @@ function Set-HotelPermissions {
         New-Item -ItemType Directory -Force -Path "$images\generated-logos" | Out-Null
         Run icacls.exe "$images\generated-logos" /grant 'IIS AppPool\Hotel:(OI)(CI)M' /T /Q
     }
-    # Folders that an update or a restore replaced lost the rights of Plus Manager.
-    if (Test-ManagerInstalled) {
-        try { Grant-ManagerAccess (Join-Path $StateDir 'manager') } catch { Write-Log "Plus Manager rights: $_" }
-    }
+    Restore-ManagerAccess
+}
+
+# Folders that an update or a restore replaced lost the rights of Plus Manager.
+function Restore-ManagerAccess {
+    if (-not (Test-ManagerInstalled)) { return }
+    try { Grant-ManagerAccess (Join-Path $StateDir 'manager') } catch { Write-Log "Plus Manager rights: $_" }
 }
 
 # Windows Update policy: install every day at 05:00 and restart only when an update needs it.
@@ -2799,9 +2819,9 @@ function Open-DriveCopy {
     $drive = [IO.Path]::GetPathRoot($HotelRoot)
     $made = Invoke-CimMethod -ClassName Win32_ShadowCopy -MethodName Create -Arguments @{ Volume = $drive; Context = 'ClientAccessible' } -OperationTimeoutSec 300 -ErrorAction Stop
     if ($made.ReturnValue -ne 0) { throw "Windows made no shadow copy (code $($made.ReturnValue))." }
-    $copy = Get-CimInstance Win32_ShadowCopy -ErrorAction Stop | Where-Object { $_.ID -eq $made.ShadowID }
     try { Set-Content "$link.id" $made.ShadowID -Encoding ASCII -ErrorAction Stop }
-    catch { $copy | Remove-CimInstance; throw }
+    catch { Get-CimInstance Win32_ShadowCopy | Where-Object { $_.ID -eq $made.ShadowID } | Remove-CimInstance; throw }
+    $copy = Get-CimInstance Win32_ShadowCopy -ErrorAction Stop | Where-Object { $_.ID -eq $made.ShadowID }
     & cmd.exe /c mklink /d $link "$($copy.DeviceObject)\" | Out-Null
     if ($LASTEXITCODE) { throw 'Windows could not open the shadow copy.' }
     return Join-Path $link $HotelRoot.Substring($drive.Length)
@@ -2837,10 +2857,9 @@ function Get-BackupFiles([string[]]$Parts) {
 
 # Writes the archive and returns the files that it misses.
 function Save-HotelFiles($Archive, [string[]]$Parts) {
-    # The staged plugin copies are the emulator's own cache.
-    $options = @('--exclude=emulator/plugins/.staging', '-czf', $Archive)
+    # The staged plugin copies (.staging) are the emulator's own cache.
     try {
-        if ((Invoke-Tar (@('-C', (Open-DriveCopy)) + $options + $Parts)) -eq 0) { return }
+        if ((Invoke-Tar (@('-C', (Open-DriveCopy), '--exclude=emulator/plugins/.staging', '-czf', $Archive) + $Parts)) -eq 0) { return }
         Write-Log 'The shadow copy could not be read to its end. The backup uses the open files.'
     } catch {
         Write-Log "No shadow copy: $_ The backup uses the open files."
@@ -2848,23 +2867,38 @@ function Save-HotelFiles($Archive, [string[]]$Parts) {
         try { Close-DriveCopy } catch { Write-Log "The shadow copy could not be removed: $_ The next backup tries again." }
     }
     # tar leaves out the rest of a folder after a file that it cannot open, so such files are left out by name.
-    # Some versions of tar cannot open a file that a program writes in, so the second try leaves those out too.
-    $files = @(Get-BackupFiles $Parts)
-    foreach ($share in 'ReadWrite, Delete', 'Read') {
-        $locked = @($files | Where-Object {
-            $path = Join-Path $HotelRoot $_
-            try { [IO.File]::Open($path, 'Open', 'Read', $share).Dispose() } catch { Test-Path -LiteralPath $path }
-        })
-        # A command line has a limited length.
-        $skip = @($locked | Select-Object -First 100 | ForEach-Object { "--exclude=$($_ -replace '([\\*?\[\]])', '\$1')" })
-        $code = Invoke-Tar (@('-C', $HotelRoot) + $skip + $options + $Parts)
+    # Some versions of tar cannot open a file that a program writes in, so the second try leaves out the ones that the first try missed.
+    $locked = @(Select-LockedFiles (Get-BackupFiles $Parts) 'ReadWrite, Delete')
+    $best = $null
+    foreach ($try in 1, 2) {
+        # A command line has a limited length. ^ is the start of the path, so a file with the same end stays in.
+        $skip = @($locked | Select-Object -First 100 | ForEach-Object { "--exclude=^$($_ -replace '([\\*?\[\]])', '\$1')" })
+        $code = Invoke-Tar (@('-C', $HotelRoot) + $skip + @('--exclude=emulator/plugins/.staging', '-czf', "$Archive.try") + $Parts)
         if ($code -notin 0, 1) { throw "Backing up the hotel files failed (tar exit code $code)." }
-        if ($code -eq 0) { return $locked }
+        $missing = $locked
+        if ($code -eq 1) {
+            $entries = New-Object 'Collections.Generic.HashSet[string]'
+            foreach ($entry in Get-ArchiveEntries "$Archive.try") { [void]$entries.Add($entry) }
+            # tar can write a name with special characters in its own way. Then the list names a file that may be in the backup.
+            $missing = @(Get-BackupFiles $Parts | Where-Object { -not $entries.Contains($_) -and (Test-Path -LiteralPath (Join-Path $HotelRoot $_)) })
+        }
+        if ($null -eq $best -or $missing.Count -lt $best.Count) {
+            Move-Item "$Archive.try" $Archive -Force
+            $best = $missing
+        } else { Remove-Item "$Archive.try" }
+        if ($code -eq 0 -or -not $missing.Count) { break }
+        $locked = @(Select-LockedFiles $missing 'Read')
     }
-    $entries = New-Object 'Collections.Generic.HashSet[string]'
-    foreach ($entry in Get-ArchiveEntries $Archive) { [void]$entries.Add($entry) }
-    # tar can write a name with special characters in its own way. Then the list names a file that may be in the backup.
-    return $files | Where-Object { $_ -in $locked -or (-not $entries.Contains($_) -and (Test-Path -LiteralPath (Join-Path $HotelRoot $_))) }
+    return $best
+}
+
+# The files that cannot be opened while others may use them in the ways that $Share names.
+function Select-LockedFiles([string[]]$Files, $Share) {
+    foreach ($file in $Files) {
+        if (-not $file) { continue }
+        $path = Join-Path $HotelRoot $file
+        try { [IO.File]::Open($path, 'Open', 'Read', $Share).Dispose() } catch { if (Test-Path -LiteralPath $path) { $file } }
+    }
 }
 
 function Invoke-NightlyBackup {
@@ -2940,7 +2974,7 @@ function Write-BackupCommand {
     }
     $text += "`$script:Log = '$BackupLog'`r`n"
     foreach ($name in 'Write-Log', 'Find-MariaDb', 'Get-MariaDb', 'Sql', 'Invoke-DatabaseDump', 'Invoke-Tar', 'Invoke-Rclone', 'Send-BackupToR2', 'Copy-ManagerDatabase', 'Get-ArchiveEntries',
-                      'Open-DriveCopy', 'Close-DriveCopy', 'Get-BackupFiles', 'Save-HotelFiles', 'Invoke-NightlyBackup') {
+                      'Open-DriveCopy', 'Close-DriveCopy', 'Get-BackupFiles', 'Select-LockedFiles', 'Save-HotelFiles', 'Invoke-NightlyBackup') {
         $text += "function $name {$((Get-Item "function:$name").Definition)}`r`n"
     }
     $text += "try { Invoke-NightlyBackup } catch { Write-Log `"`$(Get-Date -Format s) Backup failed: `$_`"; exit 1 }`r`n"
@@ -5321,6 +5355,7 @@ function Update-HotelFiles([switch]$Check) {
         }
         throw "Unpacking the hotel files failed. The hotel files were not changed. See $script:Log"
     }
+    Restore-ManagerAccess
     Remove-Item $archive
     Remove-Item (Join-Path $hotelFiles '.complete') -Force -ErrorAction SilentlyContinue
     $script:Versions.AssetsVersion = $latest

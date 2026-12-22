@@ -39,7 +39,8 @@ try {
     # External programs are replaced; everything else is the real installer code.
     function Sql([string]$Query, [string]$Database = '') { return '1' }
     function Invoke-DatabaseDump($File) { Set-Content $File 'CREATE TABLE users (id INT);' }
-    function Invoke-Tar([string[]]$Arguments) { & tar @Arguments 2>&1 | Out-Null; return $LASTEXITCODE }
+    # GNU tar has no ^ for the start of a path.
+    function Invoke-Tar([string[]]$Arguments) { & tar @($Arguments -replace '^--exclude=\^', '--exclude=') 2>&1 | Out-Null; return $LASTEXITCODE }
     function tar.exe { & tar @args }
     # The backup reads a shadow copy of the drive. This one is the hotel itself.
     $script:Copies = 0; $script:NoCopy = $false
@@ -135,7 +136,9 @@ try {
     $tar = ${function:Invoke-Tar}
     function Invoke-Tar([string[]]$Arguments) {
         if (($Arguments -join ' ') -notlike '*hotel.tar.gz*') { & tar @Arguments; return $LASTEXITCODE }
-        & tar --exclude=emulator/plugins/.data/levels/z.db "--exclude=emulator/plugins/.data/levels/$script:Lost" @Arguments
+        # A plugin makes a file after the first look at the folder.
+        Set-Content -LiteralPath (Join-Path $data 'late.db') 'x'
+        & tar --exclude=emulator/plugins/.data/levels/late.db --exclude=emulator/plugins/.data/levels/z.db "--exclude=emulator/plugins/.data/levels/$script:Lost" @Arguments
         return 1
     }
     Invoke-NightlyBackup
@@ -145,7 +148,8 @@ try {
     $named = @(Get-Content (Join-Path (Get-Nightly)[-1].FullName 'missing.txt') -Encoding UTF8)
     Assert ($named -contains 'emulator/plugins/.data/levels/z.db') 'A file that tar left out was not named'
     Assert ($named -contains "emulator/plugins/.data/levels/$script:Lost") 'A file with a special character in its name was not named'
-    Remove-Item -LiteralPath (Join-Path $data $script:Lost)
+    Assert ($named -contains 'emulator/plugins/.data/levels/late.db') 'A file that came during the backup was not named'
+    Remove-Item -LiteralPath (Join-Path $data $script:Lost), (Join-Path $data 'late.db')
     Set-Item function:Invoke-Tar $tar
     # The copy in R2 has the list too.
     Set-Content (Join-Path $StateDir 'r2.conf') '# bucket = plusemu-backups-0123456789ab'
@@ -173,7 +177,7 @@ try {
     $command = Get-Content $BackupScript -Raw
     $null = [scriptblock]::Create($command)
     foreach ($name in 'Invoke-NightlyBackup', 'Invoke-DatabaseDump', 'Invoke-Tar', 'Sql', 'Get-MariaDb', 'Find-MariaDb', 'Write-Log',
-                      'Save-HotelFiles', 'Open-DriveCopy', 'Close-DriveCopy', 'Get-BackupFiles', 'Get-ArchiveEntries') {
+                      'Save-HotelFiles', 'Open-DriveCopy', 'Close-DriveCopy', 'Get-BackupFiles', 'Select-LockedFiles', 'Get-ArchiveEntries') {
         Assert ($command -match "(?m)^function $name \{") "The backup command misses $name"
     }
     Assert ($command.Contains("`$HotelRoot = '$HotelRoot'")) 'The backup command misses the hotel folder'

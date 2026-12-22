@@ -26,6 +26,12 @@ try {
     foreach ($file in "$deep\visitor.dll", "$HotelRoot\client\index.html", 'C:\Outside\file.txt') { Set-Content $file 'old' }
     New-Item -ItemType Junction -Path "$HotelRoot\client\outside" -Target 'C:\Outside' | Out-Null
     foreach ($path in $deep, "$deep\visitor.dll", 'C:\Outside\file.txt') { Run icacls.exe $path /setowner visitor /Q }
+    # The rights of this folder leave administrators out.
+    $private = "$HotelRoot\emulator\plugins\private"
+    New-Item -ItemType Directory -Path $private | Out-Null
+    Run icacls.exe $private /inheritance:r /grant:r 'visitor:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' /Q
+    Run icacls.exe $private /setowner visitor /Q
+    Run icacls.exe "$HotelRoot\many" /grant 'visitor:(OI)(CI)M' /Q
     foreach ($number in 1..10000) { [IO.File]::WriteAllText("$HotelRoot\many\$number.txt", 'x') }
     $targets = "$HotelRoot\new.txt", "$deep\visitor.dll", "$deep\new.dll", "$HotelRoot\client\index.html"
     foreach ($target in $targets) { Assert (Test-VisitorWrite $target) "This check cannot find an open folder: $target" }
@@ -33,6 +39,10 @@ try {
     Close-Folder $HotelRoot
     Write-Host "Closed a hotel with 10000 files in $([int]$timer.Elapsed.TotalSeconds) seconds."
     Write-Host ((& icacls.exe $HotelRoot) -join "`n")
+    $log = Get-Content $script:Log -Raw
+    $sid = (Get-LocalUser visitor).SID.Value
+    foreach ($path in "$HotelRoot\many", $private) { Assert ($log.Contains("Another account can change: $path ($sid)")) "The owner does not hear about the rights on $path" }
+    Assert ((Get-Item $private).GetAccessControl('Owner').GetOwner([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-32-544') 'The private folder still belongs to another account.'
     foreach ($target in $targets) { Assert (-not (Test-VisitorWrite $target)) "Another account can still change $target" }
     Assert (-not (Test-Visitor "icacls `"$deep\visitor.dll`" /grant visitor:F")) 'Another account can still change the rights of its old file.'
     Assert (Test-Visitor "type `"$HotelRoot\client\index.html`"") 'Another account can no longer read the client.'
@@ -51,7 +61,7 @@ try {
     # Another administrator who runs the update can also edit the files.
     $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     $list = "$StateDir\closed-folders.txt"
-    Set-Content $list $HotelRoot
+    Set-Content $list (Get-FolderId (Get-Item $HotelRoot))
     Run icacls.exe $HotelRoot /remove:g "*$me" /Q
     Close-Folder $HotelRoot
     Assert ((Get-Acl $HotelRoot).GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference.Value -eq $me }) 'The second administrator got no rights.'
@@ -65,6 +75,14 @@ try {
     Close-Folder $PhpDir
     Assert (-not (Test-VisitorWrite "$PhpDir\php.exe")) 'Another account can still change PHP.'
 
+    # A folder that is made again is closed again.
+    Remove-Item $PhpDir -Recurse -Force
+    Start-Sleep 16
+    New-Item -ItemType Directory -Path $PhpDir | Out-Null
+    Set-Content "$PhpDir\php.exe" 'old'
+    Close-Folder $PhpDir
+    Assert (-not (Test-VisitorWrite "$PhpDir\php.exe")) 'Another account can change a PHP folder that was made again.'
+
     # Backups.
     $state = [pscustomobject]@{ DbRootPassword = 'x' }
     Save-State
@@ -73,8 +91,12 @@ try {
     function Invoke-DatabaseDump($File) { Set-Content $File 'CREATE TABLE users (id INT);' }
     # The backup runs as SYSTEM and has the files that a program keeps to itself.
     $data = "$HotelRoot/emulator/plugins/.data"
+    # The same path in another folder is another file.
+    New-Item -ItemType Directory -Force -Path "$HotelRoot/camera", "$HotelRoot/cms/storage/app/camera" | Out-Null
+    foreach ($file in 'camera/1.png', 'cms/storage/app/camera/1.png') { Set-Content "$HotelRoot/$file" 'x' }
     foreach ($file in 'a.db', 'exclusive.db', 'written.db', 'z.db') { Set-Content "$data/$file" $file }
-    $held = @([IO.File]::Open("$data/exclusive.db", 'Open', 'ReadWrite', 'None'), [IO.File]::Open("$data/written.db", 'Open', 'ReadWrite', 'ReadWrite'))
+    $held = @([IO.File]::Open("$data/exclusive.db", 'Open', 'ReadWrite', 'None'), [IO.File]::Open("$data/written.db", 'Open', 'ReadWrite', 'ReadWrite'),
+        [IO.File]::Open("$HotelRoot/camera/1.png", 'Open', 'ReadWrite', 'None'))
     function Get-SavedData($Backup) { return (@(& tar.exe -tf "$($Backup.FullName)/hotel.tar.gz") -like 'emulator/plugins/.data/*.db' | Sort-Object | Split-Path -Leaf) -join ' ' }
     function Get-NewestBackup { return Get-ChildItem $NightlyRoot -Directory | Sort-Object Name | Select-Object -Last 1 }
     function Assert-NoDriveCopy($Before) {
@@ -108,7 +130,8 @@ try {
         $backup = Get-NewestBackup
         $lost = (@(Get-Content "$($backup.FullName)/missing.txt") | Sort-Object | Split-Path -Leaf) -join ' '
         Write-Host "Without a shadow copy: $(Get-SavedData $backup), missing: $lost"
-        if ((Get-SavedData $backup) -ne 'a.db written.db z.db' -or $lost -ne 'exclusive.db') { throw 'The backup without a shadow copy is wrong.' }
+        if ((Get-SavedData $backup) -ne 'a.db written.db z.db' -or $lost -ne '1.png exclusive.db') { throw 'The backup without a shadow copy is wrong.' }
+        if (@(& tar.exe -tf "$($backup.FullName)/hotel.tar.gz") -notcontains 'cms/storage/app/camera/1.png') { throw 'A locked file cost a file with the same end of its path.' }
         if ((Test-HealthBackup) -notlike 'The newest backup misses*') { throw 'The health check does not report the missing files.' }
     } finally { $held | ForEach-Object { $_.Dispose() } }
     Write-Host 'PowerShell Windows folder and backup checks passed'
