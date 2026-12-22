@@ -249,8 +249,12 @@ try {
     Remove-Item (Get-RecordFile)
     Set-Content "$HotelRoot/client/index.html" 'changed'
     Sql 'CREATE TABLE plus.after_backup (id INT);'
+    # The restored settings name this folder again.
+    Sql "UPDATE website_settings SET value = 'C:/Hotel/hotel-files/c_images/album1584' WHERE ``key`` = 'badge_path_filesystem'" 'plus'
+    Run icacls.exe "$HotelRoot\cms\public\badges" /remove:g 'IIS AppPool\Hotel' /Q
     Invoke-Rollback
     if ($script:RollbackError) { throw "The rollback failed: $script:RollbackError" }
+    Assert-Rights 'cms/public/badges' 'IIS APPPOOL\Hotel'
     if ((Get-Content "$HotelRoot/client/index.html") -ne 'client') { throw 'The rollback did not restore the client.' }
     if ("$(Sql "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'plus' AND table_name = 'after_backup'")".Trim() -ne '0') { throw 'The rollback did not restore the database.' }
     $restored = @(Get-Permissions)

@@ -144,6 +144,7 @@ function Assert-HotelRuns([string[]]$OwnerStopped = @()) {
 }
 function tar.exe { & tar @args }
 function Set-HotelPermissions { $Calls.Add('permissions') }
+function Grant-WebsiteFolders { $Calls.Add("website folders after $(@($Calls)[-1])") }
 function Set-CmsPermissions { $Calls.Add('cms permissions') }
 function Protect-HotelFolders { $Calls.Add('close folders') }
 # Windows does not allow moving a folder while a program uses a file in it; the first moves of a locked folder fail.
@@ -394,6 +395,7 @@ try {
     Assert ((Get-Tree $HotelRoot) -ceq $original) 'A failed migration left changed files'
     Assert ((Get-Snapshots).Count -eq 1) 'A failed migration did not keep its backup'
     Assert ($Calls -contains 'restore database' -and $RestoredSql.Contains('CREATE TABLE `users`')) 'The database was not restored from the backup'
+    Assert ($Calls -contains 'website folders after restore database') 'The restored settings of the website got no rights'
     Assert-HotelRuns
     # What the owner stopped before the update stays stopped.
     $script:Stopped['PlusEMU'] = $true; $script:Stopped['website'] = $true

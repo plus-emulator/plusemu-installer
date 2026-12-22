@@ -157,12 +157,25 @@ try {
     foreach ($name in 'cms', 'badges', 'texts', 'emulator') { New-Item -ItemType Directory -Force -Path (Join-Path $HotelRoot $name) | Out-Null }
     function Sql {
         $settings = [ordered]@{ badge_path_filesystem = "$HotelRoot/badges"; ads_path_filesystem = "$HotelRoot/emulator"; nitro_external_texts_file = "$HotelRoot/texts/ExternalTexts.json"; flash_external_texts_file = '/elsewhere/texts.txt' }
+        if ($script:Badges) { $settings = @{ badge_path_filesystem = $script:Badges } }
         foreach ($key in $settings.Keys) { "$key $(([Text.Encoding]::UTF8.GetBytes($settings[$key]) | ForEach-Object { $_.ToString('X2') }) -join '')" }
     }
     & $hotelPermissions
     Assert ($script:Calls -contains "icacls.exe $([IO.Path]::GetFullPath("$HotelRoot/badges")) /grant:r IIS AppPool\Hotel:(OI)(CI)M /Q") 'The site cannot save in the folder that its settings add'
     Assert ($script:Calls -contains "icacls.exe $([IO.Path]::GetFullPath("$HotelRoot/texts")) /grant:r IIS AppPool\Hotel:(OI)(CI)M /Q") 'The site cannot save its texts'
     Assert (-not ($script:Calls -like "icacls.exe $([IO.Path]::GetFullPath("$HotelRoot/emulator")) *")) 'The site can change the emulator'
+    # Folders with programs never become writable, and folders with only data do.
+    foreach ($name in 'cms/public', 'cms/app/badges', 'camera-service/app', 'client', 'cms/public/badges', 'client/badges') {
+        $script:Badges = "$HotelRoot/$name"
+        New-Item -ItemType Directory -Force -Path $script:Badges | Out-Null
+        $script:Calls.Clear()
+        Grant-WebsiteFolders
+        $given = [bool]($script:Calls -like "icacls.exe $([IO.Path]::GetFullPath($script:Badges)) *")
+        Assert ($given -eq ($name -like '*/badges' -and $name -notlike '*/app/*')) "Wrong rights for $name"
+    }
+    $script:Badges = $null
+    $script:Calls.Clear()
+    & $hotelPermissions
     Assert (-not ($script:Calls -like '*elsewhere*')) 'A folder outside the hotel got rights'
     $logos = "$HotelRoot\cms\public\assets\images\generated-logos"
     Assert (Test-Path $logos) 'The logo folder is missing'

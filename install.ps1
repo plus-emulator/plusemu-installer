@@ -2627,8 +2627,9 @@ function Grant-AddedFolder($Identity, $Folder) {
         $path = [IO.Path]::GetFullPath($Folder).TrimEnd('\', '/')
         $separator = [IO.Path]::DirectorySeparatorChar
         if (-not "$path$separator".StartsWith("$root$separator", 'OrdinalIgnoreCase')) { return }
-        $inside = $path.Substring($root.Length).Trim('\', '/')
-        if ($inside -in '', 'cms', 'client' -or ($inside -split '[\\/]')[0] -in 'emulator', 'atom-rust', 'atom-nuxt', 'atom-services') {
+        $inside = $path.Substring($root.Length).Trim('\', '/').Replace('\', '/')
+        # Of the website, only storage and the folders in public can have uploads.
+        if ($inside -match '^($|client$|cms($|/(?!public/.|storage(/|$)))|(emulator|atom-rust|atom-nuxt|atom-services|camera-service|client-themes|manager-proxy|source)(/|$))') {
             Write-Once "  $path has programs of the hotel, so $Identity gets no extra rights there. Use a folder in $HotelRoot\hotel-files for uploads."
             return
         }
@@ -5171,6 +5172,8 @@ function Restore-Snapshot($Snapshot, $RestoreDatabase, [string[]]$Parts) {
     if ($RestoreDatabase) {
         Add-RecordChange -Database
         Invoke-DatabaseRestore (Join-Path $Snapshot 'database.sql')
+        # The restored settings can name other folders.
+        try { Grant-WebsiteFolders } catch { Write-Log "The folders in the settings of the website: $_" }
     }
     if (Get-SnapshotParts $Snapshot) {
         # The other parts of the hotel can have changed after this backup.
