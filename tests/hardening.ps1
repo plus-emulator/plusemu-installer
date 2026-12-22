@@ -40,7 +40,7 @@ try {
     function Sql([string]$Query, [string]$Database = '') { return '1' }
     function Invoke-DatabaseDump($File) { Set-Content $File 'CREATE TABLE users (id INT);' }
     # GNU tar has no ^ for the start of a path.
-    function Invoke-Tar([string[]]$Arguments) { & tar @($Arguments -replace '^--exclude=\^', '--exclude=') 2>&1 | Out-Null; return $LASTEXITCODE }
+    function Invoke-Tar([string[]]$Arguments) { & tar @($Arguments -replace '^--exclude=\^(.*)\$$', '--exclude=$1') 2>&1 | Out-Null; return $LASTEXITCODE }
     function tar.exe { & tar @args }
     # The backup reads a shadow copy of the drive. This one is the hotel itself.
     $script:Copies = 0; $script:NoCopy = $false
@@ -151,6 +151,36 @@ try {
     Assert ($named -contains 'emulator/plugins/.data/levels/late.db') 'A file that came during the backup was not named'
     Remove-Item -LiteralPath (Join-Path $data $script:Lost), (Join-Path $data 'late.db')
     Set-Item function:Invoke-Tar $tar
+    # A second try that fails never costs the first archive.
+    $script:Tries = 0
+    function Invoke-Tar([string[]]$Arguments) {
+        if (($Arguments -join ' ') -notlike '*hotel.tar.gz*') { & tar @Arguments; return $LASTEXITCODE }
+        $script:Tries++
+        if ($script:Tries -eq 1) { & tar --exclude=emulator/plugins/.data/levels/z.db @Arguments } else { Set-Content $Arguments[[array]::IndexOf($Arguments, '-czf') + 1] 'cut off' }
+        return 1
+    }
+    function Get-SecondTry {
+        $script:Tries = 0
+        Invoke-NightlyBackup
+        $latest = (Get-Nightly)[-1].FullName
+        Assert (@(& tar -tzf (Join-Path $latest 'hotel.tar.gz')) -contains 'emulator/plugins/.data/levels/a.db') 'The first archive is gone'
+        Assert (@(Get-Content (Join-Path $latest 'missing.txt')) -contains 'emulator/plugins/.data/levels/z.db') 'The first archive misses its list'
+        Assert (-not (Get-ChildItem $latest -Filter '*.try')) 'The second try stayed'
+        return $script:Tries
+    }
+    Assert ((Get-SecondTry) -eq 2) 'Expected a second try'
+    $space = ${function:Get-FreeSpace}
+    function Get-FreeSpace { if (Get-ChildItem $nightly -Recurse -Filter 'hotel.tar.gz' | Where-Object { $_.Directory.Name -like '*.partial' }) { return 2GB }; return 100GB }
+    Assert ((Get-SecondTry) -eq 1) 'A second archive was written without space for it'
+    Set-Item function:Get-FreeSpace $space
+    Get-Nightly | Select-Object -Last 2 | Remove-Item -Recurse -Force
+    Set-Item function:Invoke-Tar $tar
+    # The space of an unfinished backup is free again before the check.
+    New-Item -ItemType Directory -Path (Join-Path $nightly '20260102-000000-000.partial') | Out-Null
+    function Get-FreeSpace { if (Get-ChildItem $nightly -Filter '*.partial') { return 1GB }; return 100GB }
+    Invoke-NightlyBackup
+    Get-Nightly | Select-Object -Last 1 | Remove-Item -Recurse -Force
+    Set-Item function:Get-FreeSpace $space
     # The copy in R2 has the list too.
     Set-Content (Join-Path $StateDir 'r2.conf') '# bucket = plusemu-backups-0123456789ab'
 
@@ -177,7 +207,7 @@ try {
     $command = Get-Content $BackupScript -Raw
     $null = [scriptblock]::Create($command)
     foreach ($name in 'Invoke-NightlyBackup', 'Invoke-DatabaseDump', 'Invoke-Tar', 'Sql', 'Get-MariaDb', 'Find-MariaDb', 'Write-Log',
-                      'Save-HotelFiles', 'Open-DriveCopy', 'Close-DriveCopy', 'Get-BackupFiles', 'Select-LockedFiles', 'Get-ArchiveEntries') {
+                      'Save-HotelFiles', 'Open-DriveCopy', 'Close-DriveCopy', 'Get-BackupFiles', 'Select-LockedFiles', 'Get-ArchiveEntries', 'Get-FreeSpace') {
         Assert ($command -match "(?m)^function $name \{") "The backup command misses $name"
     }
     Assert ($command.Contains("`$HotelRoot = '$HotelRoot'")) 'The backup command misses the hotel folder'

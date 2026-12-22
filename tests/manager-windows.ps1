@@ -203,6 +203,10 @@ try {
     if ($before -ne 'client 200') { throw "This check cannot read the client through IIS: $before" }
     # A folder that such an account made is its own, so it could open it again.
     Run icacls.exe "$HotelRoot\client" /setowner visitor /Q
+    # The owner added these folders to the settings of Plus Manager and of the website.
+    New-Item -ItemType Directory -Force -Path "$web/sounds", "$HotelRoot/cms/public/badges" | Out-Null
+    Set-EnvValue "$StateDir/manager/.env" 'ASSET_ROOTS' "$(Get-EnvValue "$StateDir/manager/.env" 'ASSET_ROOTS'),Audio=C:/Hotel/hotel-files/sounds"
+    Set-EnvValue "$HotelRoot/cms/.env" 'HOTEL_FILE_ROOTS' 'C:/Hotel/cms/public/badges'
     Protect-HotelFolders
     Get-Content $script:Log -Tail 25 | Write-Host
     $open = @(Get-VisitorWrites)
@@ -214,8 +218,8 @@ try {
         $rules = @((Get-Acl "$HotelRoot/$Path").Access | Where-Object { "$($_.IdentityReference)" -eq $Account -and $_.AccessControlType -eq 'Allow' -and ($_.FileSystemRights -band 'Modify') -eq 'Modify' })
         if (-not $rules.Count) { throw "$Account cannot change $Path" }
     }
-    foreach ($path in 'emulator/plugins', 'emulator/plugins/own.dll', 'client/plugins/own/plugin.json', 'hotel-files/gamedata/ExternalTexts.json', 'hotel-files/c_images/album1584') { Assert-Rights $path 'NT SERVICE\PlusManager' }
-    foreach ($path in 'hotel-files/gamedata/ExternalTexts.json', 'hotel-files/c_images/album1584') { Assert-Rights $path 'IIS APPPOOL\Hotel' }
+    foreach ($path in 'emulator/plugins', 'emulator/plugins/own.dll', 'client/plugins/own/plugin.json', 'hotel-files/gamedata/ExternalTexts.json', 'hotel-files/c_images/album1584', 'hotel-files/sounds') { Assert-Rights $path 'NT SERVICE\PlusManager' }
+    foreach ($path in 'hotel-files/gamedata/ExternalTexts.json', 'hotel-files/c_images/album1584', 'cms/public/badges') { Assert-Rights $path 'IIS APPPOOL\Hotel' }
     foreach ($path in '', 'client/index.html', 'emulator/Plus Emulator.exe') { Assert-Rights $path 'NT AUTHORITY\SYSTEM'; Assert-Rights $path 'BUILTIN\Administrators' }
     # IIS still serves the client.
     $after = Get-ClientPage

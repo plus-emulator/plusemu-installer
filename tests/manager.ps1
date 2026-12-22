@@ -385,7 +385,7 @@ GRANT SELECT ON plus_manager_guard.row_tables TO 'plus_browser'@'127.0.0.1';
         Assert ((Test-Path $figure -PathType Leaf) -and -not (Get-Item $figure -Force).LinkType -and (Get-Content $figure) -eq $Content) "emulator/manager/figuredata.xml must be a file with $Content"
         Assert ($link.LinkType -eq 'SymbolicLink' -and [IO.Path]::GetFullPath(@($link.Target)[0]) -eq $figure) 'The emulator must read Config/figuredata.xml through a link to the copy that Plus Manager edits'
         $modify = @($icacls | Where-Object { $_ -contains "${identity}:(OI)(CI)M" -and $_ -contains '/grant:r' } | ForEach-Object { [IO.Path]::GetFullPath($_[0]) } |
-            Where-Object { $_.StartsWith([IO.Path]::GetFullPath($HotelRoot)) } | Sort-Object)
+            Where-Object { $_.StartsWith([IO.Path]::GetFullPath($HotelRoot)) } | Sort-Object -Unique)
         Assert (($modify -join '|') -eq ($folders -join '|')) "Plus Manager must get Modify on exactly its folders, got: $($modify -join ', ')"
         foreach ($folder in $folders) { Assert (Test-Path $folder -PathType Container) "Missing the Manager folder $folder" }
         $other = @($icacls | Where-Object { ($_ -join ' ') -match '(?i)config[/\\]|config\.json|cms|\.env' })
@@ -404,6 +404,27 @@ GRANT SELECT ON plus_manager_guard.row_tables TO 'plus_browser'@'127.0.0.1';
     $script:icacls = @()
     Grant-ManagerAccess $managerDir
     Assert-ManagerFiles '<figuredata release/>'
+
+    # Plus Manager can also save in the folders that its owner added. Folders outside the hotel keep their rights.
+    $sounds = Join-Path $HotelRoot 'hotel-files/sounds'
+    New-Item -ItemType Directory -Force -Path $sounds, (Join-Path $testDir 'Hotel2') | Out-Null
+    $savedEnv = Get-Content "$managerDir/.env" -Raw
+    Set-EnvValue "$managerDir/.env" 'ASSET_ROOTS' "Audio=$sounds,Other=$testDir/Hotel2,Gone=$HotelRoot/gone,Wrong"
+    $script:icacls = @()
+    Grant-ManagerAccess $managerDir
+    $added = @($icacls | Where-Object { ($_ -join ' ') -like '*(OI)(CI)M*' -and [IO.Path]::GetFullPath($_[0]) -notin $folders } | ForEach-Object { $_[0] })
+    Assert (($added -join '|') -eq "$managerDir\storage|$sounds") "Wrong extra folders: $($added -join ', ')"
+    Write-Utf8 "$managerDir/.env" $savedEnv
+
+    # A linked folder gets no rights, and the other folders still get theirs.
+    $plugins = Join-Path $emulator 'plugins'
+    Remove-Item $plugins -Recurse -Force
+    New-Item -ItemType SymbolicLink -Path $plugins -Target (Join-Path $testDir 'Hotel2') | Out-Null
+    $script:icacls = @()
+    Grant-ManagerAccess $managerDir *> $null
+    $targets = @($icacls | ForEach-Object { [IO.Path]::GetFullPath($_[0]) })
+    Assert ($targets -notcontains $plugins -and $targets -contains [IO.Path]::GetFullPath("$HotelRoot/hotel-files/gamedata")) 'A linked folder is not left alone'
+    [IO.File]::Delete($plugins)
 
     foreach ($name in 'Install-ManagerHelper', 'Test-ManagerHelperVersion', 'Get-ManagerSettings', 'Get-ProtectedPorts') {
         . ([scriptblock]::Create(($ast.EndBlock.Statements | Where-Object { $_.Name -eq $name }).Extent.Text))

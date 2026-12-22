@@ -78,6 +78,17 @@ try {
     Close-Folder $PhpDir
     Assert (-not (Test-VisitorWrite "$PhpDir\php.exe")) 'Another account can still change PHP.'
 
+    # Rights that somebody gave a group by hand stay and are reported.
+    $manual = 'C:\Manual'
+    New-Item -ItemType Directory -Path $manual | Out-Null
+    Run icacls.exe $manual /grant '*S-1-5-32-547:(OI)(CI)M' /Q
+    Close-Folder $manual
+    $kept = (Get-Item $manual).GetAccessControl('Access').GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]) |
+        Where-Object { $_.IdentityReference.Value -eq 'S-1-5-32-547' -and ($_.FileSystemRights -band 'Modify') -eq 'Modify' }
+    Assert $kept 'The rights that somebody gave a group are gone.'
+    Assert ((Get-Content $script:Log -Raw).Contains("Another account can change: $manual (S-1-5-32-547)")) 'The owner does not hear about the rights of the group.'
+    Assert (-not (Test-VisitorWrite "$manual\new.txt")) 'Another account can still change a folder with rights of a group.'
+
     # A folder that is made again is closed again.
     Remove-Item $PhpDir -Recurse -Force
     Start-Sleep 16
@@ -97,9 +108,9 @@ try {
     # The same path in another folder is another file.
     New-Item -ItemType Directory -Force -Path "$HotelRoot/camera", "$HotelRoot/cms/storage/app/camera" | Out-Null
     foreach ($file in 'camera/1.png', 'cms/storage/app/camera/1.png') { Set-Content "$HotelRoot/$file" 'x' }
-    foreach ($file in 'a.db', 'exclusive.db', 'written.db', 'z.db') { Set-Content "$data/$file" $file }
+    foreach ($file in 'a.db', 'a.db$', 'exclusive.db', 'written.db', 'z.db') { Set-Content "$data/$file" $file }
     $held = @([IO.File]::Open("$data/exclusive.db", 'Open', 'ReadWrite', 'None'), [IO.File]::Open("$data/written.db", 'Open', 'ReadWrite', 'ReadWrite'),
-        [IO.File]::Open("$HotelRoot/camera/1.png", 'Open', 'ReadWrite', 'None'))
+        [IO.File]::Open("$HotelRoot/camera/1.png", 'Open', 'ReadWrite', 'None'), [IO.File]::Open("$data/a.db$", 'Open', 'ReadWrite', 'None'))
     function Get-SavedData($Backup) { return (@(& tar.exe -tf "$($Backup.FullName)/hotel.tar.gz") -like 'emulator/plugins/.data/*.db' | Sort-Object | Split-Path -Leaf) -join ' ' }
     function Get-NewestBackup { return Get-ChildItem $NightlyRoot -Directory | Sort-Object Name | Select-Object -Last 1 }
     function Assert-NoDriveCopy($Before) {
@@ -133,7 +144,7 @@ try {
         $backup = Get-NewestBackup
         $lost = (@(Get-Content "$($backup.FullName)/missing.txt") | Sort-Object | Split-Path -Leaf) -join ' '
         Write-Host "Without a shadow copy: $(Get-SavedData $backup), missing: $lost"
-        if ((Get-SavedData $backup) -ne 'a.db written.db z.db' -or $lost -ne '1.png exclusive.db') { throw 'The backup without a shadow copy is wrong.' }
+        if ((Get-SavedData $backup) -ne 'a.db written.db z.db' -or $lost -ne '1.png a.db$ exclusive.db') { throw 'The backup without a shadow copy is wrong.' }
         if (@(& tar.exe -tf "$($backup.FullName)/hotel.tar.gz") -notcontains 'cms/storage/app/camera/1.png') { throw 'A locked file cost a file with the same end of its path.' }
         if ((Test-HealthBackup) -notlike 'The newest backup misses*') { throw 'The health check does not report the missing files.' }
     } finally { $held | ForEach-Object { $_.Dispose() } }

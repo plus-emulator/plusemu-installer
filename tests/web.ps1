@@ -154,7 +154,11 @@ try {
     Reset-Iis
     New-Item -ItemType Directory -Force -Path "$HotelRoot\cms\public\assets\images" | Out-Null
     New-Item -ItemType Directory -Force -Path "$HotelRoot\hotel-files" | Out-Null
+    New-Item -ItemType Directory -Force -Path (Join-Path $HotelRoot 'cms'), (Join-Path $HotelRoot 'badges') | Out-Null
+    [IO.File]::WriteAllText((Join-Path (Join-Path $HotelRoot 'cms') '.env'), "HOTEL_FILE_ROOTS=$HotelRoot/badges, /elsewhere`n")
     & $hotelPermissions
+    Assert ($script:Calls -contains "icacls.exe $([IO.Path]::GetFullPath("$HotelRoot/badges")) /grant:r IIS AppPool\Hotel:(OI)(CI)M /Q") 'The site cannot save in the folder that its settings add'
+    Assert (-not ($script:Calls -like '*elsewhere*')) 'A folder outside the hotel got rights'
     $logos = "$HotelRoot\cms\public\assets\images\generated-logos"
     Assert (Test-Path $logos) 'The logo folder is missing'
     Assert ($script:Calls -contains "icacls.exe $logos /grant IIS AppPool\Hotel:(OI)(CI)M /T /Q") "The site cannot write the logo folder: $($script:Calls -join '; ')"
