@@ -6,6 +6,7 @@ on:
       - tests/manager*.ps1
       - tests/update.ps1
       - tests/rust.ps1
+      - tests/folders-windows.ps1
       - .github/workflows/windows-manager.yml
   workflow_dispatch:
 
@@ -30,3 +31,12 @@ jobs:
       - name: Install Manager twice on an IIS hotel
         shell: powershell
         run: ./tests/manager-windows.ps1 -DisposableRunner
+
+  folders:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Close folders and back up locked files
+        shell: powershell
+        run: ./tests/folders-windows.ps1 -DisposableRunner

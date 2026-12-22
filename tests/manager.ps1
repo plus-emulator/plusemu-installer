@@ -379,13 +379,13 @@ GRANT SELECT ON plus_manager_guard.row_tables TO 'plus_browser'@'127.0.0.1';
     $figure = [IO.Path]::GetFullPath((Join-Path $emulator 'manager/figuredata.xml'))
     $folders = @('hotel-files/assets/furniture', 'hotel-files/assets/figure', 'hotel-files/c_images/catalogue', 'hotel-files/c_images/hof_furni',
         'hotel-files/c_images/album1584', 'hotel-files/gamedata', 'client/configuration', 'client/themes', 'client/plugins',
-        'emulator/manager') | ForEach-Object { [IO.Path]::GetFullPath((Join-Path $HotelRoot $_)) } | Sort-Object
+        'emulator/manager', 'emulator/plugins') | ForEach-Object { [IO.Path]::GetFullPath((Join-Path $HotelRoot $_)) } | Sort-Object
     function Assert-ManagerFiles($Content) {
         $link = Get-Item (Join-Path $emulator 'Config/figuredata.xml') -Force
         Assert ((Test-Path $figure -PathType Leaf) -and -not (Get-Item $figure -Force).LinkType -and (Get-Content $figure) -eq $Content) "emulator/manager/figuredata.xml must be a file with $Content"
         Assert ($link.LinkType -eq 'SymbolicLink' -and [IO.Path]::GetFullPath(@($link.Target)[0]) -eq $figure) 'The emulator must read Config/figuredata.xml through a link to the copy that Plus Manager edits'
         $modify = @($icacls | Where-Object { $_ -contains "${identity}:(OI)(CI)M" -and $_ -contains '/grant:r' } | ForEach-Object { [IO.Path]::GetFullPath($_[0]) } |
-            Where-Object { $_.StartsWith([IO.Path]::GetFullPath($HotelRoot)) } | Sort-Object)
+            Where-Object { $_.StartsWith([IO.Path]::GetFullPath($HotelRoot)) } | Sort-Object -Unique)
         Assert (($modify -join '|') -eq ($folders -join '|')) "Plus Manager must get Modify on exactly its folders, got: $($modify -join ', ')"
         foreach ($folder in $folders) { Assert (Test-Path $folder -PathType Container) "Missing the Manager folder $folder" }
         $other = @($icacls | Where-Object { ($_ -join ' ') -match '(?i)config[/\\]|config\.json|cms|\.env' })
@@ -404,6 +404,44 @@ GRANT SELECT ON plus_manager_guard.row_tables TO 'plus_browser'@'127.0.0.1';
     $script:icacls = @()
     Grant-ManagerAccess $managerDir
     Assert-ManagerFiles '<figuredata release/>'
+
+    # Plus Manager can also save in the folders that its owner added. Folders outside the hotel keep their rights.
+    $sounds = Join-Path $HotelRoot 'hotel-files/sounds'
+    New-Item -ItemType Directory -Force -Path $sounds, (Join-Path $testDir 'Hotel2') | Out-Null
+    $savedEnv = Get-Content "$managerDir/.env" -Raw
+    $music = Join-Path $HotelRoot "hotel-files/m$([char]0xFA)sica"
+    New-Item -ItemType Directory -Force -Path $music, (Join-Path $testDir 'Hotel2/inside'), "$emulator/service" | Out-Null
+    New-Item -ItemType SymbolicLink -Path (Join-Path $HotelRoot 'media') -Target (Join-Path $testDir 'Hotel2') | Out-Null
+    foreach ($quote in '"', "'", '') {
+        Write-Utf8 "$managerDir/.env" "ASSET_ROOTS=${quote}Audio=$sounds,Music=$music,Other=$testDir/Hotel2,Linked=$HotelRoot/media/inside,Gone=$HotelRoot/gone,All=$HotelRoot,Programs=$emulator/service,Wrong$quote`n"
+        $script:icacls = @()
+        Grant-ManagerAccess $managerDir *> $null
+        $added = @($icacls | Where-Object { ($_ -join ' ') -like '*(OI)(CI)M*' } | ForEach-Object { [IO.Path]::GetFullPath($_[0]) } |
+            Where-Object { $_ -notin $folders -and $_ -ne [IO.Path]::GetFullPath("$managerDir\storage") })
+        Assert (($added -join '|') -eq "$([IO.Path]::GetFullPath($sounds))|$([IO.Path]::GetFullPath($music))") "Wrong extra folders: $($added -join ', ')"
+    }
+    Write-Utf8 "$managerDir/.env" $savedEnv
+
+    # A linked folder gets no rights, and the other folders still get theirs.
+    $plugins = Join-Path $emulator 'plugins'
+    Remove-Item $plugins -Recurse -Force
+    New-Item -ItemType SymbolicLink -Path $plugins -Target (Join-Path $testDir 'Hotel2') | Out-Null
+    $script:icacls = @()
+    Grant-ManagerAccess $managerDir *> $null
+    $targets = @($icacls | ForEach-Object { [IO.Path]::GetFullPath($_[0]) })
+    Assert ($targets -notcontains $plugins -and $targets -contains [IO.Path]::GetFullPath("$HotelRoot/hotel-files/gamedata")) 'A linked folder is not left alone'
+    [IO.Directory]::Delete($plugins)
+
+    # The clothing data behind a linked Manager folder stays as it is.
+    $own = Join-Path $testDir 'Hotel2/figuredata.xml'
+    Set-Content $own '<figuredata own/>'
+    Remove-Item (Join-Path $emulator 'Config/figuredata.xml') -Force
+    Set-Content (Join-Path $emulator 'Config/figuredata.xml') '<figuredata stock/>'
+    Remove-Item (Join-Path $emulator 'manager') -Recurse -Force
+    New-Item -ItemType SymbolicLink -Path (Join-Path $emulator 'manager') -Target (Join-Path $testDir 'Hotel2') | Out-Null
+    Grant-ManagerAccess $managerDir *> $null
+    Assert ((Get-Content $own) -eq '<figuredata own/>') 'The clothing data behind a link was replaced'
+    [IO.Directory]::Delete((Join-Path $emulator 'manager'))
 
     foreach ($name in 'Install-ManagerHelper', 'Test-ManagerHelperVersion', 'Get-ManagerSettings', 'Get-ProtectedPorts') {
         . ([scriptblock]::Create(($ast.EndBlock.Statements | Where-Object { $_.Name -eq $name }).Extent.Text))

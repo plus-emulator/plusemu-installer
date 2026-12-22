@@ -36,7 +36,7 @@ New-Service -Name PlusEMU -BinaryPathName "`"$env:windir\System32\cmd.exe`" /c e
 $cert = New-SelfSignedCertificate -DnsName 'hotel.test','*.hotel.test' -CertStoreLocation Cert:\LocalMachine\My
 Export-Certificate -Cert $cert -FilePath "$Downloads/hotel.cer" | Out-Null
 Import-Certificate -FilePath "$Downloads/hotel.cer" -CertStoreLocation Cert:\LocalMachine\Root | Out-Null
-New-Website -Name Hotel -PhysicalPath "$HotelRoot/client" -HostHeader hotel.test -Port 443 -Ssl -SslFlags 1 | Out-Null
+New-Website -Name Hotel -PhysicalPath "$HotelRoot\client" -HostHeader hotel.test -Port 443 -Ssl -SslFlags 1 | Out-Null
 (Get-WebBinding -Name Hotel -Protocol https).AddSslCertificate($cert.Thumbprint, 'My')
 
 function Add-Name($Name) {
@@ -177,6 +177,60 @@ try {
     Assert-HotelState $running
     if ((Test-Path (Get-RecordFile)) -or (Test-Path "$HotelRoot/cms/storage/framework/down")) { throw 'The pause stayed.' }
 
+    # Another account of this PC could change the hotel. After the update it can only read it.
+    $web = "$HotelRoot/hotel-files"
+    New-Item -ItemType Directory -Force -Path $PhpDir, "$web/c_images/album1584", "$web/gamedata", "$HotelRoot/emulator/plugins/.data", "$HotelRoot/client/plugins/own" | Out-Null
+    foreach ($file in "$PhpDir/php.exe", "$web/gamedata/ExternalTexts.json", "$HotelRoot/client/plugins/own/plugin.json", "$HotelRoot/emulator/plugins/own.dll") { Set-Content $file 'old' }
+    $password = "Aa1!$(New-Secret 20)"
+    $secure = ConvertTo-SecureString $password -AsPlainText -Force
+    New-LocalUser -Name visitor -Password $secure | Out-Null
+    Add-LocalGroupMember -SID 'S-1-5-32-545' -Member visitor -ErrorAction SilentlyContinue
+    $visitor = New-Object pscredential "$env:COMPUTERNAME\visitor", $secure
+    function Invoke-Visitor($Command) {
+        $process = Start-Process cmd.exe -ArgumentList "/c $Command" -Credential $visitor -WorkingDirectory $env:windir -WindowStyle Hidden -Wait -PassThru
+        return $process.ExitCode
+    }
+    $targets = "$PhpDir\php.exe", "$HotelRoot\new.txt", "$HotelRoot\emulator\Plus Emulator.exe", "$HotelRoot\emulator\plugins\own.dll", "$HotelRoot\emulator\new.dll",
+        "$HotelRoot\cms\artisan", "$HotelRoot\client\index.html", "$HotelRoot\hotel-files\gamedata\ExternalTexts.json"
+    function Get-VisitorWrites { foreach ($target in $targets) { if ((Invoke-Visitor "echo x>>`"$target`"") -eq 0) { $target } } }
+    $open = @(Get-VisitorWrites)
+    Write-Host "Before: another account could change $($open.Count) of $($targets.Count) files."
+    if ($open.Count -ne $targets.Count) { throw "This check cannot find open folders: $($open -join ', ')" }
+    Remove-Item "$HotelRoot\new.txt", "$HotelRoot\emulator\new.dll"
+    Set-Content "$HotelRoot/client/index.html" 'client'
+    function Get-ClientPage { return (Get-ProbeResult @('-sS', '-w', ' %{http_code}', 'https://hotel.test/index.html')).Output -replace '\s+', ' ' }
+    $before = Get-ClientPage
+    if ($before -ne 'client 200') { throw "This check cannot read the client through IIS: $before" }
+    # A folder that such an account made is its own, so it could open it again.
+    Run icacls.exe "$HotelRoot\client" /setowner visitor /Q
+    # The owner added these folders to the settings of Plus Manager and of the website.
+    New-Item -ItemType Directory -Force -Path "$web/sounds", "$HotelRoot/cms/public/badges" | Out-Null
+    Set-EnvValue "$StateDir/manager/.env" 'ASSET_ROOTS' "$(Get-EnvValue "$StateDir/manager/.env" 'ASSET_ROOTS'),Audio=C:/Hotel/hotel-files/sounds"
+    Sql "CREATE TABLE IF NOT EXISTS website_settings (``key`` VARCHAR(255), value TEXT); INSERT INTO website_settings VALUES ('badge_path_filesystem', 'C:\\Hotel\\cms\\public\\badges');" 'plus'
+    Protect-HotelFolders
+    Get-Content $script:Log -Tail 25 | Write-Host
+    $open = @(Get-VisitorWrites)
+    if ($open.Count) { throw "Another account can still change: $($open -join ', ')" }
+    if ((Invoke-Visitor "icacls `"$HotelRoot\client`" /grant visitor:F") -eq 0) { throw 'Another account can still change the rights of the client.' }
+    if ((Invoke-Visitor "type `"$HotelRoot\client\index.html`"") -ne 0) { throw 'Another account can no longer read the client.' }
+    Write-Host ((& icacls.exe $HotelRoot) -join "`n")
+    function Assert-Rights($Path, $Account) {
+        $rules = @((Get-Acl "$HotelRoot/$Path").Access | Where-Object { "$($_.IdentityReference)" -eq $Account -and $_.AccessControlType -eq 'Allow' -and ($_.FileSystemRights -band 'Modify') -eq 'Modify' })
+        if (-not $rules.Count) { throw "$Account cannot change $Path" }
+    }
+    foreach ($path in 'emulator/plugins', 'emulator/plugins/own.dll', 'client/plugins/own/plugin.json', 'hotel-files/gamedata/ExternalTexts.json', 'hotel-files/c_images/album1584', 'hotel-files/sounds') { Assert-Rights $path 'NT SERVICE\PlusManager' }
+    foreach ($path in 'hotel-files/gamedata/ExternalTexts.json', 'hotel-files/c_images/album1584', 'cms/public/badges') { Assert-Rights $path 'IIS APPPOOL\Hotel' }
+    foreach ($path in '', 'client/index.html', 'emulator/Plus Emulator.exe') { Assert-Rights $path 'NT AUTHORITY\SYSTEM'; Assert-Rights $path 'BUILTIN\Administrators' }
+    # IIS still serves the client.
+    $after = Get-ClientPage
+    if ($after -ne $before) { throw "IIS answered '$before' for the client before, and '$after' now." }
+    # Rights that the owner of the hotel gives later stay.
+    Run icacls.exe $HotelRoot /grant 'visitor:(OI)(CI)M' /Q
+    Protect-HotelFolders
+    if ((Invoke-Visitor "echo x>`"$HotelRoot\new.txt`"") -ne 0) { throw 'The rights that the owner gave are gone.' }
+    Run icacls.exe $HotelRoot /remove:g visitor /Q
+    Remove-Item "$HotelRoot\new.txt"
+
     # A rollback puts the files, their permissions and the database back, and leaves the stopped emulator stopped.
     Set-HotelPermissions
     Set-CmsPermissions
@@ -195,13 +249,19 @@ try {
     Remove-Item (Get-RecordFile)
     Set-Content "$HotelRoot/client/index.html" 'changed'
     Sql 'CREATE TABLE plus.after_backup (id INT);'
+    # The restored settings name this folder again.
+    Sql "UPDATE website_settings SET value = 'C:/Hotel/hotel-files/c_images/album1584' WHERE ``key`` = 'badge_path_filesystem'" 'plus'
+    Run icacls.exe "$HotelRoot\cms\public\badges" /remove:g 'IIS AppPool\Hotel' /Q
     Invoke-Rollback
     if ($script:RollbackError) { throw "The rollback failed: $script:RollbackError" }
+    Assert-Rights 'cms/public/badges' 'IIS APPPOOL\Hotel'
     if ((Get-Content "$HotelRoot/client/index.html") -ne 'client') { throw 'The rollback did not restore the client.' }
     if ("$(Sql "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'plus' AND table_name = 'after_backup'")".Trim() -ne '0') { throw 'The rollback did not restore the database.' }
     $restored = @(Get-Permissions)
     if (Compare-Object $permissions $restored) { throw "The rollback changed permissions: $($restored -join '; ')" }
     if ((Get-Content "$HotelRoot/.previous/file") -ne 'mine') { throw 'The rollback removed a folder of the owner.' }
+    $open = @(Get-VisitorWrites)
+    if ($open.Count) { throw "After the rollback another account can change: $($open -join ', ')" }
     if (Get-ChildItem $HotelRoot -Force -Filter '.update-*') { throw 'The rollback left its work folder.' }
     # A restore closes the settings of the website before they go to their place.
     $unpacked = Join-Path $HotelRoot '.restore'

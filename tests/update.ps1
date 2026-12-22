@@ -144,7 +144,9 @@ function Assert-HotelRuns([string[]]$OwnerStopped = @()) {
 }
 function tar.exe { & tar @args }
 function Set-HotelPermissions { $Calls.Add('permissions') }
+function Grant-WebsiteFolders { $Calls.Add("website folders after $(@($Calls)[-1])") }
 function Set-CmsPermissions { $Calls.Add('cms permissions') }
+function Protect-HotelFolders { $Calls.Add('close folders') }
 # Windows does not allow moving a folder while a program uses a file in it; the first moves of a locked folder fail.
 $script:LockedMoves = @{}
 function Move-Folder($From, $To) {
@@ -393,6 +395,7 @@ try {
     Assert ((Get-Tree $HotelRoot) -ceq $original) 'A failed migration left changed files'
     Assert ((Get-Snapshots).Count -eq 1) 'A failed migration did not keep its backup'
     Assert ($Calls -contains 'restore database' -and $RestoredSql.Contains('CREATE TABLE `users`')) 'The database was not restored from the backup'
+    Assert ($Calls -contains 'website folders after restore database') 'The restored settings of the website got no rights'
     Assert-HotelRuns
     # What the owner stopped before the update stays stopped.
     $script:Stopped['PlusEMU'] = $true; $script:Stopped['website'] = $true
@@ -434,6 +437,7 @@ try {
     Assert ((Test-Path (Join-Path (Join-Path (Join-Path $emulator 'plugins') 'MyPlugin') 'MyPlugin.dll')) -and (Test-Path (Join-Path (Join-Path $emulator 'backups') 'before-migration.sql'))) 'Plugins or emulator backups were lost'
     Assert ($Calls -contains "migrate $emulator") 'The migration did not run in the emulator folder'
     Assert ($Calls -contains 'permissions') 'Permissions were not applied again'
+    Assert ($Calls.IndexOf('close folders') -gt $Calls.LastIndexOf('permissions')) 'The hotel folders were not closed after the update'
     Assert ((Get-Text (Join-Path $client 'index.html')) -eq 'client client-v2.0.0') 'The new client was not installed'
     Assert ((Test-Path (Join-Path (Join-Path $client 'assets') 'index-client-v2.0.0.js')) -and -not (Test-Path (Join-Path (Join-Path $client 'assets') 'index-old.js'))) 'Old client bundles were kept'
     Assert ((Test-Path (Join-Path $client 'ads.txt')) -and (Test-Path (Join-Path (Join-Path $client 'plugins') 'mine.js'))) 'Client files were lost'

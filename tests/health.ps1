@@ -260,6 +260,11 @@ try {
     Assert-Problem 'Backups'
     New-Item -ItemType Directory (Join-Path $NightlyRoot '20261024-040000-001') | Out-Null
     Assert-Ok
+    # A backup without some files is a problem until the next complete one.
+    Set-Content (Join-Path $NightlyRoot '20261024-040000-001/missing.txt') 'emulator/plugins/a.db', 'emulator/plugins/b.db'
+    Assert-Problem 'Backups: The newest backup misses 2 file(s)'
+    New-Item -ItemType Directory (Join-Path $NightlyRoot '20261024-100000-001') | Out-Null
+    Assert-Ok
     Get-ChildItem $NightlyRoot | Remove-Item -Recurse -Force
     Assert-Ok
     (Get-Item $BackupScript).LastWriteTime = (Get-Date).AddHours(-13)
