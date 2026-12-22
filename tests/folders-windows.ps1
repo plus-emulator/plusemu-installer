@@ -81,13 +81,13 @@ try {
     # Rights that somebody gave a group by hand stay and are reported.
     $manual = 'C:\Manual'
     New-Item -ItemType Directory -Path $manual | Out-Null
-    Run icacls.exe $manual /grant '*S-1-5-32-547:(OI)(CI)M' /Q
+    Run icacls.exe $manual /grant '*S-1-5-32-547:(OI)(CI)M' '*S-1-1-0:(W)' /Q
     Close-Folder $manual
     $kept = (Get-Item $manual).GetAccessControl('Access').GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]) |
         Where-Object { $_.IdentityReference.Value -eq 'S-1-5-32-547' -and ($_.FileSystemRights -band 'Modify') -eq 'Modify' }
     Assert $kept 'The rights that somebody gave a group are gone.'
     Assert ((Get-Content $script:Log -Raw).Contains("Another account can change: $manual (S-1-5-32-547)")) 'The owner does not hear about the rights of the group.'
-    Assert (-not (Test-VisitorWrite "$manual\new.txt")) 'Another account can still change a folder with rights of a group.'
+    Assert ((Get-Content $script:Log -Raw).Contains("Another account can change: $manual (S-1-1-0)")) 'The owner does not hear about a small right of a group.'
 
     # A folder that is made again is closed again.
     Remove-Item $PhpDir -Recurse -Force

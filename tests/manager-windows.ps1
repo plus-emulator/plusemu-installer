@@ -206,7 +206,7 @@ try {
     # The owner added these folders to the settings of Plus Manager and of the website.
     New-Item -ItemType Directory -Force -Path "$web/sounds", "$HotelRoot/cms/public/badges" | Out-Null
     Set-EnvValue "$StateDir/manager/.env" 'ASSET_ROOTS' "$(Get-EnvValue "$StateDir/manager/.env" 'ASSET_ROOTS'),Audio=C:/Hotel/hotel-files/sounds"
-    Set-EnvValue "$HotelRoot/cms/.env" 'HOTEL_FILE_ROOTS' 'C:/Hotel/cms/public/badges'
+    Sql "CREATE TABLE IF NOT EXISTS website_settings (``key`` VARCHAR(255), value TEXT); INSERT INTO website_settings VALUES ('badge_path_filesystem', 'C:\\Hotel\\cms\\public\\badges');" 'plus'
     Protect-HotelFolders
     Get-Content $script:Log -Tail 25 | Write-Host
     $open = @(Get-VisitorWrites)

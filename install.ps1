@@ -2497,15 +2497,15 @@ function Close-Folder($Dir) {
     $readOnly = 0x1200A9
     $genericRead = -1610612736
     $denied = @(); $allowed = @()
-    $defaults = Get-FolderRights (Split-Path $folder.FullName -Parent)
+    $defaults = Get-InheritedRights (Split-Path $folder.FullName -Parent)
     foreach ($ace in $raw.DiscretionaryAcl) {
         # 0x10 marks an inherited rule.
         $inherited = [int]$ace.AceFlags -band 0x10
         $ace.AceFlags = [Security.AccessControl.AceFlags]([int]$ace.AceFlags -band 0xEF)
         if ("$($ace.AceQualifier)" -ne 'AccessAllowed') { $denied += $ace; continue }
         $sid = $ace.SecurityIdentifier.Value
-        # A right that the drive does not give was given by hand, so it stays. Close-OldFiles reports it.
-        if ((Test-BroadGroup $sid) -and ($inherited -or -not ((Get-FullMask $ace.AccessMask) -band -bnot [int]$defaults[$sid]))) {
+        # A right that is not a copy of one of the drive was given by hand, so it stays. Close-OldFiles reports it.
+        if ((Test-BroadGroup $sid) -and ($inherited -or "$sid $(Get-FullMask $ace.AccessMask)" -in $defaults)) {
             $ace.AccessMask = if ($ace.AccessMask -band 0x10000000) { $readOnly } else { $ace.AccessMask -band ($readOnly -bor $genericRead) }
             if (-not $ace.AccessMask) { continue }
         }
@@ -2540,14 +2540,13 @@ function Get-FullMask([int]$Mask) {
     return $full
 }
 
-# What each account may do in this folder.
-function Get-FolderRights($Dir) {
+# The rights that a new folder gets from this one, as "account mask".
+function Get-InheritedRights($Dir) {
     $raw = New-Object Security.AccessControl.RawSecurityDescriptor -ArgumentList (Get-Item $Dir -Force).GetAccessControl('Access').GetSecurityDescriptorBinaryForm(), 0
-    $rights = @{}
     foreach ($ace in $raw.DiscretionaryAcl) {
-        if ("$($ace.AceQualifier)" -eq 'AccessAllowed') { $rights[$ace.SecurityIdentifier.Value] = [int]$rights[$ace.SecurityIdentifier.Value] -bor (Get-FullMask $ace.AccessMask) }
+        # 2 marks a rule for the folders in this one.
+        if ("$($ace.AceQualifier)" -eq 'AccessAllowed' -and ([int]$ace.AceFlags -band 2)) { "$($ace.SecurityIdentifier.Value) $(Get-FullMask $ace.AccessMask)" }
     }
-    return $rights
 }
 
 # A folder that is made again is another folder.
@@ -2608,6 +2607,8 @@ function Protect-HotelFolders {
         if (-not (Test-Path $list) -or (Get-FolderId (Get-Item $HotelRoot)) -notin @(Get-Content $list)) {
             Say "  Closing $HotelRoot and $PhpDir for the other accounts of this PC. This is done once and can take a few minutes."
             Set-HotelPermissions
+            # Without these rights the folder stays open, and the next update tries again.
+            Grant-WebsiteFolders
             if (Test-ManagerInstalled) { Grant-ManagerAccess (Join-Path $StateDir 'manager') }
         }
         foreach ($dir in $HotelRoot, $PhpDir) { if (Test-Path $dir) { Close-Folder $dir } }
@@ -2617,29 +2618,70 @@ function Protect-HotelFolders {
     }
 }
 
-# The owner can add folders of the hotel to the settings of the website and of Plus Manager. Folders outside the hotel keep their own rights.
-function Grant-AddedFolders($Identity, $EnvFile, $Key) {
-    if (-not (Test-Path $EnvFile)) { return }
-    $root = [IO.Path]::GetFullPath($HotelRoot)
-    foreach ($entry in (Get-EnvValue $EnvFile $Key).Split(',')) {
-        $value = $entry.Substring($entry.IndexOf('=') + 1).Trim().Replace('\\', '\')
-        try {
-            if (-not $value -or -not [IO.Path]::IsPathRooted($value)) { continue }
-            $path = [IO.Path]::GetFullPath($value).TrimEnd('\', '/')
-            if (-not "$path$([IO.Path]::DirectorySeparatorChar)".StartsWith("$root$([IO.Path]::DirectorySeparatorChar)", 'OrdinalIgnoreCase')) { continue }
-            if ((Test-Path -LiteralPath $path -PathType Container) -and -not (Test-LinkedFolder $path)) { Run icacls.exe $path /grant:r "${Identity}:(OI)(CI)M" /Q }
-        } catch { Write-Log "$Identity got no rights on ${value}: $_" }
+# The owner can name other folders of the hotel in the settings of the website and of Plus Manager.
+# Folders outside the hotel keep their own rights, and folders with programs never become writable this way.
+function Grant-AddedFolder($Identity, $Folder) {
+    try {
+        if (-not $Folder -or -not [IO.Path]::IsPathRooted($Folder)) { return }
+        $root = [IO.Path]::GetFullPath($HotelRoot)
+        $path = [IO.Path]::GetFullPath($Folder).TrimEnd('\', '/')
+        $separator = [IO.Path]::DirectorySeparatorChar
+        if (-not "$path$separator".StartsWith("$root$separator", 'OrdinalIgnoreCase')) { return }
+        $inside = $path.Substring($root.Length).Trim('\', '/')
+        if ($inside -in '', 'cms', 'client' -or ($inside -split '[\\/]')[0] -in 'emulator', 'atom-rust', 'atom-nuxt', 'atom-services') {
+            Write-Once "  $path has programs of the hotel, so $Identity gets no extra rights there. Use a folder in $HotelRoot\hotel-files for uploads."
+            return
+        }
+        if (-not (Test-Path -LiteralPath $path -PathType Container)) { Write-Log "$Identity has a folder in its settings that does not exist: $path"; return }
+        if (-not (Test-LinkedFolder $path)) { Run icacls.exe $path /grant:r "${Identity}:(OI)(CI)M" /Q }
+    } catch {
+        Write-Log "Rights on ${Folder}: $_"
+        Write-Once "  $Identity got no rights on $Folder, so it may not be able to save files there. See $script:Log"
     }
 }
 
-# A linked folder can be anywhere on the PC, so its rights stay as they are.
-function Test-LinkedFolder($Path) {
-    if (-not ((Get-Item -LiteralPath $Path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $false }
-    if ($Path -notin $script:LinkedFolders) {
-        $script:LinkedFolders = @($script:LinkedFolders) + $Path
-        Say "  $Path is a link to another folder, so its rights stay as they are." 'Yellow'
+# The folders outside hotel-files where housekeeping saves badges, ads and texts.
+function Grant-WebsiteFolders {
+    if (-not (Test-Path (Join-Path $HotelRoot 'cms'))) { return }
+    # As hex, because the text of a console has no fixed encoding.
+    $rows = Sql "SELECT CONCAT(``key``, ' ', HEX(CONVERT(value USING utf8mb4))) FROM website_settings WHERE ``key`` IN ('badge_path_filesystem', 'ads_path_filesystem', 'nitro_external_texts_file', 'flash_external_texts_file')" 'plus'
+    foreach ($row in $rows) {
+        $key, $hex = "$row".Trim() -split ' '
+        if (-not $hex) { continue }
+        $path = [Text.Encoding]::UTF8.GetString([byte[]]@([regex]::Matches($hex, '..') | ForEach-Object { [Convert]::ToByte($_.Value, 16) })).Trim()
+        if ($key -like '*_file') { $path = $path -replace '[\\/][^\\/]*$', '' }
+        $files = [IO.Path]::GetFullPath((Join-Path $HotelRoot 'hotel-files'))
+        if ("$path/".Replace('\', '/') -notlike "$($files.Replace('\', '/'))/*") { Grant-AddedFolder 'IIS AppPool\Hotel' $path }
     }
-    return $true
+}
+
+# The folders in ASSET_ROOTS="Name=folder,Name=folder".
+function Get-ManagerRoots($EnvFile) {
+    if (-not (Test-Path $EnvFile)) { return }
+    $line = [IO.File]::ReadAllLines($EnvFile) | Where-Object { $_ -match '^\s*(export\s+)?ASSET_ROOTS\s*=' } | Select-Object -Last 1
+    if (-not $line) { return }
+    $value = $line.Substring($line.IndexOf('=') + 1).Trim()
+    if ($value -match '^(["''])(.*?)\1') { $value = $Matches[2] } else { $value = $value -replace '\s+#.*$', '' }
+    foreach ($entry in $value.Split(',')) { if ($entry.Contains('=')) { $entry.Substring($entry.IndexOf('=') + 1).Trim().Replace('\\', '\') } }
+}
+
+# A folder behind a link can be anywhere on the PC, so its rights stay as they are.
+function Test-LinkedFolder($Path) {
+    $root = [IO.Path]::GetFullPath($HotelRoot)
+    for ($dir = [IO.Path]::GetFullPath($Path); $dir -and $dir -ne $root; $dir = Split-Path $dir -Parent) {
+        if ((Get-Item -LiteralPath $dir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            Write-Once "  $dir is a link to another folder, so its rights stay as they are."
+            return $true
+        }
+    }
+    return $false
+}
+
+# The same rights are given more than once in a run.
+function Write-Once($Text) {
+    if ($Text -in $script:Told) { return }
+    $script:Told = @($script:Told) + $Text
+    Say $Text 'Yellow'
 }
 
 # IIS needs to read the website, and write Atom's storage and cache.
@@ -2661,7 +2703,7 @@ function Set-HotelPermissions {
     # Housekeeping saves badges, ads and texts in the folders of hotel-files that its settings name.
     $files = Join-Path $HotelRoot 'hotel-files'
     if (Test-Path $files) { Run icacls.exe $files /grant 'IIS AppPool\Hotel:(OI)(CI)M' /Q }
-    Grant-AddedFolders 'IIS AppPool\Hotel' (Join-Path (Join-Path $HotelRoot 'cms') '.env') 'HOTEL_FILE_ROOTS'
+    try { Grant-WebsiteFolders } catch { Write-Log "The folders in the settings of the website: $_" }
     # The logo generator saves new logos there as the site.
     $images = "$HotelRoot\cms\public\assets\images"
     if (Test-Path $images) {
@@ -6382,7 +6424,8 @@ function Grant-ManagerAccess($Dir) {
         if (-not (Test-Path $path)) { New-Item -ItemType Directory -Path $path -Force | Out-Null }
         if (-not (Test-LinkedFolder $path)) { Run icacls.exe $path /grant:r "${identity}:(OI)(CI)M" /Q }
     }
-    Grant-AddedFolders $identity "$Dir/.env" 'ASSET_ROOTS'
+    foreach ($folder in Get-ManagerRoots "$Dir/.env") { Grant-AddedFolder $identity $folder }
+    if (Test-LinkedFolder (Join-Path $HotelRoot 'emulator/manager')) { return }
     $link = Join-Path $HotelRoot 'emulator/Config/figuredata.xml'
     $figure = Join-Path $HotelRoot 'emulator/manager/figuredata.xml'
     if ((Get-Item $figure -Force -ErrorAction SilentlyContinue).LinkType) { throw "Check the linked Manager file $figure." }

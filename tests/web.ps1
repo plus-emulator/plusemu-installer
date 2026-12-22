@@ -154,10 +154,15 @@ try {
     Reset-Iis
     New-Item -ItemType Directory -Force -Path "$HotelRoot\cms\public\assets\images" | Out-Null
     New-Item -ItemType Directory -Force -Path "$HotelRoot\hotel-files" | Out-Null
-    New-Item -ItemType Directory -Force -Path (Join-Path $HotelRoot 'cms'), (Join-Path $HotelRoot 'badges') | Out-Null
-    [IO.File]::WriteAllText((Join-Path (Join-Path $HotelRoot 'cms') '.env'), "HOTEL_FILE_ROOTS=$HotelRoot/badges, /elsewhere`n")
+    foreach ($name in 'cms', 'badges', 'texts', 'emulator') { New-Item -ItemType Directory -Force -Path (Join-Path $HotelRoot $name) | Out-Null }
+    function Sql {
+        $settings = [ordered]@{ badge_path_filesystem = "$HotelRoot/badges"; ads_path_filesystem = "$HotelRoot/emulator"; nitro_external_texts_file = "$HotelRoot/texts/ExternalTexts.json"; flash_external_texts_file = '/elsewhere/texts.txt' }
+        foreach ($key in $settings.Keys) { "$key $(([Text.Encoding]::UTF8.GetBytes($settings[$key]) | ForEach-Object { $_.ToString('X2') }) -join '')" }
+    }
     & $hotelPermissions
     Assert ($script:Calls -contains "icacls.exe $([IO.Path]::GetFullPath("$HotelRoot/badges")) /grant:r IIS AppPool\Hotel:(OI)(CI)M /Q") 'The site cannot save in the folder that its settings add'
+    Assert ($script:Calls -contains "icacls.exe $([IO.Path]::GetFullPath("$HotelRoot/texts")) /grant:r IIS AppPool\Hotel:(OI)(CI)M /Q") 'The site cannot save its texts'
+    Assert (-not ($script:Calls -like "icacls.exe $([IO.Path]::GetFullPath("$HotelRoot/emulator")) *")) 'The site can change the emulator'
     Assert (-not ($script:Calls -like '*elsewhere*')) 'A folder outside the hotel got rights'
     $logos = "$HotelRoot\cms\public\assets\images\generated-logos"
     Assert (Test-Path $logos) 'The logo folder is missing'
