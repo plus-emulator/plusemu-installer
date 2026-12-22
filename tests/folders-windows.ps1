@@ -29,8 +29,10 @@ try {
     # The rights of this folder leave administrators out.
     $private = "$HotelRoot\emulator\plugins\private"
     New-Item -ItemType Directory -Path $private | Out-Null
-    Run icacls.exe $private /inheritance:r /grant:r 'visitor:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' /Q
+    Set-Content "$private\inside.txt" 'x'
+    Run icacls.exe "$private\inside.txt" /setowner visitor /Q
     Run icacls.exe $private /setowner visitor /Q
+    Run icacls.exe $private /inheritance:r /grant:r 'visitor:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' /Q
     Run icacls.exe "$HotelRoot\many" /grant 'visitor:(OI)(CI)M' /Q
     foreach ($number in 1..10000) { [IO.File]::WriteAllText("$HotelRoot\many\$number.txt", 'x') }
     $targets = "$HotelRoot\new.txt", "$deep\visitor.dll", "$deep\new.dll", "$HotelRoot\client\index.html"
@@ -42,6 +44,7 @@ try {
     $log = Get-Content $script:Log -Raw
     $sid = (Get-LocalUser visitor).SID.Value
     foreach ($path in "$HotelRoot\many", $private) { Assert ($log.Contains("Another account can change: $path ($sid)")) "The owner does not hear about the rights on $path" }
+    Assert ((Get-Acl "$private\inside.txt").GetOwner([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-32-544') 'A file in the private folder still belongs to another account.'
     Assert ((Get-Item $private).GetAccessControl('Owner').GetOwner([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-32-544') 'The private folder still belongs to another account.'
     foreach ($target in $targets) { Assert (-not (Test-VisitorWrite $target)) "Another account can still change $target" }
     Assert (-not (Test-Visitor "icacls `"$deep\visitor.dll`" /grant visitor:F")) 'Another account can still change the rights of its old file.'

@@ -2547,7 +2547,9 @@ function Close-OldFiles($Folder, $User) {
             try { $rights = $item.GetAccessControl('Access, Owner') }
             catch {
                 # An administrator can take a folder whose rights leave administrators out.
-                Run icacls.exe $item.FullName /setowner '*S-1-5-32-544' /Q
+                Run takeown.exe /F $item.FullName /A
+                $rule = if ($item -is [IO.DirectoryInfo]) { '*S-1-5-32-544:(OI)(CI)F' } else { '*S-1-5-32-544:F' }
+                Run icacls.exe $item.FullName /grant $rule /Q
                 $rights = $item.GetAccessControl('Access, Owner')
             }
             $owner = $rights.GetOwner([Security.Principal.SecurityIdentifier]).Value
