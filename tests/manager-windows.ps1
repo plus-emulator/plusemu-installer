@@ -36,7 +36,7 @@ New-Service -Name PlusEMU -BinaryPathName "`"$env:windir\System32\cmd.exe`" /c e
 $cert = New-SelfSignedCertificate -DnsName 'hotel.test','*.hotel.test' -CertStoreLocation Cert:\LocalMachine\My
 Export-Certificate -Cert $cert -FilePath "$Downloads/hotel.cer" | Out-Null
 Import-Certificate -FilePath "$Downloads/hotel.cer" -CertStoreLocation Cert:\LocalMachine\Root | Out-Null
-New-Website -Name Hotel -PhysicalPath "$HotelRoot/client" -HostHeader hotel.test -Port 443 -Ssl -SslFlags 1 | Out-Null
+New-Website -Name Hotel -PhysicalPath "$HotelRoot\client" -HostHeader hotel.test -Port 443 -Ssl -SslFlags 1 | Out-Null
 (Get-WebBinding -Name Hotel -Protocol https).AddSslCertificate($cert.Thumbprint, 'My')
 
 function Add-Name($Name) {
