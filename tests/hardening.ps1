@@ -24,6 +24,7 @@ try {
     $BackupScript = Join-Path $StateDir 'plusemu-backup.ps1'
     $BackupLog = Join-Path $StateDir 'backup.log'
     $KeepNightly = 7
+    $KeepBackups = 3
     $BackupLockWait = 3600
     $script:Log = $BackupLog
     $script:Step = 0; $TotalSteps = 11
