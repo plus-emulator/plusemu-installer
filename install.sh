@@ -35,6 +35,7 @@
 # Choose again on an installed hotel: sudo plusemu-update --themes
 # --rust (or PLUSEMU_BACKEND=rust) makes the website with Atom Nuxt and atom-rust instead of Atom CMS. Atom CMS stays
 # for housekeeping only. Switch an installed hotel with: sudo plusemu-update --rust. There is no way back to PHP.
+# Change the website theme of an installed hotel: sudo plusemu-update --website-theme atom|dusk|official
 set -Eeuo pipefail
 shopt -u patsub_replacement 2> /dev/null || true # bash 5.2 would expand "&" in template values
 
@@ -488,18 +489,21 @@ wait_for_emulator() {
 
 install_update_command() {
     mkdir -p "$(dirname "$UPDATE_COMMAND")"
-    cat > "$UPDATE_COMMAND" <<EOF
+    # The running update command still reads its file, so the new one takes its place as a whole.
+    cat > "$UPDATE_COMMAND.new" <<EOF
 #!/usr/bin/env bash
 # Installed by the PlusEMU installer. Updates the emulator, the Volt client and the hotel files with the newest installer:
 #   sudo plusemu-update [--check] [--yes] [--update-cms] [--assets] [--rollback]
 # Atom CMS updates only with: sudo plusemu-update --update-cms
+# Change the website theme: sudo plusemu-update --website-theme atom|dusk|official
 set -euo pipefail
 script=\$(mktemp)
 trap 'rm -f "\$script"' EXIT
 curl -fsSL "https://raw.githubusercontent.com/$INSTALLER_REPO/$INSTALLER_REF/install.sh" -o "\$script"
 bash "\$script" update "\$@"
 EOF
-    chmod 755 "$UPDATE_COMMAND"
+    chmod 755 "$UPDATE_COMMAND.new"
+    mv -f "$UPDATE_COMMAND.new" "$UPDATE_COMMAND"
 }
 
 # ---------------------------------------------------------------- steps
@@ -630,7 +634,7 @@ select_theme() { # sets HOTEL_THEME from PLUSEMU_THEME or the answer, and dusk o
         return
     fi
     local choice later=' You can switch later in Housekeeping.'
-    if rust_on; then later=''; fi
+    if rust_on; then later=' You can switch later with: sudo plusemu-update --website-theme <theme>'; fi
     say "  Website themes: 1) Atom  2) Dusk  3) Official (looks like Habbo).$later"
     while true; do
         ask choice "Website theme (1, 2 or 3)" "2"
@@ -6250,6 +6254,7 @@ create_snapshot() { # create_snapshot [with the hotel files: 0|1] [with the webs
             die "The backup of the website failed. Nothing was changed. Details: $LOG"
     fi
     if [ -f "$VERSIONS_FILE" ]; then cp "$VERSIONS_FILE" "$partial/versions.env"; fi
+    if [ -d "$HOTEL_ROOT/atom-nuxt" ]; then echo "${HOTEL_THEME:-dusk}" > "$partial/theme.txt"; fi
     sums=$(cd "$partial" && sha256sum -- *)
     printf '%s\n' "$sums" > "$partial/SHA256SUMS"
     check_snapshot "$partial" || die "The backup is not complete. Nothing was changed. Details: $LOG"
@@ -6363,6 +6368,11 @@ restore_snapshot() { # restore_snapshot <backup dir> <restore the database: 0|1>
         replace_file "$VERSIONS_FILE" < "$snapshot/versions.env" || return 1
     else
         rm -f "$VERSIONS_FILE"
+    fi
+    # The pages of Atom Nuxt are built for one theme, so the saved theme goes back with them.
+    if listed atom-nuxt "$parts" && [ -f "$snapshot/theme.txt" ]; then
+        HOTEL_THEME=$(cat "$snapshot/theme.txt")
+        sed -i "s/^HOTEL_THEME=.*/HOTEL_THEME='$HOTEL_THEME'/" "$STATE_FILE" || return 1
     fi
     if [ ! -d "$HOTEL_ROOT/atom-rust" ] && [ -f "$UNIT_DIR/atom-rust.service" ]; then
         systemctl disable --now atom-rust atom-nuxt || true
@@ -6746,6 +6756,67 @@ switch_to_rust() { # --rust on an installed PHP hotel: the website moves to Atom
     say ""
 }
 
+php_website_theme() { # php_website_theme <theme>: Atom CMS shows this theme. It is built first when the website does not have it yet.
+    local theme=$1 cms=$HOTEL_ROOT/cms
+    TOTAL_STEPS=1
+    step "Changing the website theme to $theme"
+    if [ ! -f "$cms/public/build/$theme/manifest.json" ]; then
+        # Without its own build folder, the build would replace the theme that visitors see now.
+        grep -qs buildDirectory "$cms/resources/themes/$theme/vite.config.js" ||
+            die "Your Atom CMS is too old to change to the $theme theme. Nothing was changed. Update Atom CMS first: sudo plusemu-update --update-cms"
+        (cd "$cms" && { [ -f node_modules/.package-lock.json ] || npm ci --no-audit --no-fund; } && npm run "build:$theme") ||
+            die "The $theme website theme did not build. The website keeps its theme. Details: $LOG"
+    fi
+    sql plus -e "UPDATE website_settings SET value = '$theme' WHERE \`key\` = 'theme'" < /dev/null
+    HOTEL_THEME=$theme
+    save_state
+    (cd "$cms" && php artisan optimize:clear)
+    optimize_cms
+    website_theme_changed "$theme"
+}
+
+rust_website_theme() { # rust_website_theme <theme>: the pages of the installed Atom Nuxt release that are built for this theme
+    say ""
+    say "${bold}Change the website theme to $1${reset}"
+    say "  The pages of the website (Atom Nuxt $ATOM_NUXT) are replaced by the ones with this theme."
+    say "  ${yellow}Pages that you built yourself are replaced too.${reset} A backup of the pages is made first."
+    say "  The website is offline for a few seconds. Players stay in the hotel."
+    confirm_update "Change the theme now?"
+    WORK=$(mktemp -d "$HOTEL_ROOT/.update.XXXXXX")
+    TOTAL_STEPS=3
+
+    step "Downloading the $1 theme"
+    stage_atom_nuxt "$ATOM_NUXT" "$1" "$WORK/atom-nuxt"
+
+    step "Backing up the website"
+    begin_record
+    record_services atom-nuxt || die "$PAUSE_PROBLEM Nothing was changed. Try again later. Details: $LOG"
+    create_snapshot 0 0 atom-nuxt
+    ok "Saved in $SNAPSHOT"
+    UPDATE_BACKUP=$SNAPSHOT
+
+    step "Installing the $1 theme"
+    record_change atom-nuxt
+    stop_services atom-nuxt || die "$PAUSE_PROBLEM"
+    install_atom_nuxt "$WORK/atom-nuxt"
+    HOTEL_THEME=$1
+    save_state
+    if listed atom-nuxt "$UPDATE_RAN"; then start_service atom-nuxt || die "Atom Nuxt didn't start. See: journalctl -u atom-nuxt -n 100"; fi
+    # From here the new theme stays, whatever happens.
+    record_step checking
+    resume_hotel || true
+    prune_snapshots
+    not_started || exit 1
+    website_theme_changed "$1"
+}
+
+website_theme_changed() { # website_theme_changed <theme>
+    say ""
+    say "${green}${bold}✓ Your website now has the $1 theme.${reset} Visitors see it when they reload the page. Updates keep it."
+    say "  Change it again at any time with: sudo plusemu-update --website-theme <theme>, with theme one of: atom dusk official"
+    say ""
+}
+
 find_latest_cms() { # find_latest_cms [emulator dir]: sets latest_cms, and cms_state to new, current, kept (the emulator is too old for a new one) or unknown (could not check)
     local commit
     cms_state=unknown
@@ -6764,7 +6835,7 @@ find_latest_cms() { # find_latest_cms [emulator dir]: sets latest_cms, and cms_s
 }
 
 update_main() {
-    local check=0 action='' arg folder latest_emulator latest_client latest_assets latest_rust='' latest_nuxt='' latest_cms=''
+    local check=0 action='' arg theme='' folder latest_emulator latest_client latest_assets latest_rust='' latest_nuxt='' latest_cms=''
     local update_emulator=0 update_client=0 update_assets=0 update_rust=0 update_nuxt=0 update_cms=0 with_cms=0
     local update_database=0 cms_state='' cms_changes=0 cms_commits=0 cms_command='sudo plusemu-update --update-cms' scope=''
     while [ "$#" -gt 0 ]; do
@@ -6776,7 +6847,7 @@ update_main() {
             --update-cms) with_cms=1 ;;
             --with-assets) ;; # the hotel files are always updated now; older guides still name this option
             --setup-backups) die "Run --setup-backups on its own." ;;
-            --assets | --rollback | --rust | --install-camera | --with-air | --themes | --language | --language=*)
+            --assets | --rollback | --rust | --install-camera | --with-air | --themes | --language | --language=* | --website-theme | --website-theme=*)
                 [ -z "$action" ] || die "Run $action and ${arg%%=*} separately."
                 action=${arg%%=*}
                 if [ "$action" = --language ]; then
@@ -6789,9 +6860,18 @@ update_main() {
                     if [[ -z $LANGUAGE_OPTION || $LANGUAGE_OPTION == -* ]]; then
                         die "Usage: plusemu-update --language <code>, with code one of: $LANGUAGES"
                     fi
+                elif [ "$action" = --website-theme ]; then
+                    if [ "$arg" = --website-theme ]; then
+                        theme=${1:-}
+                        if [ "$#" -gt 0 ]; then shift; fi
+                    else
+                        theme=${arg#*=}
+                    fi
+                    theme=${theme,,}
+                    [[ $theme == @(atom|dusk|official) ]] || die "Usage: plusemu-update --website-theme <theme>, with theme one of: atom dusk official"
                 fi
                 ;;
-            *) die "Unknown option: $arg. Usage: plusemu-update [--check] [--yes] [--assets] [--rollback] [--setup-backups] [--install-camera] [--install-manager] [--update-manager] [--update-cms] [--with-air] [--language <code>] [--themes] [--rust]" ;;
+            *) die "Unknown option: $arg. Usage: plusemu-update [--check] [--yes] [--assets] [--rollback] [--setup-backups] [--install-camera] [--install-manager] [--update-manager] [--update-cms] [--with-air] [--language <code>] [--themes] [--website-theme <theme>] [--rust]" ;;
         esac
     done
     if [[ $check == 1 && -n $action && $action != --assets ]]; then
@@ -6842,6 +6922,10 @@ update_main() {
 
     if [ "$action" = --rust ]; then
         switch_to_rust
+        return
+    fi
+    if [ "$action" = --website-theme ]; then
+        if rust_on; then rust_website_theme "$theme"; else php_website_theme "$theme"; fi
         return
     fi
     if [ "$action" = --rollback ]; then

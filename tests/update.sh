@@ -1653,6 +1653,15 @@ LATEST_EMULATOR=v4.1.0 LATEST_CLIENT=v5.0.0 LATEST_ATOM=v1.3.0
 for name in mariadb-dump runuser php sql; do eval "$(declare -f "real_$name" | sed '1s/^real_//')"; done
 unset -f mv
 
+# The update command replaces its own file while it runs, so the running one keeps reading what it started with.
+printf 'the running command\n' > "$UPDATE_COMMAND"
+exec 8< "$UPDATE_COMMAND"
+install_update_command
+[ "$(cat <&8)" = 'the running command' ]
+exec 8<&-
+[ "$(stat -c %a "$UPDATE_COMMAND")" = 755 ] && bash -n "$UPDATE_COMMAND" && grep -q ' update "$@"' "$UPDATE_COMMAND"
+[ -z "$(find "${UPDATE_COMMAND%/*}" -name 'plusemu-update.*')" ]
+
 # ---------------------------------------------------------------- a new install
 
 (

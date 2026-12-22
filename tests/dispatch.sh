@@ -25,7 +25,7 @@ expect_status() {
     fi
 }
 
-for action in --rollback --rust --install-camera --with-air --themes --language=nl --install-manager --update-manager --setup-backups; do
+for action in --rollback --rust --install-camera --with-air --themes --language=nl --website-theme=official --install-manager --update-manager --setup-backups; do
     expect_status 1 update --check "$action"
     expect_status 1 update "$action" --check
     expect_status 1 update --assets "$action"
@@ -33,6 +33,11 @@ done
 expect_status 1 update --language de --check
 expect_status 1 update --language --check
 expect_status 1 update --language de --themes
+expect_status 1 update --website-theme
+expect_status 1 update --website-theme --yes
+expect_status 1 update --website-theme habbo
+expect_status 1 update --website-theme official --themes
+expect_status 1 --website-theme official
 expect_status 1 update --rust --rollback --yes
 expect_status 1 update --with-air --unknown
 expect_status 1 --install-camera --local
@@ -41,6 +46,8 @@ expect_status 1 --remote-database off --rust
 expect_status 42 update --check --assets --yes
 expect_status 42 update --with-assets --check
 expect_status 42 update --rust --yes
+expect_status 42 update --website-theme official --yes
+expect_status 42 update --website-theme=Dusk
 expect_status 42 --local --rust --with-air --language nl
 expect_status 43 --install-camera
 expect_status 44 update --with-air

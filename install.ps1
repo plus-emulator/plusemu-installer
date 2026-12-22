@@ -37,8 +37,9 @@
 # Choose again on an installed hotel: plusemu-update -Themes
 # -Rust (or PLUSEMU_BACKEND=rust) makes the website with Atom Nuxt and atom-rust instead of Atom CMS. Atom CMS stays
 # for housekeeping only. Switch an installed hotel with: plusemu-update -Rust. There is no way back to PHP.
+# Change the website theme of an installed hotel: plusemu-update -WebsiteTheme atom|dusk|official
 
-param([string]$GuideMode, [switch]$Local, [switch]$Update, [switch]$Check, [switch]$Yes, [switch]$Rollback, [switch]$Assets, [switch]$WithAssets, [switch]$InstallManager, [switch]$UpdateManager, [switch]$UpdateCms, [switch]$InstallCamera, [switch]$WithAir, [string]$Language, [switch]$Themes, [switch]$Rust, [switch]$SetupBackups)
+param([string]$GuideMode, [switch]$Local, [switch]$Update, [switch]$Check, [switch]$Yes, [switch]$Rollback, [switch]$Assets, [switch]$WithAssets, [switch]$InstallManager, [switch]$UpdateManager, [switch]$UpdateCms, [switch]$InstallCamera, [switch]$WithAir, [string]$Language, [switch]$Themes, [string]$WebsiteTheme, [switch]$Rust, [switch]$SetupBackups)
 
 if ($args.Count) { throw "Unknown option: $($args[0])" }
 # The update keeps its own $updateCms, and PowerShell names ignore case.
@@ -46,12 +47,15 @@ $CmsRequested = [bool]$UpdateCms
 if ($PSBoundParameters.ContainsKey('Language') -and (-not $Language -or $Language.StartsWith('-'))) {
     throw 'Give -Language a language code, for example -Language de.'
 }
-if (-not $Update -and ($Check -or $Assets -or $Rollback -or $Themes -or $Yes -or $WithAssets -or $UpdateCms)) {
+if ($PSBoundParameters.ContainsKey('WebsiteTheme') -and $WebsiteTheme -notin 'atom', 'dusk', 'official') {
+    throw 'Give -WebsiteTheme one of the themes atom, dusk or official, for example -WebsiteTheme official.'
+}
+if (-not $Update -and ($Check -or $Assets -or $Rollback -or $Themes -or $WebsiteTheme -or $Yes -or $WithAssets -or $UpdateCms)) {
     throw 'Use these update options with plusemu-update or run install.ps1 -Update.'
 }
 if ($Update -or $InstallManager -or $UpdateManager -or $InstallCamera -or $SetupBackups) {
     if ($Local -or $GuideMode) { throw 'Use -Local and -GuideMode only when installing the hotel.' }
-    $actions = @($InstallManager, $UpdateManager, $InstallCamera, $SetupBackups, $Rollback, $Assets, $Rust, $WithAir, $Themes, $Language | Where-Object { $_ })
+    $actions = @($InstallManager, $UpdateManager, $InstallCamera, $SetupBackups, $Rollback, $Assets, $Rust, $WithAir, $Themes, $WebsiteTheme, $Language | Where-Object { $_ })
     if ($actions.Count -gt 1) { throw 'Run each hotel action separately.' }
     if ($Check -and $actions.Count -and -not $Assets) { throw 'Use -Check alone or with -Assets.' }
 }
@@ -782,6 +786,7 @@ function Write-UpdateCommand {
 # Atom CMS updates only with: plusemu-update -UpdateCms
 # Switch the hotel's language: plusemu-update -Language <code>
 # Choose the client themes: plusemu-update -Themes
+# Change the website theme: plusemu-update -WebsiteTheme atom|dusk|official
 # Add Plus Manager: plusemu-update -InstallManager
 # Update Plus Manager: plusemu-update -UpdateManager
 # Choose local or Cloudflare R2 backups: plusemu-update -SetupBackups
@@ -1685,7 +1690,7 @@ function Select-Theme($Backend) {
         if (-not $theme) { throw "Unknown theme: $preset. Choose 1 (atom), 2 (dusk) or 3 (official)." }
         return $theme
     }
-    $later = if ($Backend -eq 'rust') { '' } else { ' You can switch later in Housekeeping.' }
+    $later = if ($Backend -eq 'rust') { ' You can switch later with: plusemu-update -WebsiteTheme <theme>' } else { ' You can switch later in Housekeeping.' }
     Write-Host "  Website themes: 1) Atom  2) Dusk  3) Official (looks like Habbo).$later"
     while ($true) {
         $theme = Get-ThemeName (Ask 'Website theme (1, 2 or 3)' '2')
@@ -1700,8 +1705,14 @@ function Get-AtomThemeOption {
     $table = "$(Sql "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'plus' AND table_name = 'website_installation'")".Trim()
     $done = if ($table -eq '1') { "$(Sql 'SELECT COUNT(*) FROM website_installation WHERE completed = 1' 'plus')".Trim() } else { '0' }
     if ($done -eq '1') { return @() }
-    $theme = if ("$($state.Theme)") { "$($state.Theme)" } else { 'dusk' }
-    return "--theme=$theme"
+    return "--theme=$(Get-SavedWebsiteTheme)"
+}
+
+function Get-SavedWebsiteTheme { if ("$($state.Theme)") { return "$($state.Theme)" } return 'dusk' }
+
+function Save-WebsiteTheme($Theme) {
+    $state | Add-Member -MemberType NoteProperty -Name Theme -Value $Theme -Force
+    Save-State
 }
 
 # Run in the website folder. Older websites share one build folder, so the active theme builds last.
@@ -1945,9 +1956,8 @@ function Expand-AtomRelease($Repo, $Version, $Asset, $Dir, $Check) {
 
 function Expand-AtomRust($Version, $Dir) { Expand-AtomRelease $AtomRustRepo $Version 'atom-rust-windows-x86_64.zip' $Dir 'atom-rust.exe' }
 
-function Expand-AtomNuxt($Version, $Dir) {
-    $theme = if ("$($state.Theme)") { "$($state.Theme)" } else { 'dusk' }
-    Expand-AtomRelease $AtomNuxtRepo $Version "atom-nuxt-$theme.tar.gz" $Dir (Join-Path (Join-Path '.output' 'server') 'index.mjs')
+function Expand-AtomNuxt($Version, $Dir, $Theme = (Get-SavedWebsiteTheme)) {
+    Expand-AtomRelease $AtomNuxtRepo $Version "atom-nuxt-$Theme.tar.gz" $Dir (Join-Path (Join-Path '.output' 'server') 'index.mjs')
 }
 
 # atom-rust's .env, from the release's example, with the hotel's settings and the website's key.
@@ -5041,6 +5051,7 @@ function New-Snapshot($WithHotelFiles, $WithCms, [string[]]$Only) {
         New-Archive (Join-Path $partial 'cms.tar.gz') @('cms') @('cms/.env', 'cms/artisan') @('cms/node_modules', 'cms/public/storage', 'cms/storage/framework/down', 'cms/storage/framework/maintenance.php')
     }
     if (Test-Path $VersionsFile) { Copy-Item $VersionsFile (Join-Path $partial 'versions.json') }
+    if (Test-Path (Join-Path $HotelRoot 'atom-nuxt')) { Set-Content (Join-Path $partial 'theme.txt') (Get-SavedWebsiteTheme) }
     Set-Content (Join-Path $partial 'SHA256SUMS') @(Get-ChildItem $partial -File | ForEach-Object { "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)" })
     $problem = Get-SnapshotProblem $partial
     if ($problem) { throw "The backup is not complete: $problem Nothing was changed. Run plusemu-update again." }
@@ -5183,6 +5194,9 @@ function Restore-Snapshot($Snapshot, $RestoreDatabase, [string[]]$Parts) {
         Save-Versions
     } elseif (Test-Path (Join-Path $Snapshot 'versions.json')) { Write-WholeFile $VersionsFile ([IO.File]::ReadAllText((Join-Path $Snapshot 'versions.json'))) }
     else { Remove-Item $VersionsFile -ErrorAction SilentlyContinue }
+    # The pages of Atom Nuxt are built for one theme, so the saved theme goes back with them.
+    $savedTheme = Join-Path $Snapshot 'theme.txt'
+    if ('atom-nuxt' -in $Parts -and (Test-Path $savedTheme)) { Save-WebsiteTheme "$(Get-Content $savedTheme)" }
     if ($envChanged -or 'cms' -in $folders) { Optimize-Cms }
     if (-not (Test-Path (Join-Path $HotelRoot 'atom-rust'))) {
         # A switch that did not finish goes back to the PHP website.
@@ -5898,7 +5912,80 @@ function Switch-ToRust {
     Say ''
 }
 
-function Invoke-Update([switch]$Check, [switch]$Yes, [switch]$Rollback, [switch]$Assets, [switch]$Rust, [switch]$SetupBackups) {
+# Atom CMS shows this theme. It is built first when the website does not have it yet.
+function Set-PhpWebsiteTheme($Theme) {
+    $script:TotalSteps = 1
+    $script:Step = 0
+    Step "Changing the website theme to $Theme"
+    $cms = Join-Path $HotelRoot 'cms'
+    if (-not (Test-Path (Join-Path $cms "public/build/$Theme/manifest.json"))) {
+        # Without its own build folder, the build would replace the theme that visitors see now.
+        $config = Join-Path $cms "resources/themes/$Theme/vite.config.js"
+        if (-not (Test-Path $config) -or -not (Select-String -Path $config -Pattern 'buildDirectory' -SimpleMatch -Quiet)) {
+            throw "Your Atom CMS is too old to change to the $Theme theme. Nothing was changed. Update Atom CMS first: plusemu-update -UpdateCms"
+        }
+        $npm = Join-Path (Split-Path (Get-NodeExe)) 'npm.cmd'
+        Push-Location $cms
+        try {
+            if (-not (Test-Path 'node_modules/.package-lock.json')) { Run $npm ci --no-audit --no-fund }
+            Run $npm run "build:$Theme"
+        } catch {
+            throw "The $Theme website theme did not build. The website keeps its theme. Details: $script:Log"
+        } finally {
+            Pop-Location
+        }
+    }
+    Sql "UPDATE website_settings SET value = '$Theme' WHERE ``key`` = 'theme'" 'plus' | Out-Null
+    Save-WebsiteTheme $Theme
+    Optimize-Cms
+    Show-WebsiteThemeChanged $Theme
+}
+
+# The pages of the installed Atom Nuxt release that are built for this theme.
+function Set-RustWebsiteTheme($Theme) {
+    $version = $script:Versions.AtomNuxt
+    Say ''
+    Say "Change the website theme to $Theme" 'White'
+    Say "  The pages of the website (Atom Nuxt $version) are replaced by the ones with this theme."
+    Say '  Pages that you built yourself are replaced too. A backup of the pages is made first.' 'Yellow'
+    Say '  The website is offline for a few seconds. Players stay in the hotel.'
+    Confirm-Update 'Change the theme now?'
+    New-WorkFolder
+    $script:TotalSteps = 3
+    $script:Step = 0
+
+    Step "Downloading the $Theme theme"
+    $new = Join-Path $script:Work 'atom-nuxt'
+    Expand-AtomNuxt $version $new $Theme
+
+    Step 'Backing up the website'
+    New-Record
+    Save-ServiceStates 'AtomNuxt'
+    $snapshot = New-Snapshot $false $false 'atom-nuxt'
+    Ok "Saved in $snapshot"
+    $script:Record.Backup = $snapshot
+
+    Step "Installing the $Theme theme"
+    Install-Folder $new 'atom-nuxt'
+    Save-WebsiteTheme $Theme
+    Set-HotelPermissions
+    if ('AtomNuxt' -in $script:Record.Ran) { Start-HotelPart 'AtomNuxt' }
+    # From here the new theme stays, whatever happens.
+    Set-RecordStep 'checking'
+    Resume-Hotel
+    Remove-OldSnapshots
+    Show-NotStarted
+    Show-WebsiteThemeChanged $Theme
+}
+
+function Show-WebsiteThemeChanged($Theme) {
+    Say ''
+    Say "Your website now has the $Theme theme. Visitors see it when they reload the page. Updates keep it." 'Green'
+    Say '  Change it again at any time with: plusemu-update -WebsiteTheme <theme>, with theme one of: atom dusk official'
+    Say ''
+}
+
+function Invoke-Update([switch]$Check, [switch]$Yes, [switch]$Rollback, [switch]$Assets, [switch]$Rust, [switch]$SetupBackups, [string]$WebsiteTheme) {
     Assert-Administrator
     if (-not (Test-Path $StateFile)) { throw 'No hotel from the PlusEMU installer was found on this server. Install one first.' }
     New-Item -ItemType Directory -Force -Path $StateDir, $Downloads | Out-Null
@@ -5938,6 +6025,10 @@ function Invoke-Update([switch]$Check, [switch]$Yes, [switch]$Rollback, [switch]
             }
             if (-not (Test-Path (Join-Path (Join-Path $HotelRoot 'emulator') 'Plus Emulator.exe'))) { throw 'No hotel from the PlusEMU installer was found on this server. Install one first.' }
             if ($Rust) { Switch-ToRust }
+            elseif ($WebsiteTheme) {
+                $theme = $WebsiteTheme.ToLowerInvariant()
+                if (Test-RustBackend) { Set-RustWebsiteTheme $theme } else { Set-PhpWebsiteTheme $theme }
+            }
             elseif ($Rollback) { if ($script:RolledBack) { Show-NotStarted } else { Restore-LastBackup } }
             elseif ($Assets) {
                 Update-HotelFiles -Check:$Check
@@ -6757,7 +6848,7 @@ try {
     } elseif ($Update -and $Language) {
         Invoke-SetLanguage
     } elseif ($Update) {
-        Invoke-Update -Check:$Check -Yes:$Yes -Rollback:$Rollback -Assets:$Assets -Rust:$Rust
+        Invoke-Update -Check:$Check -Yes:$Yes -Rollback:$Rollback -Assets:$Assets -Rust:$Rust -WebsiteTheme $WebsiteTheme
     } else {
         $setupToken = Read-SetupToken
         Test-Prerequisites

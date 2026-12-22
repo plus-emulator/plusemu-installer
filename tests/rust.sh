@@ -186,6 +186,7 @@ expect_terminal 'Atom Nuxt'
 # Housekeeping cannot switch the Nuxt theme.
 expect_terminal 'Website themes'
 expect_no_terminal 'switch later in Housekeeping'
+expect_terminal 'plusemu-update --website-theme'
 # A rerun keeps the Rust website without being told again, and never goes back to PHP.
 (server_answers; ask_questions)
 [ "$(state BACKEND)" = rust ]
@@ -631,6 +632,57 @@ cp -a "$HOTEL_ROOT" "$TEST_DIR/php-hotel"
 cp "$VERSIONS_FILE" "$TEST_DIR/php-versions"
 # The state file is from an installer before the setup guide modes.
 unset GUIDE_TOKEN GUIDE_MODE
+# ---------------------------------------------------------------- the website theme of a PHP hotel
+
+cp "$STATE_FILE" "$TEST_DIR/php-state"
+theme_change() { grep -qF "UPDATE website_settings SET value = '$1' WHERE \`key\` = 'theme'" "$CALLS"; }
+for theme in atom dusk official; do
+    mkdir -p "$cms/resources/themes/$theme"
+    printf 'laravel({ buildDirectory: "build/%s" })\n' "$theme" > "$cms/resources/themes/$theme/vite.config.js"
+done
+mkdir -p "$cms/public/build/official"
+touch "$cms/public/build/official/manifest.json"
+# A theme that is already built only needs the setting.
+: > "$CALLS"
+run_update --website-theme official --yes
+theme_change official
+expect_call 'php artisan optimize:clear'
+expect_no_call '^npm |^systemctl |^dump'
+[ "$(state HOTEL_THEME)" = official ]
+# The other themes are built first. The packages can be missing after a rollback, or incomplete after a killed run.
+[ -d "$cms/node_modules" ] && [ ! -e "$cms/node_modules/.package-lock.json" ]
+: > "$CALLS"
+run_update --website-theme atom --yes
+[ "$(call_line '^npm ci')" -lt "$(call_line '^npm run build:atom$')" ]
+[ "$(call_line '^npm run build:atom$')" -lt "$(call_line 'UPDATE website_settings')" ]
+# Complete packages are not installed again.
+touch "$cms/node_modules/.package-lock.json"
+: > "$CALLS"
+run_update --website-theme dusk --yes
+expect_call 'npm run build:dusk'
+expect_no_call '^npm ci'
+run_update --website-theme atom --yes
+# A theme that does not build changes nothing.
+npm_code=$(declare -f npm)
+npm() { return 1; }
+: > "$CALLS"
+fails_update --website-theme dusk --yes
+eval "$npm_code"
+# An older Atom CMS builds every theme over the one that visitors see, or lacks the theme. It stays as it is.
+printf 'laravel({})\n' > "$cms/resources/themes/dusk/vite.config.js"
+rm -r "$cms/public/build/official" "$cms/resources/themes/official"
+for theme in dusk official; do
+    : > "$TEST_DIR/terminal"
+    fails_update --website-theme "$theme" --yes
+    expect_terminal '--update-cms'
+done
+expect_no_call 'UPDATE website_settings|^npm '
+[ "$(state HOTEL_THEME)" = atom ]
+rm -rf "$HOTEL_ROOT"
+cp -a "$TEST_DIR/php-hotel" "$HOTEL_ROOT"
+cp "$TEST_DIR/php-state" "$STATE_FILE"
+rm -f "$BACKUP_COMMAND" "$UPDATE_COMMAND"
+
 mkdir -p "$(dirname "$BACKUP_COMMAND")"
 printf 'old backup command\n' > "$BACKUP_COMMAND"
 
@@ -855,6 +907,45 @@ eval "$port_answers_code"
 rm "$TEST_DIR/stopped/atom-nuxt"
 run_update --yes
 all_run
+
+# ---------------------------------------------------------------- the website theme of a Rust hotel
+
+# Only the pages change, in the installed version. A newer release waits for the next update.
+make_nuxt_release v6.0.0
+LATEST_NUXT=v6.0.0
+: > "$CALLS"
+run_update --website-theme official --yes
+[ "$(nuxt_version)" = 'nuxt v5.0.0 official' ]
+[ "$(state HOTEL_THEME)" = official ]
+grep -qx "ATOM_NUXT='v5.0.0'" "$VERSIONS_FILE"
+expect_no_call 'DROP DATABASE|^dump|UPDATE website_settings|systemctl .*(atom-rust|plusemu)$'
+all_run
+[ -z "$(find "$HOTEL_ROOT" -maxdepth 1 -name '.update.*')" ]
+# A rollback brings the pages and the saved theme back, so the next update does not change the theme again.
+run_update --rollback --yes
+[ "$(nuxt_version)" = 'nuxt v5.0.0 dusk' ] && [ "$(state HOTEL_THEME)" = dusk ]
+run_update --rollback --yes
+[ "$(nuxt_version)" = 'nuxt v5.0.0 official' ] && [ "$(state HOTEL_THEME)" = official ]
+run_update --yes
+[ "$(nuxt_version)" = 'nuxt v6.0.0 official' ]
+all_run
+# When the pages do not start, the previous theme comes back.
+port_answers() { [ "$1" != 3100 ] || [ "$(nuxt_version)" != 'nuxt v6.0.0 atom' ]; }
+fails_update --website-theme atom --yes
+eval "$port_answers_code"
+[ "$(nuxt_version)" = 'nuxt v6.0.0 official' ] && [ "$(state HOTEL_THEME)" = official ]
+all_run
+# A download that fails changes nothing.
+rm "$(release_dir atom-nuxt v6.0.0)/atom-nuxt-atom.tar.gz"
+fails_update --website-theme atom --yes
+[ "$(nuxt_version)" = 'nuxt v6.0.0 official' ] && [ "$(state HOTEL_THEME)" = official ]
+all_run
+# A website that the owner stopped stays stopped.
+touch "$TEST_DIR/stopped/atom-nuxt"
+run_update --website-theme dusk --yes
+[ "$(nuxt_version)" = 'nuxt v6.0.0 dusk' ]
+[ "$(stopped_services)" = atom-nuxt ]
+rm "$TEST_DIR/stopped/atom-nuxt"
 
 # ---------------------------------------------------------------- website settings on a Rust hotel
 

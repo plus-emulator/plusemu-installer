@@ -661,7 +661,7 @@ curl -fsSL https://raw.githubusercontent.com/plus-emulator/plusemu-installer/mai
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/plus-emulator/plusemu-installer/main/install.ps1))) -Rust
 ```
 
-`PLUSEMU_BACKEND=rust` does the same, and `PLUSEMU_BACKEND=php` picks PHP without the question. The [website theme](#unattended-installs) question picks the Atom Nuxt theme. It works for servers and for a [local install](#local-install). The releases are built for x86_64 only.
+`PLUSEMU_BACKEND=rust` does the same, and `PLUSEMU_BACKEND=php` picks PHP without the question. The [website theme](#unattended-installs) question picks the Atom Nuxt theme. Change it later with [`--website-theme`](#website-theme). It works for servers and for a [local install](#local-install). The releases are built for x86_64 only.
 
 **Switch an installed PHP hotel:**
 ```bash
@@ -725,6 +725,24 @@ git rebase v1.2.0   # the new release; plusemu-update --check shows it
 
 Then build and copy again as above. The installer downloads the source code only once. A Rust hotel from installer 2.8.0 gets it with its next `plusemu-update`.
 
+## Website theme
+
+The website has three themes: `atom`, `dusk` and `official` (looks like Habbo). Change the theme of an installed hotel with one command:
+
+```bash
+sudo plusemu-update --website-theme official
+```
+```powershell
+plusemu-update -WebsiteTheme official
+```
+
+It works for the PHP and the Rust website, and updates keep the theme. Players stay in the hotel. Nothing else is updated.
+
+- **PHP website:** you can also change `theme` in Housekeeping, under CMS settings. The command builds the theme first when the website does not have it yet. Atom CMS before v1.9.1 cannot change its theme safely, so the command stops and asks you to [update Atom CMS](#one-command-updates) first.
+- **Rust website:** use the command. The `theme` setting in Housekeeping does not change this website. The command makes a backup of the pages and replaces them with the ones for the new theme, in the version you have. The website is offline for a few seconds. Pages that you [built yourself](#change-the-rust-website) are replaced too. If the new pages do not start, the old ones come back.
+
+This is the theme of the website. For the look of the game windows, see [Client themes](#client-themes).
+
 ## One-command updates
 
 Hotels set up with this installer update the emulator, the client and the hotel files in place, on Linux and on Windows. Atom CMS updates only when you ask for it with `--update-cms` (Windows: `-UpdateCms`), because many owners change its files.
@@ -769,7 +787,7 @@ plusemu-update -UpdateCms
   - Killed before the database was changed: it puts the old files back, leaves the database alone and starts the hotel.
   - Killed while the database was being changed: it changes nothing and leaves the hotel as it is, because someone can have played since then. Go back to the backup with the `rollback` option. The update says since when progress is lost then.
   - Killed after the new emulator was started: it keeps the new version, because players can have been in the hotel. It starts the hotel and says how to go back with `rollback`, and since when progress is lost then.
-- Backs up the database, emulator, client and hotel files to `/var/backups/plusemu/` or `C:\ProgramData\PlusEMU\backups\` (newest 3 kept). When Atom CMS changes, the backup holds the website folder too, without `node_modules`. The backup of an update that changes only the client or Atom Nuxt holds only those folders, without the database. The newest 3 of these small backups are kept too, and they never replace a backup of the whole hotel. Before the update changes anything, it checks that it can read the whole backup, and that a backup of the whole hotel has the most important files and tables. The backup has a list of checksums (`SHA256SUMS`), which a restore checks first.
+- Backs up the database, emulator, client and hotel files to `/var/backups/plusemu/` or `C:\ProgramData\PlusEMU\backups\` (newest 3 kept). When Atom CMS changes, the backup holds the website folder too, without `node_modules`. The backup of an update that changes only the client or Atom Nuxt holds only those folders, without the database. So does the backup of a new [website theme](#website-theme) on a Rust hotel. The newest 3 of these small backups are kept too, and they never replace a backup of the whole hotel. Before the update changes anything, it checks that it can read the whole backup, and that a backup of the whole hotel has the most important files and tables. The backup has a list of checksums (`SHA256SUMS`), which a restore checks first.
 - Installs the new versions and runs the database migrations.
 - Installs the newest hotel files pack (furniture, clothing, effects, badges, texts, icons, sounds, about 550 MB) whenever it changed, so the hotel never misses stock content. Files you added to `hotel-files` stay. The emulator's clothing data (`Config/figuredata.xml`) is replaced by the release's one that matches the pack.
 - Keeps your `Config/` and `configuration/` files and anything you added. New settings are added, your own values stay.
@@ -794,6 +812,7 @@ plusemu-update -UpdateCms
 - `with-air`: turn on the AIR client, without updating anything. Later updates keep it on (see [Habbo AIR client](#habbo-air-client)).
 - `language <code>`: switch the hotel's language, without updating anything. Later updates keep it (see [Hotel language](#hotel-language)).
 - `themes`: choose the [client looks](#client-themes) again, without updating or downloading anything. Later updates keep the choice.
+- `website-theme <theme>`: change the theme of the website to `atom`, `dusk` or `official`, without updating anything. Later updates keep it (see [Website theme](#website-theme)).
 - `rust`: switch the website of a PHP hotel to Atom Nuxt and atom-rust, without updating anything else (see [Rust website](#rust-website)).
 - `rollback`: restore the last backup. It checks the backup first and stops before any change when a part is missing or damaged. Backups from older installer versions have no checksums, so it checks only that they are readable and hold the most important files and tables. The emulator and the website stop while it works. The database goes back too, so progress since then is lost. The backup of an update that changed only the client or Atom Nuxt brings back only those folders: the database stays, and players stay in the hotel. A rollback is not undone when the emulator does not answer after it: the hotel keeps the restored version, and the rollback says which log to read. The client themes and their settings go back too, and so does the choice of client looks. When the backup holds the website, Atom CMS and its uploads go back too. A website backup from an older installer version can miss uploads, so the uploads from before the rollback stay in a `cms-uploads-<time>` folder in the hotel folder.
 - `assets`: hotel files only, without stopping the emulator. Adds every stock file the hotel lacks and leaves the files it already has as they are. Only the `gamedata` index (clothing, effects, products, texts) is replaced; the previous one is kept in the backups folder as `gamedata-<version>`. Run the full update afterwards when new clothing does not show: the emulator's clothing data comes with it.
@@ -906,6 +925,9 @@ sudo plusemu-update --rollback
 # Choose the client themes again
 sudo plusemu-update --themes
 
+# Change the website theme
+sudo plusemu-update --website-theme official
+
 # Switch the website to Atom Nuxt and atom-rust
 sudo plusemu-update --rust
 ```
@@ -917,6 +939,7 @@ plusemu-update -UpdateCms
 plusemu-update -Assets
 plusemu-update -Rollback
 plusemu-update -Themes
+plusemu-update -WebsiteTheme official
 plusemu-update -Rust
 ```
 
@@ -995,7 +1018,7 @@ To install without questions, set the answers in environment variables:
 | `PLUSEMU_HOTEL_NAME` | Hotel name |
 | `PLUSEMU_ADMIN_USER` | Admin username (default `admin`) |
 | `PLUSEMU_ADMIN_EMAIL` | Admin email (default `admin@<domain>`, or `admin@localhost.test` for a local install) |
-| `PLUSEMU_THEME` | Website theme: `1` or `atom`, `2` or `dusk` (default), `3` or `official`. All three are built, so you can switch later in Housekeeping, under CMS settings, `theme`. |
+| `PLUSEMU_THEME` | Website theme: `1` or `atom`, `2` or `dusk` (default), `3` or `official`. Change it later with [`plusemu-update --website-theme`](#website-theme). |
 | `PLUSEMU_YES=1` | Skip the confirmation question |
 | `PLUSEMU_CLIENT_THEMES` | The [client looks](#client-themes) that players can pick: `all`, or ids separated by commas. `standard` is the built-in look, for example `standard,liquid-glass,cyberpunk`. A list without `standard` turns the standard look off, for example `cyberpunk`. At least one look must stay on: `none` or a list with no ids stops the run with a message and changes nothing. Works for installs, updates and `--themes`. Without it, a run with no terminal keeps the last choice (all looks the first time). |
 | `PLUSEMU_MANAGER=1` | Add Plus Manager to a new [Linux](#plus-manager-on-linux) or [Windows](#plus-manager-on-windows) hotel. Use `0` to skip it. |
