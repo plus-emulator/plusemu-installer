@@ -207,6 +207,7 @@ try {
     Assert ("$(Select-Theme 'php' 6>&1)".Contains('switch later in Housekeeping')) 'A PHP hotel is not told it can switch the theme'
     $text = "$(Select-Theme 'rust' 6>&1)"
     Assert ($text.Contains('Website themes') -and -not $text.Contains('Housekeeping')) "A Rust hotel is told: $text"
+    Assert ($text.Contains('plusemu-update -WebsiteTheme')) "A Rust hotel is not told how to switch the theme: $text"
 
     # ---------------------------------------------------------------- Atom CMS on a PHP hotel, the settings of a server
 
@@ -237,6 +238,49 @@ try {
     }
     $script:Latest = @{ $EmulatorRepo = 'v1'; $ClientRepo = 'v1' }
     New-Releases 'v0.1.0'
+
+    # ---------------------------------------------------------------- the website theme of a PHP hotel
+
+    function Get-SavedTheme { return (Get-Content $StateFile -Raw | ConvertFrom-Json).Theme }
+    $sql = ${function:Sql}
+    function Sql($Query) { $script:Calls.Add("sql $Query"); return '0' }
+    $official = Join-Path $cms 'public/build/official'
+    New-Item -ItemType Directory -Force -Path $official | Out-Null
+    Set-Content (Join-Path $official 'manifest.json') '{}'
+    foreach ($theme in 'atom', 'dusk', 'official') {
+        New-Item -ItemType Directory -Force -Path (Join-Path $cms "resources/themes/$theme") | Out-Null
+        Set-Content (Join-Path $cms "resources/themes/$theme/vite.config.js") "laravel({ buildDirectory: `"build/$theme`" })"
+    }
+    # A theme that is already built only needs the setting.
+    $script:Calls.Clear()
+    Invoke-Update -Yes -WebsiteTheme Official *> $null
+    Assert ($script:Calls -contains "sql UPDATE website_settings SET value = 'official' WHERE ``key`` = 'theme'") "The theme was not set: $($script:Calls -join '; ')"
+    Assert ($script:Calls -match 'artisan optimize:clear') 'The website still has the old theme in its cache'
+    Assert (-not ($script:Calls -match 'npm|Service|emulator|website$|dump')) "The theme change did more than set the theme: $($script:Calls -join '; ')"
+    Assert ((Get-SavedTheme) -ceq 'official') 'The theme was not saved'
+    # The other themes are built first. The packages can be missing after a rollback, or incomplete after a killed run.
+    $script:Calls.Clear()
+    Invoke-Update -Yes -WebsiteTheme atom *> $null
+    $order = foreach ($text in 'npm.cmd ci', 'npm.cmd run build:atom', 'UPDATE website_settings') { $script:Calls.FindIndex([Predicate[string]] { param($call) $call.Contains($text) }) }
+    Assert ($order[0] -ge 0 -and $order[0] -lt $order[1] -and $order[1] -lt $order[2]) "Wrong order: $($script:Calls -join '; ')"
+    # Complete packages are not installed again.
+    $installed = Join-Path $cms 'node_modules/.package-lock.json'
+    Set-Content $installed '{}'
+    $script:Calls.Clear()
+    Invoke-Update -Yes -WebsiteTheme atom *> $null
+    Assert (($script:Calls -match 'npm.cmd run build:atom') -and -not ($script:Calls -match 'npm.cmd ci')) "Complete packages were installed again: $($script:Calls -join '; ')"
+    # An older Atom CMS builds every theme over the one that visitors see, or lacks the theme. It stays as it is.
+    Remove-Item $official, (Join-Path $cms 'resources/themes/official') -Recurse
+    Set-Content (Join-Path $cms 'resources/themes/dusk/vite.config.js') 'laravel({})'
+    $script:Calls.Clear()
+    foreach ($theme in 'dusk', 'official') { Assert-Throws { Invoke-Update -Yes -WebsiteTheme $theme } '-UpdateCms' }
+    Assert (-not ($script:Calls -match 'UPDATE|npm') -and (Get-SavedTheme) -eq 'atom') 'A theme that the website cannot build was switched on'
+    Remove-Item $installed -Force
+    Remove-Item (Join-Path $cms 'resources') -Recurse
+    Set-Item function:Sql $sql
+    $state.Theme = 'dusk'
+    Save-State
+    $script:Calls.Clear()
 
     # ---------------------------------------------------------------- switching an installed PHP hotel
 
@@ -463,6 +507,46 @@ try {
     Assert ((Get-NuxtVersion) -eq 'nuxt v0.5.0' -and $script:Services.AtomNuxt.Status -eq 'Stopped') 'The recovery started Atom Nuxt or kept the new version'
     Start-Service AtomNuxt
     Invoke-Update -Yes *> $null
+    Assert-AllRun
+
+    # ---------------------------------------------------------------- the website theme of a Rust hotel
+
+    function New-ThemeRelease($Tag, $Theme) {
+        $nuxt = Join-Path $testDir "build-nuxt-$Tag-$Theme"
+        New-Item -ItemType Directory -Force -Path (Join-Path $nuxt '.output/server') | Out-Null
+        Set-Content (Join-Path $nuxt '.output/server/index.mjs') "nuxt $Tag $Theme"
+        & tar -czf (Join-Path $Releases "$Tag-atom-nuxt-$Theme.tar.gz") -C $nuxt .output
+    }
+    foreach ($theme in 'atom', 'dusk', 'official') { New-ThemeRelease 'v0.6.0' $theme }
+    # Only the pages change, in the installed version. A newer release waits for the next update.
+    New-Releases 'v0.7.0'
+    New-ThemeRelease 'v0.7.0' 'official'
+    $script:Latest[$AtomRustRepo] = 'v0.2.0'
+    $script:Calls.Clear()
+    Invoke-Update -Yes -WebsiteTheme official *> $null
+    Assert ((Get-NuxtVersion) -eq 'nuxt v0.6.0 official' -and (Get-SavedTheme) -eq 'official') "The theme did not change: $(Get-NuxtVersion)"
+    Assert ((Get-Content $VersionsFile -Raw | ConvertFrom-Json).AtomNuxt -eq 'v0.6.0') 'The theme change changed the version'
+    Assert (-not ($script:Calls -match 'Service AtomRust|emulator|website$|dump|restore database')) "The theme change touched more than Atom Nuxt: $($script:Calls -join '; ')"
+    Assert-AllRun
+    # A rollback brings the pages and the saved theme back, so the next update does not change the theme again.
+    Invoke-Update -Yes -Rollback *> $null
+    Assert ((Get-NuxtVersion) -eq 'nuxt v0.6.0' -and (Get-SavedTheme) -eq 'dusk') 'The rollback did not bring the theme back'
+    Invoke-Update -Yes -Rollback *> $null
+    Assert ((Get-NuxtVersion) -eq 'nuxt v0.6.0 official' -and (Get-SavedTheme) -eq 'official') 'The second rollback did not undo the first'
+    # When the pages do not start, the previous theme comes back.
+    function Test-PortAnswers($Port) { return $Port -ne 3100 -or (Get-NuxtVersion) -ne 'nuxt v0.6.0 atom' }
+    Assert-Throws { Invoke-Update -Yes -WebsiteTheme atom } 'does not answer on port 3100'
+    Set-Item function:Test-PortAnswers $portAnswers
+    Assert ((Get-NuxtVersion) -eq 'nuxt v0.6.0 official' -and (Get-SavedTheme) -eq 'official') 'The previous theme did not come back'
+    Assert-AllRun
+    Invoke-Update -Yes *> $null
+    Assert ((Get-NuxtVersion) -eq 'nuxt v0.7.0 official') 'The update did not keep the theme'
+    # A website that the owner stopped stays stopped.
+    New-ThemeRelease 'v0.7.0' 'dusk'
+    Stop-Service AtomNuxt
+    Invoke-Update -Yes -WebsiteTheme dusk *> $null
+    Assert ((Get-NuxtVersion) -eq 'nuxt v0.7.0 dusk' -and $script:Services.AtomNuxt.Status -eq 'Stopped') 'The theme change started a website that the owner had stopped'
+    Start-Service AtomNuxt
     Assert-AllRun
 
     # An update of atom-rust keeps the language that the owner gave the website. A new atom-rust takes over the language of Atom CMS.
