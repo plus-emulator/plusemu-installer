@@ -4869,7 +4869,10 @@ function Remove-OldSnapshots {
     if (-not (Test-Path $BackupRoot)) { return }
     Get-ChildItem $BackupRoot -Directory -Filter '*.partial' | Remove-Item -Recurse -Force
     $snapshots = @(Get-ChildItem $BackupRoot -Directory | Where-Object { $_.Name -match '^\d{8}-\d{6}-\d{3}$' } | Sort-Object Name)
-    if ($snapshots.Count -gt $KeepBackups) { $snapshots[0..($snapshots.Count - $KeepBackups - 1)] | Remove-Item -Recurse -Force }
+    # The ones without the database count apart, so small updates never push out a backup of the whole hotel.
+    foreach ($group in @($snapshots | Group-Object { Test-Path (Join-Path $_.FullName 'parts.txt') })) {
+        if ($group.Count -gt $KeepBackups) { $group.Group[0..($group.Count - $KeepBackups - 1)] | Remove-Item -Recurse -Force }
+    }
 }
 
 # After a failed or killed update: undoes it, or keeps it when players can have been in, then starts the hotel again.

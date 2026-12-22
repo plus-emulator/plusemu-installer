@@ -6379,7 +6379,13 @@ restore_snapshot() { # restore_snapshot <backup dir> <restore the database: 0|1>
 prune_snapshots() {
     find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d -name '*.partial' -exec rm -rf {} +
     # Snapshots are named by their time; the gamedata-* copies of the assets-only update are not snapshots.
-    find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*' | sort | head -n -"$KEEP_BACKUPS" | xargs -r -d '\n' rm -rf
+    # The ones without the database count apart, so small updates never push out a backup of the whole hotel.
+    local dir whole=() some=()
+    while read -r dir; do
+        if [ -f "$dir/parts.txt" ]; then some+=("$dir"); else whole+=("$dir"); fi
+    done < <(find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*' | sort)
+    if [ "${#whole[@]}" -gt "$KEEP_BACKUPS" ]; then rm -rf "${whole[@]:0:${#whole[@]}-KEEP_BACKUPS}"; fi
+    if [ "${#some[@]}" -gt "$KEEP_BACKUPS" ]; then rm -rf "${some[@]:0:${#some[@]}-KEEP_BACKUPS}"; fi
 }
 
 # After this run only the owner may choose to take the database back.
