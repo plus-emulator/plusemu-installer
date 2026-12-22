@@ -489,7 +489,8 @@ wait_for_emulator() {
 
 install_update_command() {
     mkdir -p "$(dirname "$UPDATE_COMMAND")"
-    cat > "$UPDATE_COMMAND" <<EOF
+    # The running update command still reads its file, so the new one takes its place as a whole.
+    cat > "$UPDATE_COMMAND.new" <<EOF
 #!/usr/bin/env bash
 # Installed by the PlusEMU installer. Updates the emulator, the Volt client and the hotel files with the newest installer:
 #   sudo plusemu-update [--check] [--yes] [--update-cms] [--assets] [--rollback]
@@ -501,7 +502,8 @@ trap 'rm -f "\$script"' EXIT
 curl -fsSL "https://raw.githubusercontent.com/$INSTALLER_REPO/$INSTALLER_REF/install.sh" -o "\$script"
 bash "\$script" update "\$@"
 EOF
-    chmod 755 "$UPDATE_COMMAND"
+    chmod 755 "$UPDATE_COMMAND.new"
+    mv -f "$UPDATE_COMMAND.new" "$UPDATE_COMMAND"
 }
 
 # ---------------------------------------------------------------- steps
