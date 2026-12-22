@@ -5958,9 +5958,9 @@ save_record() {
     for name in "${RECORD[@]}"; do printf "%s='%s'\n" "$name" "${!name:-}"; done | replace_file "$(record_file)"
 }
 
-begin_record() { # before the first service stops. What an earlier update could not start stays in the record.
+begin_record() { # before the first service stops. What an earlier update could not start or open again stays in the record.
     if [ -n "${UPDATE_WORK:-}" ]; then rm -rf "$UPDATE_WORK"; fi
-    UPDATE_STEP=stopping UPDATE_BACKUP='' UPDATE_TARGET='' UPDATE_WORK=${WORK:-} UPDATE_PAUSED=0 UPDATE_PARTS='' UPDATE_DATABASE=0 NOT_STARTED=''
+    UPDATE_STEP=stopping UPDATE_BACKUP='' UPDATE_TARGET='' UPDATE_WORK=${WORK:-} UPDATE_PAUSED=${UPDATE_PAUSED:-0} UPDATE_PARTS='' UPDATE_DATABASE=0 NOT_STARTED=''
     UPDATE_RAN=${UPDATE_RAN:-} UPDATE_ENABLED=${UPDATE_ENABLED:-}
     UPDATE_STARTED=$(date -u '+%Y-%m-%d %H:%M UTC')
     save_record || die "Could not write to $(record_file). Nothing was changed. Free some disk space, then try again."
@@ -6068,7 +6068,7 @@ resume_hotel() { # start what the update stopped, the emulator first. What does 
     done
     for service in plusemu atom-rust atom-nuxt website plus-manager; do
         if [ "$service" = website ]; then
-            if [ "$UPDATE_PAUSED" = 1 ]; then resume_website; fi
+            if [ "$UPDATE_PAUSED" = 1 ]; then resume_website; UPDATE_PAUSED=0; fi
         elif ! listed "$service" "$UPDATE_RAN"; then
             continue
         elif start_service "$service"; then

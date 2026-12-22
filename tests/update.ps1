@@ -1309,6 +1309,7 @@ try {
     New-EmulatorRelease 'v6.1.0'
     New-ClientRelease 'v7.0.0'
     $oldReleases = (Get-Versions).EmulatorVersion, (Get-Versions).ClientVersion
+    New-Item -ItemType Directory -Force (Join-Path $HotelRoot 'cms/storage/framework') | Out-Null
     $savedHotel = Join-Path $testDir 'before-kill'
     Copy-Item $HotelRoot $savedHotel -Recurse
     $savedVersions = Get-Content $VersionsFile -Raw
@@ -1527,6 +1528,13 @@ try {
     Assert-HotelRuns
     Invoke-TestUpdate -Yes -Rollback
     Assert ((Get-Text (Join-Path $client 'index.html')) -eq 'client v7.0.0') 'A second rollback did not undo the first one'
+    Assert-HotelRuns
+    # The rollback of files opens the website again when a killed update closed it.
+    $script:LatestEmulator = 'v6.0.0'
+    Stop-UpdateAt 'pause'
+    Assert (Test-Path (Join-Path $HotelRoot 'cms/storage/framework/down')) 'The website was not closed'
+    Invoke-TestUpdate -Yes -Rollback
+    Assert ($Terminal.Contains('only these folders go back')) "The rollback was not of files only: $Terminal"
     Assert-HotelRuns
 
     # An update removes only the folder that it made itself.

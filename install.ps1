@@ -4356,7 +4356,7 @@ function Save-Record { Write-WholeFile (Get-RecordFile) ($script:Record | Conver
 
 # Step is stopping (nothing changed yet), changing (a recovery puts the backup back), checking (the emulator was started, so
 # players can be in and only the owner may choose the backup) or starting (only the parts in the record have to start).
-# Target is the backup that a rollback restores. What an earlier update could not start stays in the record.
+# Target is the backup that a rollback restores. What an earlier update could not start or open again stays in the record.
 # Work is the only folder that a recovery uses and removes.
 function New-Record {
     $earlier = if ($script:Record) { $script:Record } else { $script:EarlierRecord }
@@ -4368,7 +4368,7 @@ function New-Record {
     $script:NotStarted = @()
     $script:Record = [ordered]@{
         Step = 'stopping'; Started = "$((Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm')) UTC"; Backup = ''; Target = ''; Work = "$script:Work"
-        Paused = $false; Ran = @($earlier.Ran | Where-Object { $_ }); Automatic = @($earlier.Automatic | Where-Object { $_ }); Parts = @(); Database = $false
+        Paused = [bool]$earlier.Paused; Ran = @($earlier.Ran | Where-Object { $_ }); Automatic = @($earlier.Automatic | Where-Object { $_ }); Parts = @(); Database = $false
     }
     $script:EarlierRecord = $null
     Save-Record
@@ -4497,7 +4497,7 @@ function Resume-Hotel {
             $script:Record.Automatic = @($script:Record.Automatic | Where-Object { $_ -ne $name })
         } catch { Add-NotStarted "$name (when Windows starts)" $_ }
     }
-    if ($script:Record.Paused) { try { Remove-WebsitePause } catch { Add-NotStarted 'website maintenance mode' $_ } }
+    if ($script:Record.Paused) { try { Remove-WebsitePause; $script:Record.Paused = $false } catch { Add-NotStarted 'website maintenance mode' $_ } }
     foreach ($name in 'PlusEMU', 'AtomRust', 'AtomNuxt', 'website pool', 'website', 'website scheduler', 'PlusManager') {
         if ($name -notin $script:Record.Ran) { continue }
         try {

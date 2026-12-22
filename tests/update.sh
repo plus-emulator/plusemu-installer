@@ -1397,6 +1397,12 @@ test_client_only() {
     run_update --yes --rollback
     [[ $(< "$client/index.html") == 'client v7.0.0' ]]
     hotel_runs
+    # The rollback of files opens the website again when a killed update closed it.
+    LATEST_EMULATOR=v6.0.0
+    killed_update pause
+    run_update --yes --rollback
+    grep -Fq 'only these folders go back' "$TEST_DIR/terminal"
+    hotel_runs
 }
 test_folders_of_the_owner() {
     # An update removes only the folder that it made itself.
