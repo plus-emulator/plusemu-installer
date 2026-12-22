@@ -41,9 +41,9 @@ try {
     Close-Folder $HotelRoot
     Write-Host "Closed a hotel with 10000 files in $([int]$timer.Elapsed.TotalSeconds) seconds."
     Write-Host ((& icacls.exe $HotelRoot) -join "`n")
-    $log = Get-Content $script:Log -Raw
+    $written = Get-Content $script:Log -Raw
     $sid = (Get-LocalUser visitor).SID.Value
-    foreach ($path in "$HotelRoot\many", $private) { Assert ($log.Contains("Another account can change: $path ($sid)")) "The owner does not hear about the rights on $path" }
+    foreach ($path in "$HotelRoot\many", $private) { Assert ($written.Contains("Another account can change: $path ($sid)")) "The owner does not hear about the rights on $path" }
     Assert ((Get-Acl "$private\inside.txt").GetOwner([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-32-544') 'A file in the private folder still belongs to another account.'
     Assert ((Get-Item $private).GetAccessControl('Owner').GetOwner([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-32-544') 'The private folder still belongs to another account.'
     foreach ($target in $targets) { Assert (-not (Test-VisitorWrite $target)) "Another account can still change $target" }
