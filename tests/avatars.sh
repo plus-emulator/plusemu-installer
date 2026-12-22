@@ -31,7 +31,8 @@ runuser() { echo "runuser $*" >> "$TEST_DIR/calls"; }
 chown() { :; }
 install() { if [ "$1" = -d ]; then mkdir -p "${@: -1}"; fi; }
 port_answers() { [ "$1" = 3921 ]; }
-eval "$(declare -f camera_service | sed "s#/etc/systemd/system/plusemu-camera.service#$TEST_DIR/unit#")"
+UNIT_DIR=$TEST_DIR/systemd
+mkdir "$UNIT_DIR"
 camera_value() { sed -n "s/^$1=//p" "$CAMERA_ENV"; }
 website_value() { sed -n "s/^$1=\"\(.*\)\"$/\1/p" "$cms/.env"; }
 official='https://www.habbo.com/habbo-imaging/avatarimage?figure='

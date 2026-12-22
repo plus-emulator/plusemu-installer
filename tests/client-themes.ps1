@@ -49,15 +49,20 @@ function Get-InstallerFiles { $script:Templates = Join-Path $root 'templates' }
 function Add-MachinePath($Dir) { }
 function Invoke-WebRequest { throw 'offline' }
 function Sql([string]$Query, [string]$Database = '') { return '0' }
-function Stop-EmulatorService { }
-function Start-EmulatorService { }
+$emulatorService = [pscustomobject]@{ Name = 'PlusEMU'; Status = 'Running'; StartType = 'Automatic' }
+function Stop-EmulatorService { $emulatorService.Status = 'Stopped' }
+function Start-EmulatorService { $emulatorService.Status = 'Running' }
+function Set-Service { }
 function Wait-Emulator { return $true }
-function Get-Service { }
+function Get-Service($Name) { if ($Name -eq 'PlusEMU') { $emulatorService } }
+function tar.exe { & tar @args }
+foreach ($name in 'Import-Module', 'Get-Website', 'Get-WebAppPoolState', 'Get-ScheduledTask', 'Get-WebsiteCommands', 'Test-SchedulerRuns') { Set-Item "function:$name" { } }
 function Set-HotelPermissions { }
 function Update-CameraService { }
 function Use-CurrentHabbicons($Client) { }
 function Move-Folder($From, $To) { Move-Item -LiteralPath $From $To }
-function Invoke-DatabaseDump($File) { Set-Content $File 'CREATE TABLE users (id INT);' }
+function icacls.exe { $global:LASTEXITCODE = 0 }
+function Invoke-DatabaseDump($File) { Set-Content $File (@('users', 'rooms', 'items', 'furniture' | ForEach-Object { "CREATE TABLE ``$_`` (id INT);" }) + '-- Dump completed on 2026-01-01  0:00:00') }
 function Invoke-DatabaseRestore($File) { }
 function Get-PackVersion { return 'pack1' }
 function Invoke-Tar([string[]]$Arguments) {

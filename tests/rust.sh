@@ -49,8 +49,18 @@ load_installer_files() { TEMPLATES=$ROOT/templates; }
 for program in chown chgrp composer npm php ufw apt-get; do
     eval "$program() { printf '%s %s\n' $program \"\$*\" >> \"\$CALLS\"; }"
 done
-# Redis is installed only when REDIS_UNIT=yes.
-systemctl() { printf 'systemctl %s\n' "$*" >> "$CALLS"; [ "$*" != 'cat redis-server' ] || [ "${REDIS_UNIT:-no}" = yes ]; }
+sleep() { :; }
+# shellcheck source=tests/services.sh
+. "$ROOT/tests/services.sh"
+eval "fake_$(declare -f systemctl)"
+systemctl() {
+    fake_systemctl "$@" || return "$?"
+    # Redis is installed only when REDIS_UNIT=yes.
+    if [ "$*" = 'cat redis-server' ] && [ "${REDIS_UNIT:-no}" != yes ]; then return 1; fi
+    # nginx already sends visitors to the usual ports of the Rust website.
+    if [[ $1 == @(start|restart) && $* == *atom-* ]] && ! website_checked; then echo 'visitors can use the website' >> "$CALLS"; fi
+}
+website_checked() { [ -e "$UNIT_DIR/atom-rust.service.d/update-check.conf" ]; }
 nginx() {
     printf 'nginx %s\n' "$*" >> "$CALLS"
     if [ "${1:-}" = -v ]; then echo 'nginx version: nginx/1.26.3' >&2; fi
@@ -67,11 +77,20 @@ git() { # records the call; a clone makes an empty checkout unless GIT_CLONE=fai
         mkdir -p "${*: -1}/.git"
     fi
 }
-port_answers() { return 0; }
+port_answers() {
+    case $1 in
+        8100) service_runs atom-rust && ! website_checked ;;
+        3100) service_runs atom-nuxt && ! website_checked ;;
+        18100) service_runs atom-rust && website_checked ;;
+        13100) service_runs atom-nuxt && website_checked ;;
+    esac
+}
+pgrep() { return 1; }
+call_line() { grep -n -m1 "$1" "$CALLS" | cut -d: -f1; }
 run_health_check() { echo run_health_check >> "$CALLS"; }
 configure_firewall() { :; }
 configure_remote_database() { :; }
-mariadb-dump() { printf 'CREATE TABLE users (id INT);\n'; }
+mariadb-dump() { echo dump >> "$CALLS"; hotel_tables; echo '-- Dump completed on 2026-12-21 10:00:00'; }
 sql() {
     printf 'sql %s\n' "$*" >> "$CALLS"
     if [[ " $* " == *' -e '* || " $* " == *' -N '* ]]; then echo 1; else cat > /dev/null; fi
@@ -100,6 +119,7 @@ curl() {
             fi
             if [ -n "$out" ]; then cp "$file" "$out"; else cat "$file"; fi
             if [[ " $* " == *' -w '* ]]; then printf 200; fi ;;
+        http://127.0.0.1:8080/*) if service_runs plusemu && [ -z "${BROKEN_EMULATOR:-}" ]; then printf 200; else printf 000; fi ;;
         *) return 7 ;;
     esac
 }
@@ -236,6 +256,19 @@ expect_env "$env" 'APP_URL="https://example.com"'
 # Two-factor secrets are encrypted with the website's key, so both apps use the same one.
 expect_env "$env" 'APP_KEY="base64:Ab+/cde="'
 expect_env "$env" 'APP_LOCALE="de"'
+# An update keeps the language the owner gave the website.
+sed -i 's/^APP_LOCALE=.*/APP_LOCALE="fr"/' "$env"
+atom_rust_env "$rust_dir"
+expect_env "$env" 'APP_LOCALE="fr"'
+# A new atom-rust takes over the language of Atom CMS.
+rm "$env"
+echo 'APP_LOCALE="nl"' >> "$cms/.env"
+atom_rust_env "$rust_dir"
+expect_env "$env" 'APP_LOCALE="nl"'
+sed -i '/^APP_LOCALE=/d' "$cms/.env"
+rm "$env"
+atom_rust_env "$rust_dir"
+expect_env "$env" 'APP_LOCALE="de"'
 expect_env "$env" 'DATABASE_URL="mariadb://hotel:p%40ss%2Fw%3Ard%25@127.0.0.1:3306/plus"'
 expect_env "$env" 'DB_CONNECTION="mariadb"'
 expect_env "$env" 'SERVER_HOST="127.0.0.1"'
@@ -304,6 +337,15 @@ BACKEND=php install_cms
 expect_call 'npm run build:dusk'
 if grep -q '^ATOM_MODE=' "$cms/.env"; then echo 'a PHP hotel went headless'; exit 1; fi
 [ -d "$cms/public/build/dusk" ]
+# A rerun keeps the language the owner gave the website. A new website gets the hotel's.
+cp "$cms/.env" "$TEST_DIR/website-settings"
+set_env "$cms/.env" APP_LOCALE it
+HOTEL_LANGUAGE=de BACKEND=php install_cms
+expect_env "$cms/.env" 'APP_LOCALE="it"'
+mv "$cms/.env" "$cms/.env.example"
+HOTEL_LANGUAGE=de BACKEND=php install_cms
+expect_env "$cms/.env" 'APP_LOCALE="de"'
+mv "$TEST_DIR/website-settings" "$cms/.env"
 
 # ---------------------------------------------------------------- the web server
 
@@ -523,11 +565,11 @@ expect_terminal 'atom-rust atom-nuxt'
     health_check > /dev/null
     expect_no_call 'health_atom_'
 )
-systemctl() { printf 'systemctl %s\n' "$*" >> "$CALLS"; [ "$*" != 'is-active --quiet atom-nuxt' ] && [ "$*" != 'is-active --quiet redis-server' ]; }
+touch "$TEST_DIR/stopped/atom-nuxt" "$TEST_DIR/stopped/redis-server"
 health_atom_rust
 fails health_atom_nuxt
 fails health_redis
-systemctl() { printf 'systemctl %s\n' "$*" >> "$CALLS"; }
+rm "$TEST_DIR/stopped/"*
 
 # The nightly backup holds atom-rust's settings.
 (
@@ -565,7 +607,7 @@ systemctl() { printf 'systemctl %s\n' "$*" >> "$CALLS"; }
 # ---------------------------------------------------------------- switching an installed PHP hotel
 
 rm -rf "$HOTEL_ROOT" "$BACKUP_ROOT" "$UNIT_DIR" "$STATE_FILE"
-mkdir -p "$HOTEL_ROOT/emulator" "$HOTEL_ROOT/client" "$UNIT_DIR" "$cms/public/assets/images" "$cms/public/build/dusk" "$cms/public/build-housekeeping" "$cms/node_modules/vite" "$cms/bootstrap/cache"
+mkdir -p "$HOTEL_ROOT/emulator" "$HOTEL_ROOT/client" "$UNIT_DIR" "$cms/public/assets/images" "$cms/public/build/dusk" "$cms/public/build-housekeeping" "$cms/node_modules/vite" "$cms/bootstrap/cache" "$cms/storage/framework"
 printf 'emulator\n' > "$HOTEL_ROOT/emulator/Plus Emulator"
 chmod 755 "$HOTEL_ROOT/emulator/Plus Emulator"
 printf 'client\n' > "$HOTEL_ROOT/client/index.html"
@@ -582,7 +624,7 @@ EOF
 pack=$RELEASES/plus-emulator/plusemu-installer/releases/download/hotel-files
 mkdir -p "$pack"
 printf '%s  hotel-files.tar.gz\n' "$(printf '1%.0s' {1..64})" > "$pack/SHA256SUMS"
-printf "EMULATOR_VERSION='v1'\nCLIENT_VERSION='c1'\nASSETS_VERSION='111111111111'\n" > "$VERSIONS_FILE"
+printf "EMULATOR_VERSION='v1'\nCLIENT_VERSION='c1'\nASSETS_VERSION='111111111111'\nATOM_RUST=''\nATOM_NUXT=''\n" > "$VERSIONS_FILE"
 (. "$STATE_FILE"; BACKEND=php LOCAL=no; derive_settings; configure_web)
 cp "$SITE" "$TEST_DIR/php-site"
 cp -a "$HOTEL_ROOT" "$TEST_DIR/php-hotel"
@@ -608,11 +650,43 @@ NGINX_TEST=failed
 fails_update --rust --yes
 diff -r -x generated-logos "$TEST_DIR/php-hotel" "$HOTEL_ROOT"
 same_site "$TEST_DIR/php-site"
-grep -qx 'systemctl stop atom-rust atom-nuxt' "$CALLS"
+grep -qx 'systemctl stop atom-rust' "$CALLS" && grep -qx 'systemctl stop atom-nuxt' "$CALLS"
 expect_call 'systemctl disable --now atom-rust atom-nuxt'
+# Everything that writes to the hotel database stops before the backup, and starts again.
+[ "$(call_line 'npm run build:housekeeping')" -lt "$(call_line 'systemctl stop plusemu')" ]
+[ "$(call_line 'systemctl stop plusemu')" -lt "$(call_line '^dump')" ]
+[ "$(call_line 'DROP DATABASE')" -lt "$(call_line 'systemctl start plusemu')" ]
 # The restored settings are cached again only when the switch had changed them.
 expect_call 'php artisan optimize'
 NGINX_TEST=ok
+# After a kill, the settings name the website that the hotel then has.
+killed_switch() { # killed_switch <function>: the switch is killed when it gets there
+    set +e
+    (eval "$1() { kill -KILL \"\$BASHPID\"; }"; run_update --rust --yes)
+    local status=$?
+    set -e
+    [ "$status" = 137 ]
+}
+cp "$STATE_FILE" "$TEST_DIR/php-state"
+for moment in save_state save_versions; do
+    killed_switch "$moment"
+    if (run_update --yes); then exit 1; fi
+    run_update --yes --rollback
+    [ "$(state BACKEND)" != rust ]
+    diff -r -x generated-logos -x hotel-files "$TEST_DIR/php-hotel" "$HOTEL_ROOT"
+    same_site "$TEST_DIR/php-site"
+done
+cp -a "$HOTEL_ROOT" "$TEST_DIR/before-switch"
+killed_switch resume_hotel
+run_update --yes
+[ "$(state BACKEND)" = rust ]
+grep -qx "ATOM_RUST='v1.0.0'" "$VERSIONS_FILE"
+[ -z "$(stopped_services)" ] && [ -z "$(disabled_services)" ]
+rm -rf "$HOTEL_ROOT" && mv "$TEST_DIR/before-switch" "$HOTEL_ROOT"
+cp "$TEST_DIR/php-state" "$STATE_FILE"
+cp "$TEST_DIR/php-versions" "$VERSIONS_FILE"
+cp "$TEST_DIR/php-site" "$SITE"
+rm -f "$UNIT_DIR"/atom-*.service
 
 # The switch.
 : > "$CALLS"
@@ -634,6 +708,8 @@ expect_no_call 'npm ci'
 [ ! -e "$cms/public/build" ] && [ ! -e "$cms/node_modules" ] && [ -d "$cms/public/build-housekeeping" ]
 expect_call 'migrate --force'
 expect_call 'systemctl restart atom-rust atom-nuxt'
+[ "$(call_line 'systemctl reload nginx')" -lt "$(call_line 'systemctl start plusemu')" ]
+[ -z "$(ls -A "$cms/storage/framework")" ]
 expect_site '    location @nuxt {'
 for line in '    location /client/ {' '    location /hotel-files/ {' '    location = /ws {' '    location /avatars/ {'; do expect_site "$line"; done
 grep -q 'health_atom_rust' "$HEALTH_COMMAND"
@@ -674,12 +750,38 @@ MIGRATE=failed
 fails_update --yes
 diff -r "$TEST_DIR/rust-v1" "$HOTEL_ROOT"
 grep -qx "ATOM_RUST='v1.0.0'" "$VERSIONS_FILE"
-grep -qx 'systemctl stop atom-rust atom-nuxt' "$CALLS"
-expect_call 'systemctl restart atom-rust atom-nuxt'
+# The database goes back to the backup, so everything that writes to it stops first and starts after the restore.
+for service in plusemu atom-rust atom-nuxt; do
+    [ "$(call_line "systemctl stop $service")" -lt "$(call_line '^dump')" ]
+    [ "$(call_line 'DROP DATABASE')" -lt "$(call_line "systemctl start $service")" ]
+done
 MIGRATE=ok
+all_run() { [ -z "$(stopped_services)" ] && [ -z "$(disabled_services)" ] && [ ! -e "$TEST_DIR/etc/update-record" ] && ! website_checked; }
+all_run
+# The new website is checked, but visitors cannot use it while the database can still go back to the backup.
+BROKEN_EMULATOR=yes
+: > "$CALLS"
+fails_update --yes
+BROKEN_EMULATOR=''
+diff -r "$TEST_DIR/rust-v1" "$HOTEL_ROOT"
+[ "$(call_line 'DROP DATABASE')" -lt "$(call_line 'visitors can use the website')" ]
+# The previous emulator did not start either, so the next run starts it.
+expect_terminal 'plusemu'
+LATEST_RUST=v1.0.0 LATEST_NUXT=v1.0.0 run_update --yes
+all_run
+# A website that does not start brings the previous one back.
+port_answers_code=$(declare -f port_answers)
+port_answers() { [ "$1" != 13100 ]; }
+: > "$CALLS"
+fails_update --yes
+eval "$port_answers_code"
+diff -r "$TEST_DIR/rust-v1" "$HOTEL_ROOT"
+[ "$(call_line 'DROP DATABASE')" -lt "$(call_line 'visitors can use the website')" ]
+all_run
 : > "$CALLS"
 rm -rf "$HOTEL_ROOT/source"
 run_update --yes
+all_run
 grep -qx 'echo atom-rust v2.0.0' "$HOTEL_ROOT/atom-rust/atom-rust"
 # A Rust hotel from before the source code gets it with its next update.
 expect_call "git clone -q --branch v2.0.0 https://github.com/atom-projects/atom-rust.git $HOTEL_ROOT/source/atom-rust.new"
@@ -690,11 +792,69 @@ grep -qx "ATOM_RUST='v2.0.0'" "$VERSIONS_FILE" && grep -qx "ATOM_NUXT='v2.0.0'" 
 # The programs stop before their folders are swapped.
 grep -qx 'systemctl stop atom-rust' "$CALLS" && grep -qx 'systemctl stop atom-nuxt' "$CALLS"
 expect_call 'systemctl restart atom-rust atom-nuxt'
-expect_no_call 'systemctl stop plusemu'
+for service in plusemu atom-rust atom-nuxt; do
+    [ "$(call_line "systemctl stop $service")" -lt "$(call_line '^dump')" ]
+    [ "$(call_line 'migrate --force')" -lt "$(call_line "systemctl start $service")" ]
+done
+[ -z "$(ls -A "$cms/storage/framework")" ]
 # Now the newest backup has the Rust website, so a rollback works.
 run_update --rollback --yes
 grep -qx 'echo atom-rust v1.0.0' "$HOTEL_ROOT/atom-rust/atom-rust"
 grep -qx "ATOM_RUST='v1.0.0'" "$VERSIONS_FILE"
+
+# Atom Nuxt has no database of its own, so its update stops nothing else. A website that the owner stopped stays stopped.
+run_update --yes
+make_nuxt_release v3.0.0
+LATEST_NUXT=v3.0.0
+nuxt_version() { cat "$HOTEL_ROOT/atom-nuxt/.output/server/index.mjs"; }
+touch "$TEST_DIR/stopped/atom-nuxt"
+rm -rf "$TEST_DIR/disabled/"* && touch "$TEST_DIR/disabled/atom-nuxt"
+: > "$CALLS"
+run_update --yes
+[ "$(nuxt_version)" = 'nuxt v3.0.0 dusk' ]
+[ "$(stopped_services)" = atom-nuxt ] && [ "$(disabled_services)" = atom-nuxt ]
+expect_no_call 'systemctl (start|restart|enable|disable)|plusemu|atom-rust$'
+rm "$TEST_DIR/stopped/atom-nuxt" "$TEST_DIR/disabled/atom-nuxt"
+# atom-rust can be stopped while Atom Nuxt runs.
+make_nuxt_release v4.0.0
+LATEST_NUXT=v4.0.0
+touch "$TEST_DIR/stopped/atom-rust"
+: > "$CALLS"
+run_update --yes
+[ "$(nuxt_version)" = 'nuxt v4.0.0 dusk' ]
+[ "$(stopped_services)" = atom-rust ]
+expect_no_call 'systemctl .*(atom-rust|plusemu)$'
+# Its backup has only Atom Nuxt, so a rollback changes and stops nothing else.
+: > "$CALLS"
+run_update --rollback --yes
+[ "$(nuxt_version)" = 'nuxt v3.0.0 dusk' ] && grep -qx "ATOM_NUXT='v3.0.0'" "$VERSIONS_FILE"
+[ "$(stopped_services)" = atom-rust ]
+expect_no_call 'systemctl .*(atom-rust|plusemu)$|DROP DATABASE|^dump'
+run_update --yes
+[ "$(nuxt_version)" = 'nuxt v4.0.0 dusk' ]
+rm "$TEST_DIR/stopped/atom-rust"
+# When the new Atom Nuxt does not start, only that folder goes back.
+make_nuxt_release v5.0.0
+LATEST_NUXT=v5.0.0
+port_answers() { [ "$1" != 3100 ] || [ "$(nuxt_version)" != 'nuxt v5.0.0 dusk' ]; }
+printf 'saved meanwhile\n' > "$HOTEL_ROOT/emulator/plugin-data"
+: > "$CALLS"
+fails_update --yes
+[ "$(nuxt_version)" = 'nuxt v4.0.0 dusk' ]
+[ "$(cat "$HOTEL_ROOT/emulator/plugin-data")" = 'saved meanwhile' ]
+expect_no_call 'DROP DATABASE|systemctl .*(atom-rust|plusemu)$'
+all_run
+# It stays stopped after a failed update too.
+touch "$TEST_DIR/stopped/atom-nuxt"
+mv() { if [[ $* == *"$HOTEL_ROOT/atom-nuxt"* && $1 == *update* ]]; then return 1; fi; command mv "$@"; }
+fails_update --yes
+unset -f mv
+eval "$port_answers_code"
+[ "$(nuxt_version)" = 'nuxt v4.0.0 dusk' ]
+[ "$(stopped_services)" = atom-nuxt ]
+rm "$TEST_DIR/stopped/atom-nuxt"
+run_update --yes
+all_run
 
 # ---------------------------------------------------------------- website settings on a Rust hotel
 
@@ -715,7 +875,7 @@ expect_call 'systemctl try-restart atom-rust'
 # ---------------------------------------------------------------- the whole run
 
 for step in preflight require_processor load_installer_files derive_settings install_packages install_toolchains download_releases setup_database \
-    download_hotel_files start_emulator write_client_config apply_client_themes install_camera install_cms install_rust_website language_apply \
+    download_hotel_files start_emulator write_client_config apply_client_themes install_camera install_cms install_rust_website language_apply language_website \
     configure_web secure_server write_guide install_update_command connect_cloudflare check_local_ports; do
     eval "$step() { echo '$step' >> \"\$TEST_DIR/steps\"; }"
 done
@@ -732,6 +892,17 @@ rm "$STATE_FILE"
 : > "$TEST_DIR/steps"
 (server_answers; PLUSEMU_BACKEND=php main)
 if grep -qx install_rust_website "$TEST_DIR/steps"; then echo 'a PHP hotel got the Rust website'; exit 1; fi
+# Only a chosen language changes the language of the website.
+if grep -qx language_website "$TEST_DIR/steps"; then exit 1; fi
 grep -qx 'finish 12' "$TEST_DIR/steps"
+: > "$TEST_DIR/steps"
+(server_answers; main --language fr)
+grep -qx language_website "$TEST_DIR/steps"
+# A rerun after a killed update first starts the hotel again.
+touch "$TEST_DIR/stopped/plusemu"
+(WORK='' && begin_record && UPDATE_PAUSED=1 UPDATE_RAN=' plusemu' && save_record)
+download_releases() { service_runs plusemu; }
+(server_answers; main)
+all_run
 
 printf 'Bash Rust website checks passed\n' >&4

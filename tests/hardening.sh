@@ -224,6 +224,15 @@ done
 prune_snapshots
 [ "$(backups | wc -l)" = 9 ]
 
+# Updates of only the client never push out the backups that hold the database.
+for number in 1 2 3 4; do
+    mkdir "$BACKUP_ROOT/2026010$number-000000-000000001" "$BACKUP_ROOT/2026020$number-000000-000000001"
+    echo client > "$BACKUP_ROOT/2026020$number-000000-000000001/parts.txt"
+done
+prune_snapshots
+[ "$(cd "$BACKUP_ROOT" && echo 2026*-000000001)" = "$(printf '2026%s-000000-000000001 ' 0102 0103 0104 0202 0203 0204 | sed 's/ $//')" ]
+mkdir -p "$BACKUP_ROOT/20260101-000000-000000000"
+
 # An unfinished backup is removed by the next one.
 mkdir "$NIGHTLY_ROOT/20260102-000000-000000000.partial"
 "$BACKUP_COMMAND" >> "$BACKUP_LOG" 2>&1

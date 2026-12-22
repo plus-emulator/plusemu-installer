@@ -30,9 +30,10 @@ unset PLUSEMU_CLIENT_THEMES PLUSEMU_YES
 preflight() { ARCH=x64; }
 load_installer_files() { TEMPLATES=$ROOT/templates; }
 chown() { :; }
-systemctl() { printf 'systemctl %s\n' "$*" >> "$TEST_DIR/calls"; }
+# shellcheck source=tests/services.sh
+. "$ROOT/tests/services.sh"
 runuser() { :; }
-mariadb-dump() { printf 'CREATE TABLE users (id INT);\n'; }
+mariadb-dump() { hotel_tables; echo '-- Dump completed on 2026-12-21 10:00:00'; }
 sql() { cat > /dev/null; }
 wait_for_emulator() { :; }
 refresh_camera() { :; }

@@ -136,6 +136,9 @@ try {
     Publish 'de' 'Hallo'
     $script:Calls.Clear()
     $output = Set-HotelLanguage -Restart 6>&1 | Out-String
+    # An update applies the language again, so it leaves the website language alone, which the owner can change.
+    Assert (@(Get-Content $envFile) -contains 'APP_LOCALE="en"') 'Applying the language changed the website language'
+    Set-LanguageWebsite
     Assert ((Get-Content $ui -Raw) -ceq $stockUi) "The language change rewrote ui-config.json: $(Get-Content $ui -Raw)"
     Assert ($output -like '*German language pack downloaded and checked*') "Output: $output"
     $settings = Read-Json $renderer
@@ -166,6 +169,7 @@ try {
     $rendererAfter = Get-Content $renderer -Raw; $configAfter = Get-Content $config -Raw
     $script:Calls.Clear()
     $null = Set-HotelLanguage -Restart 6>&1
+    Set-LanguageWebsite
     Assert ((Get-Content $renderer -Raw) -eq $rendererAfter -and (Get-Content $config -Raw) -eq $configAfter) 'A second run changed the settings'
     Assert ($script:Calls.Count -eq 0) "Calls: $($script:Calls -join '; ')"
 
@@ -198,6 +202,7 @@ try {
     Save-State
     $script:Calls.Clear()
     $null = Set-HotelLanguage -Restart 6>&1
+    Set-LanguageWebsite
     Assert (-not (Test-Path $languageDir)) 'The language folder stayed'
     Assert ((Get-Content $ui -Raw) -ceq $stockUi) "Going back to English rewrote ui-config.json: $(Get-Content $ui -Raw)"
     Assert (((Read-Json $renderer) | ConvertTo-Json -Depth 5) -eq (($stockRenderer | ConvertFrom-Json) | ConvertTo-Json -Depth 5)) "Renderer: $(Get-Content $renderer -Raw)"

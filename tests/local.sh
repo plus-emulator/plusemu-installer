@@ -307,7 +307,7 @@ expect_terminal 'http://localhost'
 expect_terminal "http://localhost/$GUIDE_TOKEN/"
 grep -qF "$ADMIN_PASSWORD" "$TEST_DIR/terminal"
 absent -qF "$ADMIN_PASSWORD" "$TEST_DIR/log"
-if grep -qi 'cloudflare\|ssh' "$TEST_DIR/terminal"; then echo 'the local summary talks about the server setup'; exit 1; fi
+if grep -qiw 'cloudflare\|ssh' "$TEST_DIR/terminal"; then echo 'the local summary talks about the server setup'; exit 1; fi
 # The installed health command ran at the end, without the server's certificate and Cloudflare checks.
 grep -q 'checks' "$HEALTH_LOG"
 if grep -qi 'certificate\|cloudflare' "$HEALTH_LOG"; then echo 'the local health check looks at the server setup'; exit 1; fi

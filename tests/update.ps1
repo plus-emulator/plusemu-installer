@@ -59,6 +59,7 @@ function New-ScheduledTaskSettingsSet { return 'settings' }
 function New-ScheduledTaskTrigger { return 'trigger' }
 function Register-ScheduledTask { $Calls.Add("task $args") }
 function Run($Exe, $Argument) {
+    if ((Split-Path $Exe -Leaf) -eq 'icacls.exe') { return }
     if ((Split-Path $Exe -Leaf) -ne 'Plus Emulator.exe' -or $Argument -ne '--check-runtime') { throw "Unexpected program: $Exe $Argument" }
     if ($script:RuntimeFails) { throw 'Runtime startup failed' }
 }
@@ -66,31 +67,134 @@ function Get-InstallerFiles { $script:Templates = Join-Path $root 'templates' }
 function Add-MachinePath($Dir) { $Calls.Add("path $Dir") }
 function Invoke-WebRequest { throw 'offline' }
 function Sql([string]$Query, [string]$Database = '') { $Calls.Add("sql $Query"); return '0' }
-function Stop-EmulatorService { $Calls.Add('stop') }
-function Start-EmulatorService { $Calls.Add('start') }
-function Wait-Emulator { return $true }
-function Get-Service { }
+function Stop-EmulatorService { $Calls.Add('stop'); $script:Stopped['PlusEMU'] = $true }
+function Start-EmulatorService { $Calls.Add('start'); $script:Stopped.Remove('PlusEMU') }
+function Wait-Emulator {
+    if ((Test-Path (Join-Path $StateDir 'update-record.json')) -and (Get-Json (Join-Path $StateDir 'update-record.json')).Step -eq 'checking') { Stop-AtMoment 'start' }
+    return -not $script:Stopped['PlusEMU'] -and -not ($script:BrokenEmulator -and (Get-Text (Join-Path $emulator 'Plus Emulator.exe')).EndsWith($script:BrokenEmulator))
+}
+# Every service and every part of the website runs and starts with Windows, until something stops or changes that.
+$script:Stopped = @{}
+$script:Manual = @{}
+$script:BrokenStarts = @()      # these do not start
+$script:Unenabled = @()         # these cannot be set to start with Windows
+$script:Unreadable = ''         # the state of this one cannot be read
+$script:CameraInstalled = $false
+function Import-Module { }
+function Get-Service([string]$Name) {
+    if ($Name -notin 'PlusEMU', 'PlusManager' -and -not ($Name -eq 'PlusEMUCamera' -and $script:CameraInstalled)) { return }
+    $status = if ($Name -eq $script:Unreadable) { $null } elseif ($script:Stopped[$Name]) { 'Stopped' } else { 'Running' }
+    return [pscustomobject]@{ Name = $Name; Status = $status; StartType = if ($script:Manual[$Name]) { 'Manual' } else { 'Automatic' } }
+}
+function Get-CimInstance { return [pscustomobject]@{ ExitCode = 0 } }
+function Set-Service([string]$Name, [string]$StartupType) { if ($StartupType -eq 'Automatic' -and $Name -in $script:Unenabled) { throw "$Name cannot start with Windows" } elseif ($StartupType -eq 'Automatic') { $script:Manual.Remove($Name) } else { $script:Manual[$Name] = $true } }
+function Stop-Service([string]$Name) { $Calls.Add("stop $Name"); $script:Stopped[$Name] = $true }
+function Start-Service([string]$Name) {
+    $Calls.Add("start $Name")
+    if ($Name -in $script:BrokenStarts) { throw "$Name does not start" }
+    $script:Stopped.Remove($Name)
+}
+function Restart-Service([string]$Name) { Start-Service $Name }
+function Test-PortAnswers($Port) { return $Port -eq 8000 -and -not $script:Stopped['PlusManager'] }
+function Start-Sleep { }
+function Get-Website { return [pscustomobject]@{ State = if ($script:Unreadable -eq 'website') { '' } elseif ($script:Stopped['website']) { 'Stopped' } else { 'Started' } } }
+function Stop-Website { $Calls.Add('stop website'); $script:Stopped['website'] = $true }
+function Start-Website { $Calls.Add('start website'); if ('website' -in $script:BrokenStarts) { throw 'IIS does not start the website' }; $script:Stopped.Remove('website') }
+function Get-WebAppPoolState { if ($script:Unreadable -eq 'pool') { throw 'IIS does not answer' }; return [pscustomobject]@{ Value = if ($script:Stopped['pool']) { 'Stopped' } elseif ($script:PoolHangs) { 'Stopping' } else { 'Started' } } }
+function Stop-WebAppPool { if (-not $script:PoolHangs) { $script:Stopped['pool'] = $true } }
+function Start-WebAppPool { $script:Stopped.Remove('pool') }
+function Get-ScheduledTask { return [pscustomobject]@{ State = if ($script:Stopped['scheduler']) { 'Disabled' } else { 'Ready' } } }
+function Disable-ScheduledTask { $script:Stopped['scheduler'] = $true }
+function Enable-ScheduledTask { $script:Stopped.Remove('scheduler') }
+$script:WebsiteCommands = @()
+function Get-WebsiteCommands { return $script:WebsiteCommands }
+function Test-SchedulerRuns { return $false }
+# The update is killed at this moment: nothing of it runs after that, also no cleanup.
+$script:KillAt = ''
+function Stop-AtMoment($Moment) {
+    if ($script:KillAt -ne $Moment) { return }
+    $script:AtKill = @{ Record = [IO.File]::ReadAllText((Join-Path $StateDir 'update-record.json')); Stopped = $script:Stopped.Clone(); Manual = $script:Manual.Clone() }
+    throw 'killed'
+}
+# Whatever runs in the hotel writes to the database at the moments below, as players and visitors do.
+# The tables of a hotel that a backup must have, as mariadb-dump writes them.
+function Get-HotelTables { foreach ($table in 'users', 'rooms', 'items', 'furniture') { "CREATE TABLE ``$table`` (", '  id INT', ');' } }
+$script:Database = @(Get-HotelTables)
+$script:Played = @()
+function Invoke-Players {
+    foreach ($writer in 'PlusEMU', 'PlusManager', 'website', 'scheduler') {
+        if ($script:Stopped[$writer]) { continue }
+        $script:Played += "$writer wrote $($script:Played.Count)"
+        $script:Database += $script:Played[-1]
+    }
+}
+# Everything runs except what the owner stopped, and the database has everything that players did.
+function Assert-HotelRuns([string[]]$OwnerStopped = @()) {
+    $stoppedNow = (@($script:Stopped.Keys) | Sort-Object) -join ', '
+    Assert ($stoppedNow -eq (($OwnerStopped | Sort-Object) -join ', ')) "Not running after the update: $stoppedNow"
+    Assert (-not $script:Manual.Count) "These no longer start with Windows: $(@($script:Manual.Keys) -join ', ')"
+    Assert (-not (Test-Path (Join-Path $StateDir 'update-record.json'))) 'The update left its record behind'
+    $left = @(Get-ChildItem $HotelRoot -Force | Where-Object { $_.Name -match '^\.(update|restore|previous|emulator)' })
+    Assert (-not $left.Count) "The update left $($left -join ', ') behind"
+    $framework = Join-Path $HotelRoot 'cms/storage/framework'
+    $pause = @(if (Test-Path $framework) { Get-ChildItem $framework -File | Select-String -Pattern 'plusemu-update' -SimpleMatch })
+    Assert (-not $pause.Count) 'The website still shows the notice of the update'
+    $lost = @($script:Played | Where-Object { $_ -notin $script:Database })
+    Assert (-not $lost.Count) "The database lost: $($lost -join ', ')"
+}
+function tar.exe { & tar @args }
 function Set-HotelPermissions { $Calls.Add('permissions') }
 function Set-CmsPermissions { $Calls.Add('cms permissions') }
 # Windows does not allow moving a folder while a program uses a file in it; the first moves of a locked folder fail.
 $script:LockedMoves = @{}
 function Move-Folder($From, $To) {
-    if ($script:LockedMoves[$From] -gt 0) {
-        $script:LockedMoves[$From]--
+    $lock = @($script:LockedMoves.Keys) | Where-Object { $From -like $_ -and $script:LockedMoves[$_] -gt 0 } | Select-Object -First 1
+    if ($lock) {
+        $script:LockedMoves[$lock]--
         throw "Windows did not allow moving $From, because a program still uses a file in it."
     }
     Move-Item -LiteralPath $From $To
+    if ($From -eq (Join-Path $HotelRoot 'emulator')) { Stop-AtMoment 'move' }
+    if ($To -eq (Join-Path $HotelRoot 'emulator')) { Stop-AtMoment 'files' }
 }
-function Invoke-DatabaseDump($File) { Set-Content $File 'CREATE TABLE users (id INT);' }
-function Invoke-DatabaseRestore($File) { $Calls.Add('restore database'); $script:RestoredSql = Get-Content $File -Raw }
+function Invoke-DatabaseDump($File) {
+    Stop-AtMoment 'pause'
+    $Calls.Add('dump')
+    Set-Content $File ($script:Database + '-- Dump completed on 2026-12-21 10:00:00')
+    Invoke-Players
+}
+function Invoke-DatabaseRestore($File) {
+    $Calls.Add('restore database')
+    Stop-AtMoment 'restore'
+    $script:Database = @()
+    if ($script:ImportFails) { throw 'The import failed' }
+    $script:RestoredSql = Get-Content $File -Raw
+    $script:Database = @(Get-Content $File)
+}
 function Invoke-Migration($Dir) {
     $Calls.Add("migrate $Dir")
+    Invoke-Players
+    Stop-AtMoment 'migration'
     if ($script:Migration -ne 'ok') { throw 'The migration failed' }
 }
+# tar.exe ends with code 1 also after it skipped files. $BrokenTar is an archive that it writes with only $KeptFiles.
+# $LockedFile is one that another program keeps open.
+$script:BrokenTar = ''
+$script:LockedFile = ''
 function Invoke-Tar([string[]]$Arguments) {
+    $ErrorActionPreference = 'Continue'   # native stderr is not an error by itself
+    if ($script:LockedFile -and $Arguments -cmatch '^-c' -and $Arguments -notcontains './artisan' -and ($Arguments | Where-Object { $script:LockedFile.StartsWith((Join-Path $HotelRoot "$_/")) }) -and $env:OS -ne 'Windows_NT') {
+        & tar "--exclude=$(Split-Path $script:LockedFile -Leaf)" @Arguments 2>&1 | Out-Null
+        return 1
+    }
+    $archive = $Arguments | Where-Object { $script:BrokenTar -and "$_".EndsWith($script:BrokenTar) }
+    if ($archive -and $Arguments -cmatch '^-c') {
+        if ($script:KeptFiles) { & tar -C $HotelRoot -czf $archive @script:KeptFiles }
+        return $script:BrokenCode
+    }
     # GNU tar reports kept files as errors with -k; tar.exe on Windows (bsdtar) skips them silently.
-    $Arguments = $Arguments | ForEach-Object { if ($_ -eq '-k') { '--skip-old-files' } else { $_ } }
-    & tar @Arguments 2>&1 | Out-Null
+    if ($env:OS -ne 'Windows_NT') { $Arguments = $Arguments | ForEach-Object { if ($_ -eq '-k') { '--skip-old-files' } else { $_ } } }
+    & tar @Arguments 2>&1 | ForEach-Object { Add-Content $UpdateLog "$_" }
     return $LASTEXITCODE
 }
 function Invoke-Curl([string[]]$Arguments) {
@@ -107,6 +211,7 @@ function Invoke-Curl([string[]]$Arguments) {
             return @{ Code = 0; Output = "https://github.com/plus-emulator/Volt/releases/tag/$script:LatestClient" }
         }
         'https://github.com/atom-projects/atom-cms/releases/latest' {
+            if ($script:LatestAtom -eq 'offline') { return @{ Code = 6; Output = '' } }
             return @{ Code = 0; Output = "https://github.com/atom-projects/atom-cms/releases/tag/$script:LatestAtom" }
         }
         'https://github.com/*/releases/download/*' {
@@ -287,8 +392,14 @@ try {
     Assert (Test-UpdateFails -Yes) 'A failed migration was reported as success'
     Assert ((Get-Tree $HotelRoot) -ceq $original) 'A failed migration left changed files'
     Assert ((Get-Snapshots).Count -eq 1) 'A failed migration did not keep its backup'
-    Assert ($Calls -contains 'restore database' -and $RestoredSql.Contains('CREATE TABLE users')) 'The database was not restored from the backup'
-    Assert (@($Calls | Where-Object { $_ -in 'stop', 'start' })[-1] -eq 'start') 'The emulator was not started again after the restore'
+    Assert ($Calls -contains 'restore database' -and $RestoredSql.Contains('CREATE TABLE `users`')) 'The database was not restored from the backup'
+    Assert-HotelRuns
+    # What the owner stopped before the update stays stopped.
+    $script:Stopped['PlusEMU'] = $true; $script:Stopped['website'] = $true
+    Assert (Test-UpdateFails -Yes) 'A failed migration was reported as success'
+    Assert-HotelRuns 'PlusEMU', 'website'
+    $script:Stopped.Clear()
+    (Get-Snapshots)[-1] | Remove-Item -Recurse -Force
     Assert (-not (Test-Path $VersionsFile)) 'A failed update recorded versions'
     Assert ($Terminal -match '(?i)restored') "The restore was not reported: $Terminal"
 
@@ -299,12 +410,12 @@ try {
     Assert ($LastError -like '*program still uses*') "Wrong locked folder error: $LastError"
     Assert ((Get-Tree $HotelRoot) -ceq $original) 'A locked emulator folder left changed files'
     Assert (-not ($Calls -like 'migrate*')) 'The migration ran although the emulator was not replaced'
-    # When the restore cannot move the folder either, nothing is deleted from the hotel.
-    $script:LockedMoves = @{ $emulator = 2 }
+    Assert-HotelRuns
+    # A folder that stays locked did not change, so there is nothing to restore.
+    $script:LockedMoves = @{ $emulator = 999 }
     Assert (Test-UpdateFails -Yes) 'An update with a locked emulator folder was reported as success'
-    Assert ($Terminal -match 'automatic restore failed') "The failed restore was not reported: $Terminal"
-    Get-ChildItem $HotelRoot -Directory -Force | Where-Object Name -like '.update*' | Remove-Item -Recurse -Force
-    Assert ((Get-Tree $HotelRoot) -ceq $original) 'A failed restore deleted or changed hotel files'
+    Assert ((Get-Tree $HotelRoot) -ceq $original) 'A locked emulator folder left changed files'
+    Assert-HotelRuns
     $script:LockedMoves = @{}
     Get-Snapshots | Select-Object -Skip 1 | Remove-Item -Recurse -Force
 
@@ -343,7 +454,7 @@ try {
     Assert ($versions.EmulatorVersion -eq 'v2.0.0' -and $versions.ClientVersion -eq 'client-v2.0.0' -and $versions.AssetsVersion -eq $pack1) "Versions were not recorded: $(Get-Content $VersionsFile -Raw)"
     Assert ((Get-Snapshots).Count -eq 2) 'The update did not keep its backup'
     $latest = (Get-Snapshots)[-1].FullName
-    Assert ((Get-Content (Join-Path $latest 'database.sql') -Raw).Contains('CREATE TABLE users')) 'The backup holds no database dump'
+    Assert ((Get-Content (Join-Path $latest 'database.sql') -Raw).Contains('CREATE TABLE `users`')) 'The backup holds no database dump'
     Assert ((Test-Path (Join-Path $latest 'hotel-files.tar')) -and (Test-Path (Join-Path $latest 'files.tar.gz'))) 'The backup misses the hotel files or the program files'
     $command = Get-Content $UpdateCommand -Raw
     Assert ($command.Contains('-Update') -and $command.Contains("https://raw.githubusercontent.com/$InstallerRepo/$InstallerRef/install.ps1")) 'The update command does not run the installer in update mode'
@@ -362,7 +473,10 @@ try {
     $script:RestoredSql = ''
     Invoke-TestUpdate -Yes -Rollback
     Assert ((Get-Tree $HotelRoot) -ceq $original) 'Rollback did not restore the previous files'
-    Assert ($RestoredSql.Contains('CREATE TABLE users')) 'Rollback did not restore the database'
+    Assert ($RestoredSql.Contains('CREATE TABLE `users`')) 'Rollback did not restore the database'
+    # A rollback takes the database back on purpose.
+    $script:Played = @()
+    Assert-HotelRuns
     Assert (-not (Test-Path $VersionsFile) -and (Get-Snapshots).Count -eq 3) 'Rollback kept the versions file or lost the backups'
     # The rollback saved the state it replaced, so a second rollback undoes it.
     Invoke-TestUpdate -Yes -Rollback
@@ -467,8 +581,10 @@ try {
     $script:LatestClient = 'v1.0.0'
     Invoke-TestUpdate -Check
     Assert ($Terminal.Contains('client-v2.0.0 -> v1.0.0')) "A lower client tag was not reported: $Terminal"
+    $Calls.Clear()
     Invoke-TestUpdate -Yes
     Assert ((Get-Text (Join-Path $client 'index.html')) -eq 'client v1.0.0') 'A lower client tag was not installed'
+    Assert (-not ($Calls -like 'stop*') -and -not $Terminal.Contains('disconnected')) "A client update stopped the hotel: $($Calls -join '; ')"
     Assert ((Get-Text (Join-Path $emulator 'Plus Emulator.exe')) -eq 'emulator v2.2.0') 'The emulator changed without a new release'
     Assert ((Get-Versions).ClientVersion -eq 'v1.0.0') 'The lower client tag was not recorded'
     Invoke-TestUpdate -Yes
@@ -617,7 +733,7 @@ try {
     Copy-Item (Join-Path $client 'plugins'), (Join-Path $client 'themes') (Join-Path $owner 'client') -Recurse
     # A plugin saves its data while the emulator stops, so that data comes through the update too.
     Set-Content (Join-Path (Join-Path (Join-Path (Join-Path (Join-Path $owner 'emulator') 'plugins') '.data') 'levels') 'state.json') '{"xp": 6}'
-    function Stop-EmulatorService { $Calls.Add('stop'); Set-Content (Join-Path $levelsData 'state.json') '{"xp": 6}' }
+    function Stop-EmulatorService { $Calls.Add('stop'); $script:Stopped['PlusEMU'] = $true; Set-Content (Join-Path $levelsData 'state.json') '{"xp": 6}' }
     Set-Content $BackupScript 'old backup command'
     New-EmulatorRelease 'v4.0.0'
     $build = Join-Path (Join-Path $testDir 'build') 'v4.0.0'
@@ -666,6 +782,8 @@ try {
         } else {
             Remove-Item (Join-Path $atomSource 'database/migrations/old.php') -ErrorAction SilentlyContinue
         }
+        New-Item -ItemType Directory -Force (Join-Path $atomSource 'public') | Out-Null
+        Set-Content (Join-Path $atomSource 'public/index.php') 'index'
         Set-Content (Join-Path $atomSource 'version.txt') $Tag
         Set-Content (Join-Path $atomSource "database/migrations/$Tag.php") $Tag
         Invoke-Git -C $atomSource add -A
@@ -692,12 +810,22 @@ try {
                     Copy-Item version.txt (Join-Path $out 'manifest.json')
                 }
             }
-            'php.exe' { if (($Arguments -join ' ') -eq 'artisan migrate --force' -and $script:AtomMigration -ne 'ok') { throw 'The website migration failed' } }
+            'php.exe' {
+                if (($Arguments -join ' ') -eq 'artisan migrate --force') { Invoke-Players }
+                if (($Arguments -join ' ') -eq 'artisan queue:restart') { $script:WebsiteCommands = @($script:WebsiteCommands | Where-Object { $_.CommandLine -notlike '* redis*' }) }
+                if (($Arguments -join ' ') -eq 'artisan storage:link') {
+                    $type = if ($env:OS -eq 'Windows_NT') { 'Junction' } else { 'SymbolicLink' }
+                    New-Item -ItemType $type -Path (Join-Path (Get-Location).Path 'public/storage') -Value (Join-Path (Get-Location).Path 'storage/app/public') | Out-Null
+                }
+                if ($script:OptimizeFails -and $Arguments[1] -eq 'optimize') { $script:OptimizeFails = $false; throw 'The website does not start' }
+                if (($Arguments -join ' ') -eq 'artisan migrate --force' -and $script:AtomMigration -ne 'ok') { throw 'The website migration failed' }
+            }
+            'icacls.exe' { }
             default { if ($name -ne 'Plus Emulator.exe' -or $Arguments[0] -ne '--check-runtime') { throw "Unexpected program: $Exe $Arguments" } }
         }
     }
     function Sql([string]$Query, [string]$Database = '') { $Calls.Add("sql $Query"); if ($Query -like "*'theme'*") { return 'dusk' } return '0' }
-    function Get-WebsiteTree { return ((Get-Tree $HotelRoot) -split "`n" | Where-Object { $_ -notmatch 'node_modules' }) -join "`n" }
+    function Get-WebsiteTree { return ((Get-Tree $HotelRoot) -split "`n" | Where-Object { $_ -notmatch 'node_modules|public.storage' }) -join "`n" }
     $schema = Join-Path (Join-Path $emulator 'Database') 'FreshInstall.sql'
     Set-Content $schema 'schema v4.0.0', 'CREATE TABLE `user_currencies` (id INT);'
     New-AtomRelease 'v1.0.0'
@@ -710,6 +838,7 @@ try {
     Set-Content (Join-Path $cms 'storage/app/public/photo.png') 'upload'
     Set-Content (Join-Path $cms 'public/assets/images/generated-logos/logo.gif') 'logo'
     Set-Content (Join-Path $cms 'bootstrap/cache/config.php') '<?php return [];'
+    Set-CmsStorageLink
     New-AtomRelease 'v1.1.0'
     $script:LatestAtom = 'v1.1.0'
 
@@ -727,8 +856,45 @@ try {
     Invoke-TestUpdate -Check
     Assert ($Terminal.Contains('Atom CMS:           unknown -> v1.1.0')) "Check did not name the new website: $Terminal"
     Assert ($Terminal.Contains('You changed 1 Atom CMS file')) "Check did not name the changed website file: $Terminal"
+    Assert ($Terminal.Contains('Install the update with: plusemu-update -UpdateCms')) "Check did not name the command for the website: $Terminal"
+    Assert (-not $Terminal.Contains('commit(s) of your own')) "The installer's own download counted as a commit of the owner: $Terminal"
     Assert ((Get-WebsiteTree) -ceq $beforeAtom) 'Check changed the website'
     Invoke-Git -C $cms checkout -q -- artisan
+    # Commits of the owner are named too, because the new version does not have them.
+    $installedCommit = & git -C $cms rev-parse HEAD
+    function New-OwnerCommit($File) {
+        Set-Content (Join-Path $cms $File) 'mine'
+        Invoke-Git -C $cms add $File
+        Invoke-Git -C $cms -c user.name=Owner -c user.email=owner@example.com commit -qm $File
+    }
+    New-OwnerCommit 'mine.txt'
+    New-OwnerCommit 'mine-too.txt'
+    Invoke-TestUpdate -Check
+    Assert ($Terminal.Contains('You made 2 commit(s) of your own in Atom CMS')) "Check did not name the owner's commits: $Terminal"
+    # The history that the owner downloaded is not their work.
+    Invoke-Git -C $cms fetch -q --unshallow origin
+    Invoke-TestUpdate -Check
+    Assert ($Terminal.Contains('You made 2 commit(s) of your own in Atom CMS')) "Downloaded history counted as commits of the owner: $Terminal"
+    # Without the commit that was installed, a tag hides them.
+    $savedVersions = Get-Content $VersionsFile -Raw
+    Set-Content $VersionsFile ($savedVersions -replace '"AtomCmsCommit": *"[^"]*"', '"AtomCmsCommit": ""')
+    Invoke-Git -C $cms tag my-theme
+    Invoke-TestUpdate -Check
+    Assert ($Terminal.Contains('cannot tell whether you made commits')) "The installer guessed the number of commits: $Terminal"
+    Set-Content $VersionsFile $savedVersions -NoNewline
+    Invoke-Git -C $cms tag -d my-theme
+    Invoke-Git -C $cms reset -q --hard $installedCommit
+
+    # When GitHub does not answer, a normal update goes on without Atom CMS. With -UpdateCms it stops before any change.
+    $script:LatestAtom = 'offline'
+    $script:CmsRequested = $false
+    Invoke-TestUpdate -Yes
+    Assert ($Terminal.Contains('could not check') -and $Terminal -match 'Everything is up to date') "A failed lookup stopped a normal update: $Terminal"
+    $script:CmsRequested = $true
+    $Calls.Clear()
+    Assert (Test-UpdateFails -Yes) 'A failed lookup did not stop -UpdateCms'
+    Assert ($LastError -like '*Nothing was changed*' -and -not ($Calls -like 'stop*')) "Wrong lookup error: $LastError"
+    $script:LatestAtom = 'v1.1.0'
     $beforeAtom = Get-WebsiteTree
     $snapshotsBefore = (Get-Snapshots).Count
 
@@ -746,7 +912,105 @@ try {
     Assert ((Get-WebsiteTree) -ceq $beforeAtom) "A failed website migration left changed files"
     Assert ($Calls -contains 'restore database') 'The database was not restored after a failed website migration'
     Assert ($Terminal -match '(?i)restored') "The restore was not reported: $Terminal"
+    Assert-HotelRuns
     $script:AtomMigration = 'ok'
+
+    # A program can use a file of the website at every move, for a moment or until after the restore.
+    # The old website always comes back whole, and so does the database.
+    foreach ($move in $cms, '*cms.old?.env', '*cms.old?storage', '*cms.old?public?assets?images?generated-logos', '*.update-*?cms') {
+        foreach ($times in 1, 999) {
+            $script:LockedMoves = @{ $move = $times }
+            $Calls.Clear()
+            Assert (Test-UpdateFails -Yes) "An update with a lock on $move was reported as success"
+            Assert ($LastError -like '*program still uses*') "Wrong error for a lock on ${move}: $LastError"
+            Assert ((Get-WebsiteTree) -ceq $beforeAtom) "A lock on $move ($times times) left another website:`n$(Get-WebsiteTree)"
+            Assert ($Calls -contains 'restore database') "A lock on $move ($times times) kept the changed database"
+            Assert-HotelRuns
+        }
+    }
+    # Also when the old website cannot move back to its place.
+    $script:LockedMoves = @{ '*cms.old*' = 999 }
+    Assert (Test-UpdateFails -Yes) 'An update with a locked old website was reported as success'
+    Assert ((Get-WebsiteTree) -ceq $beforeAtom) "A locked old website did not come back:`n$(Get-WebsiteTree)"
+    Assert-HotelRuns
+    # A failure after the new website took its place brings the old one back. When that is locked too, the new one keeps the settings and uploads.
+    $script:LockedMoves = @{}
+    $script:OptimizeFails = $true
+    Assert (Test-UpdateFails -Yes) 'A website that does not start was accepted'
+    Assert ((Get-WebsiteTree) -ceq $beforeAtom) 'A failure after the move left another website'
+    Assert-HotelRuns
+    $savedHotel = Join-Path $testDir 'saved-hotel'
+    Copy-Item $HotelRoot $savedHotel -Recurse
+    $script:OptimizeFails = $true
+    $script:LockedMoves = @{ $cms = 0 }
+    function Set-CmsStorageLink { $script:LockedMoves[$cms] = 999 }
+    Assert (Test-UpdateFails -Yes) 'A website that does not start was accepted'
+    Assert ($Terminal -match 'automatic restore failed') "The failed restore was not reported: $Terminal"
+    foreach ($file in '.env', 'storage/app/public/photo.png', 'public/assets/images/generated-logos/logo.gif') { Assert (Test-Path (Join-Path $cms $file)) "The live website lost $file" }
+    # The hotel is half restored, so nothing starts until the next run can finish the restore.
+    Assert ($script:Stopped.Count -eq 5 -and $script:Manual.Count -eq 2) "A half restored hotel was started: $(@($script:Stopped.Keys) -join ', ') are stopped"
+    Assert ($Terminal.Contains($BackupRoot) -and $Terminal.Contains('try the restore again with: plusemu-update -Rollback')) "The failed restore did not say what to do: $Terminal"
+    $script:LockedMoves = @{}
+    . ([scriptblock]::Create(($ast.FindAll({ $args[0] -is [Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -eq 'Set-CmsStorageLink' }, $false)[0]).Extent.Text))
+    Invoke-TestUpdate -Yes -Rollback
+    Assert ((Get-WebsiteTree) -ceq $beforeAtom) 'The next run did not finish the restore'
+    Assert-HotelRuns
+    Remove-Item $HotelRoot -Recurse -Force
+    Move-Item $savedHotel $HotelRoot
+    Assert ((Get-WebsiteTree) -ceq $beforeAtom) 'The test did not put the hotel back'
+
+    # A backup that is not complete is never used.
+    $backupsBefore = (Get-Snapshots).Count
+    $program = 'emulator/Plus Emulator.exe', 'emulator/Config/config.json', 'client/index.html', 'cms/.env'
+    foreach ($case in @(@('files.tar.gz', @()), @('files.tar.gz', @('cms/.env')), @('files.tar.gz', $program), @('cms.tar.gz', @()), @('cms.tar.gz', @('cms/.env')))) {
+        foreach ($code in 1, 0) {
+            # tar.exe reports a fatal error or a skipped file, or it reports nothing and the archive lacks a file that a hotel needs.
+            if ($code -eq 0 -and $case[1].Count -gt 1) { continue }
+            $script:BrokenTar = $case[0]; $script:KeptFiles = $case[1]; $script:BrokenCode = $code
+            Assert (Test-UpdateFails -Yes) "An incomplete $($case[0]) was accepted"
+            Assert ($LastError -like '*backup*Nothing was changed*') "Wrong error for an incomplete $($case[0]): $LastError"
+            Assert ((Get-WebsiteTree) -ceq $beforeAtom) "An incomplete $($case[0]) changed the hotel"
+            Assert ((Get-Snapshots).Count -eq $backupsBefore) "An incomplete $($case[0]) became a backup"
+            Assert-HotelRuns
+        }
+    }
+    # The copy of the website that the new version is built in has the same check.
+    $script:BrokenTar = 'cms.tar'; $script:KeptFiles = @('-C', $cms, './artisan', './.git'); $script:BrokenCode = 1
+    Assert (Test-UpdateFails -Yes) 'An incomplete copy of the website was accepted'
+    Assert ($LastError -like '*Could not copy Atom CMS*Nothing was changed*') "Wrong error for an incomplete copy: $LastError"
+    $script:BrokenTar = ''
+    # A file that another program keeps open is missing from the archive. Its name can have other than plain letters.
+    function Use-LockedFile($Name, $Block) {
+        $file = Join-Path $HotelRoot $Name
+        New-Item -ItemType Directory -Force (Split-Path $file) | Out-Null
+        Set-Content -LiteralPath $file 'open'
+        $script:LockedFile = $file
+        $lock = [IO.File]::Open($file, 'Open', 'ReadWrite', 'None')
+        try { & $Block } finally {
+            $script:LockedFile = ''
+            if ($lock) { $lock.Dispose() }
+            Remove-Item -LiteralPath $file
+        }
+    }
+    $letters = "caf$([char]0xE9)"
+    Use-LockedFile "cms/storage/app/public/$letters.png" {
+        Assert (Test-UpdateFails -Yes) 'A backup without an upload was accepted'
+        Assert ($LastError -like '*backup*Nothing was changed*') "Wrong error for a backup without an upload: $LastError"
+        Assert ((Get-Snapshots).Count -eq $backupsBefore) 'A backup without an upload was kept'
+    }
+    Assert ((Get-WebsiteTree) -ceq $beforeAtom) 'A locked upload changed the hotel'
+    Assert-HotelRuns
+    # A backup lacks no file that another program keeps to itself.
+    $archive = Join-Path $testDir 'running.tar.gz'
+    Set-Content -LiteralPath (Join-Path $emulator "plugins/$($letters)2.db") 'data'
+    foreach ($name in "plugins/$letters.db", 'plugins/logs/data.log', 'plugins/cafe.dll') {
+        Use-LockedFile "emulator/$name" {
+            $refused = ''
+            try { New-Archive $archive @('emulator') @('emulator/Plus Emulator.exe') } catch { $refused = "$_" }
+            Assert ($refused -like '*backup*Nothing was changed*') "A backup without $name was accepted: $refused"
+        }
+    }
+    Remove-Item -LiteralPath (Join-Path $emulator "plugins/$($letters)2.db"), (Join-Path $emulator 'plugins/logs') -Recurse
 
     # The update installs the built release; the owner's settings, uploads and logos stay, and nothing is set up again.
     $Calls.Clear()
@@ -760,8 +1024,15 @@ try {
     Assert ($Calls | Where-Object { $_ -match "^php\.exe artisan migrate --force in $work[0-9a-f]+[\\/]cms$" }) "The migration did not run on the staged website: $($Calls -join '; ')"
     Assert ($Calls -contains "php.exe artisan optimize in $cms" -and $Calls -contains 'cms permissions') 'The website was not optimized or did not get its permissions'
     Assert ($Calls -contains "php.exe artisan storage:link in $cms") 'The website did not get its storage link again'
+    Assert (Test-Path (Join-Path $cms 'public/storage/photo.png')) 'The uploads are not served'
     Assert (-not ($Calls | Where-Object { $_ -match 'atom:(setup|install)|db:seed' })) 'The update set the website up again'
-    Assert (-not ($Calls -contains 'stop')) 'A website-only update stopped the emulator'
+    # A website update changes the database, so everything that writes to it stops before the backup. The slow work comes first.
+    $build = $Calls.FindIndex([Predicate[string]] { param($call) $call -like 'npm.cmd run build:dusk*' })
+    $dump = $Calls.IndexOf('dump')
+    foreach ($call in 'stop', 'stop PlusManager', 'stop website') { Assert ($Calls.IndexOf($call) -gt $build -and $Calls.IndexOf($call) -lt $dump) "Wrong order: $($Calls -join '; ')" }
+    foreach ($call in 'start', 'start PlusManager', 'start website') { Assert ($Calls.IndexOf($call) -gt $Calls.IndexOf("php.exe artisan optimize in $cms")) "Wrong order: $($Calls -join '; ')" }
+    Assert ($Terminal.Contains('Players are disconnected')) "The update did not say that players are disconnected: $Terminal"
+    Assert-HotelRuns
     $backup = (Get-Snapshots)[-1].FullName
     Assert (Test-Path (Join-Path $backup 'cms.tar.gz')) 'The backup misses the website'
     Invoke-TestUpdate -Yes
@@ -771,8 +1042,100 @@ try {
     Invoke-TestUpdate -Yes -Rollback
     Assert ($Terminal -match 'website') "The rollback did not name the website: $Terminal"
     Assert ((Get-WebsiteTree) -ceq $beforeAtom) 'The rollback did not restore the website'
+    # What the owner stopped stays stopped.
+    $script:Stopped['PlusEMU'] = $true; $script:Stopped['PlusManager'] = $true
     Invoke-TestUpdate -Yes -Rollback
     Assert ((Get-WebsiteTree) -ceq $afterAtom) 'The second rollback did not return to the updated website'
+    $script:Played = @()
+    Assert-HotelRuns 'PlusEMU', 'PlusManager'
+    $script:Stopped.Clear()
+
+    # A rollback stops before any change when a file of the backup is missing, damaged or not complete.
+    $target = (Get-Snapshots)[-1].FullName
+    $archive = Join-Path $target 'cms.tar.gz'
+    $savedBackup = Join-Path $testDir 'saved-backup'
+    Copy-Item $target $savedBackup -Recurse
+    function Assert-RollbackRefused($Case, $File = 'cms.tar.gz') {
+        $Calls.Clear()
+        Assert (Test-UpdateFails -Yes -Rollback) "A rollback accepted $Case"
+        Assert ($LastError -like "*$File*Nothing was changed*") "Wrong error for ${Case}: $LastError"
+        Assert (-not ($Calls -like 'stop*') -and (Get-WebsiteTree) -ceq $afterAtom) "A rollback with $Case changed the hotel"
+        Remove-Item $target -Recurse -Force
+        Copy-Item $savedBackup $target -Recurse
+    }
+    [IO.File]::WriteAllBytes($archive, [IO.File]::ReadAllBytes($archive)[0..200])
+    Assert-RollbackRefused 'a damaged website'
+    Remove-Item $archive
+    Assert-RollbackRefused 'a missing website'
+    Add-Content (Join-Path $target 'database.sql') '-- Dump completed'
+    Assert-RollbackRefused 'a changed database' 'database.sql'
+    # A backup from an older installer has no checksums, so only its files and their structure count.
+    $sums = Join-Path $target 'SHA256SUMS'
+    Remove-Item $sums
+    Set-Content (Join-Path $target 'database.sql') 'x'
+    Assert-RollbackRefused 'an unfinished database dump' 'database.sql'
+    Remove-Item $sums
+    & tar -C $HotelRoot -czf $archive cms/.env
+    Assert-RollbackRefused 'an incomplete website'
+    foreach ($part in 'public/index.php', 'vendor', 'storage') {
+        Remove-Item $sums
+        & tar -C $HotelRoot "--exclude=cms/$part" --exclude=cms/public/storage -czf $archive cms
+        Assert-RollbackRefused "a website without $part"
+    }
+    Remove-Item $sums
+    Set-Content (Join-Path $target 'database.sql') '-- Dump completed on 2026-12-21 10:00:00'
+    Assert-RollbackRefused 'a dump without tables' 'database.sql'
+    # Its saved version shows that the website changed after it.
+    Remove-Item $sums, $archive
+    Set-Content (Join-Path $target 'versions.json') '{"AtomCms": "v1.0.0"}'
+    Assert-RollbackRefused 'an older backup without its website'
+    # Such a backup still works when it is complete. It can miss an upload, so the current uploads stay next to the website.
+    Remove-Item $sums
+    $newUpload = Join-Path $cms 'storage/app/public/new-upload.png'
+    Set-Content $newUpload 'new'
+    Invoke-TestUpdate -Yes -Rollback
+    $uploads = @(Get-ChildItem $HotelRoot -Directory -Filter 'cms-uploads-*')
+    Assert ($uploads.Count -eq 1 -and (Get-Text (Join-Path $uploads[0].FullName 'public/new-upload.png')) -eq 'new' -and $Terminal.Contains($uploads[0].FullName)) "The uploads were not kept: $Terminal"
+    Remove-Item $uploads[0].FullName -Recurse
+    Assert ((Get-WebsiteTree) -ceq $beforeAtom) 'An older backup was not restored'
+    Invoke-TestUpdate -Yes -Rollback
+    Remove-Item $newUpload
+    Assert ((Get-WebsiteTree) -ceq $afterAtom) 'The rollback of an older backup could not be undone'
+    $script:Played = @()
+    Assert-HotelRuns
+    # A folder that Windows does not allow to move leaves the hotel as it was.
+    $script:LockedMoves = @{ $client = 999 }
+    Assert (Test-UpdateFails -Yes -Rollback) 'A rollback with a locked client was reported as success'
+    Assert ((Get-WebsiteTree) -ceq $afterAtom) 'A rollback with a locked client changed the hotel'
+    Assert-HotelRuns
+    # When a restored folder cannot leave again, the hotel is mixed. Then nothing starts until the backup from just before the rollback is back.
+    $restored = Join-Path $HotelRoot '.update-*restore?'
+    $beforeMixed = Get-WebsiteTree
+    $script:LockedMoves = @{ "$($restored)client" = 999; $emulator = 0 }
+    $moveCode = (Get-Item function:Move-Folder).ScriptBlock
+    function Move-Folder($From, $To) {
+        & $moveCode $From $To
+        if ($From -like "$($restored)emulator") { $script:LockedMoves[$emulator] = 999 }
+    }
+    Assert (Test-UpdateFails -Yes -Rollback) 'A rollback that failed halfway was reported as success'
+    Assert ($script:Stopped.Count -eq 5 -and $Terminal.Contains('try the restore again with: plusemu-update')) "A mixed hotel was started: $Terminal"
+    $script:LockedMoves = @{}
+    Set-Item function:Move-Folder $moveCode
+    Invoke-TestUpdate -Yes
+    Assert ((Get-WebsiteTree) -ceq $beforeMixed) 'The next run did not bring back the hotel from before the rollback'
+    $script:Played = @()
+    Assert-HotelRuns
+
+    # A commit of the owner counts, also with a tag on it.
+    New-OwnerCommit 'tagged.txt'
+    Invoke-Git -C $cms tag my-theme
+    New-AtomRelease 'v1.1.1'
+    $script:LatestAtom = 'v1.1.1'
+    Invoke-TestUpdate -Check
+    Assert ($Terminal.Contains('You made 1 commit(s) of your own in Atom CMS')) "A tag hid the commit of the owner: $Terminal"
+    Invoke-Git -C $cms tag -d my-theme
+    Invoke-Git -C $cms reset -q --hard HEAD~1
+    $script:LatestAtom = 'v1.1.0'
 
     # An emulator without the user_currencies table keeps the website on the last Atom CMS commit that works with it.
     New-AtomRelease 'v1.2.0'
@@ -780,16 +1143,64 @@ try {
     Set-Content $schema 'schema old'
     Invoke-TestUpdate -Yes
     Assert ($Terminal.Contains('Atom CMS:           v1.1.0 (kept') -and $Terminal -match 'Everything is up to date') "An old emulator's website was updated: $Terminal"
-    Set-Content $schema 'schema v4.0.0', 'CREATE TABLE `user_currencies` (id INT);'
+    # A new emulator without the table keeps the website too, and the rest of the update goes on.
+    New-EmulatorRelease 'v4.1.0'
+    $script:LatestEmulator = 'v4.1.0'
+    Invoke-TestUpdate -Yes
+    Assert ($Terminal.Contains('Atom CMS stays at v1.1.0') -and (Get-Text (Join-Path $cms 'version.txt')) -eq 'v1.1.0') "A website that needs a newer emulator was installed: $Terminal"
+    Assert ((Get-Text (Join-Path $emulator 'Plus Emulator.exe')) -eq 'emulator v4.1.0') 'The emulator was not updated'
+    Assert-HotelRuns
+    # The emulator that the same run installs decides, so one run updates both.
+    New-EmulatorRelease 'v4.2.0'
+    $build = Join-Path (Join-Path $testDir 'build') 'v4.2.0'
+    Add-Content (Join-Path $build 'Database/FreshInstall.sql') 'CREATE TABLE `user_currencies` (id INT);'
+    Compress-Archive -Path (Join-Path $build '*') -DestinationPath (Join-Path (Join-Path $Releases 'v4.2.0') 'plusemu-win-x64.zip') -Force
+    Write-Sums (Join-Path $Releases 'v4.2.0') 'plusemu-win-x64.zip'
+    $script:LatestEmulator = 'v4.2.0'
+    Invoke-TestUpdate -Yes
+    Assert ((Get-Text (Join-Path $emulator 'Plus Emulator.exe')) -eq 'emulator v4.2.0' -and (Get-Text (Join-Path $cms 'version.txt')) -eq 'v1.2.0') "One run did not update the emulator and the website: $Terminal"
+    Assert-HotelRuns
+
+    # ATOM_REF follows a branch: the update comes again when the branch moved.
+    Invoke-Git -C $atomSource checkout -q -b dev
+    function New-DevCommit($Text) {
+        Set-Content (Join-Path $atomSource 'version.txt') $Text
+        Invoke-Git -C $atomSource -c user.name=Atom -c user.email=atom@example.com commit -qam $Text
+    }
+    New-DevCommit 'dev-1'
+    $AtomRef = 'dev'
+    Invoke-TestUpdate -Yes
+    Assert ((Get-Text (Join-Path $cms 'version.txt')) -eq 'dev-1' -and (Get-Versions).AtomCms -eq 'dev') "ATOM_REF did not choose the website: $Terminal"
+    Invoke-TestUpdate -Yes
+    Assert ($Terminal -match 'Everything is up to date') "A branch that did not move was installed again: $Terminal"
+    New-DevCommit 'dev-2'
+    $script:CmsRequested = $false
+    Invoke-TestUpdate -Check
+    Assert ($Terminal.Contains("`$env:ATOM_REF = 'dev'; plusemu-update -UpdateCms")) "A moved branch was not named: $Terminal"
+    $script:CmsRequested = $true
+    New-OwnerCommit 'mine.txt'
+    Invoke-TestUpdate -Yes
+    Assert ($Terminal.Contains('You made 1 commit(s) of your own in Atom CMS') -and (Get-Text (Join-Path $cms 'version.txt')) -eq 'dev-2') "A moved branch was not installed: $Terminal"
+    # A hotel on that branch gets no warning about commits that are not the owner's.
+    $AtomRef = 'auto'
+    Invoke-TestUpdate -Check
+    Assert ($Terminal.Contains('Atom CMS:           dev -> v1.2.0') -and -not $Terminal.Contains('commit(s) of your own')) "Wrong warning for a hotel on a branch: $Terminal"
+    $AtomRef = 'missing'
+    Assert (Test-UpdateFails -Yes) 'An unknown ATOM_REF was accepted'
+    Assert ($LastError -like '*Nothing was changed*') "Wrong error for an unknown ATOM_REF: $LastError"
+    $AtomRef = 'auto'
+    Invoke-Git -C $atomSource checkout -q v1.2.0
 
     # A new install creates the owner's folders empty, also when the releases ship files in them.
     & {
         $HotelRoot = Join-Path $testDir 'new install'
         $VersionsFile = Join-Path $HotelRoot 'versions.json'
         New-Item -ItemType Directory $HotelRoot | Out-Null
-        $AtomRepo = 'atomcms/atom'; $AtomRef = 'auto'
+        $AtomRef = 'auto'
+        $script:LatestEmulator = 'v4.0.0'
         $script:Clones = @()
-        function Clone($Repo, $Ref, $Dir) { New-Item -ItemType Directory -Force $Dir | Out-Null; $script:Clones += $Ref }
+        $cloneCode = (Get-Item function:Clone).ScriptBlock
+        function Clone($Repo, $Ref, $Dir) { $script:Clones += $Ref }
         Get-EmulatorRelease *> $null
         # A new hotel gets the newest Atom CMS release, or the pinned commit for an emulator without user_currencies.
         Get-Releases *> $null
@@ -799,12 +1210,50 @@ try {
         Get-EmulatorRelease *> $null
         Get-Releases *> $null
         Assert ($script:Clones[-1] -eq 'v1.2.0' -and (Get-Versions).AtomCms -eq 'v1.2.0') "A new hotel did not get the newest website: $($script:Clones -join ', ')"
-        # A rerun keeps the website it has, unless ATOM_REF names another one.
-        $script:LatestAtom = 'v9.0.0'
+        . ([scriptblock]::Create("function Clone {$cloneCode}"))
         Get-Releases *> $null
-        Assert ($script:Clones[-1] -eq 'v1.2.0') 'A rerun moved the website to a newer release'
-        & { $AtomRef = 'dev'; Get-Releases *> $null }
-        Assert ($script:Clones[-1] -eq 'dev' -and (Get-Versions).AtomCms -eq 'dev') 'ATOM_REF did not choose the website'
+        # A rerun keeps the website it has, with the owner's changes.
+        $cms = Join-Path $HotelRoot 'cms'
+        Assert ((Get-Text (Join-Path $cms 'version.txt')) -eq 'v1.2.0') 'The website was not downloaded'
+        Add-Content (Join-Path $cms 'artisan') 'my change'
+        Invoke-Git -C $cms -c user.name=Owner -c user.email=owner@example.com commit -qam mine
+        Add-Content (Join-Path $cms 'package.json') 'my other change'
+        $installedWebsite = Get-Tree $cms
+        foreach ($latest in 'v1.1.0', 'offline') {
+            $script:LatestAtom = $latest
+            Get-Releases *> $null
+            Assert ((Get-Tree $cms) -ceq $installedWebsite) 'A rerun changed the website'
+        }
+        # A hotel without a saved version keeps its website too, and the installer does not guess a version.
+        $script:Versions.AtomCms = ''
+        Get-Releases *> $null
+        Assert ((Get-Tree $cms) -ceq $installedWebsite -and -not (Get-Versions).AtomCms) 'A rerun changed the website of a hotel without a saved version'
+        # ATOM_REF chooses another website, but never over the owner's changes.
+        $AtomRef = 'dev'
+        $refused = ''
+        try { Get-Releases *> $null } catch { $refused = "$_" }
+        Assert ($refused.Contains("`$env:ATOM_REF = 'dev'; plusemu-update -UpdateCms") -and (Get-Tree $cms) -ceq $installedWebsite) "ATOM_REF replaced the owner's changes: $refused"
+        Invoke-Git -C $cms reset -q --hard HEAD~1
+        # Without the saved commit, a tag can hide the owner's commits, so the website stays and the update with a backup replaces it.
+        $installedCommit = $script:Versions.AtomCmsCommit
+        New-OwnerCommit 'mine.txt'
+        Invoke-Git -C $cms tag my-theme
+        foreach ($commit in '', ('0' * 40)) {
+            $script:Versions.AtomCmsCommit = $commit
+            $output = (Get-Releases 6>&1) -join "`n"
+            Assert ((Test-Path (Join-Path $cms 'mine.txt')) -and $output.Contains("`$env:ATOM_REF = 'dev'; plusemu-update -UpdateCms")) "A website without a saved commit was replaced: $output"
+        }
+        Invoke-Git -C $cms tag -d my-theme
+        Invoke-Git -C $cms reset -q --hard HEAD~1
+        $script:Versions.AtomCmsCommit = $installedCommit
+        Get-Releases *> $null
+        Assert ((Get-Text (Join-Path $cms 'version.txt')) -eq 'dev-2' -and (Get-Versions).AtomCms -eq 'dev') 'ATOM_REF did not choose the website'
+        $AtomRef = 'auto'
+        # A website without its .git folder keeps its settings and uploads.
+        Remove-Item (Join-Path $cms '.git') -Recurse -Force
+        Set-Content (Join-Path $cms '.env') 'settings'
+        Get-Releases *> $null
+        Assert ((Get-Text (Join-Path $cms '.env')) -eq 'settings') 'A rerun deleted a website without a .git folder'
         foreach ($folder in 'emulator/plugins', 'client/plugins', 'client/themes') {
             $path = Join-Path $HotelRoot $folder
             Assert ((Test-Path $path -PathType Container) -and -not (Get-ChildItem -Force $path)) "$folder is missing or not empty"
@@ -849,7 +1298,469 @@ try {
         $stockSettings.PSObject.Properties.Remove('base.locale')
         Assert (($settings | ConvertTo-Json -Depth 20) -ceq ($stockSettings | ConvertTo-Json -Depth 20)) 'A rerun did not write the installer''s renderer settings'
     }
+    # ---------------------------------------------------------------- an update that is killed, or that cannot be undone
+
+    # Each case starts with the same hotel and a new emulator and client release.
+    $script:CmsRequested = $false
+    function Stop-EmulatorService { $Calls.Add('stop'); $script:Stopped['PlusEMU'] = $true }
+    Set-Content (Join-Path (New-Item -ItemType Directory -Force (Join-Path $emulator 'backups')).FullName 'before-migration.sql') 'dump'
+    Set-Content (Join-Path $emulator 'plugins/state.json') '5'
+    New-EmulatorRelease 'v6.0.0'
+    New-EmulatorRelease 'v6.1.0'
+    New-ClientRelease 'v7.0.0'
+    $oldReleases = (Get-Versions).EmulatorVersion, (Get-Versions).ClientVersion
+    New-Item -ItemType Directory -Force (Join-Path $HotelRoot 'cms/storage/framework') | Out-Null
+    $savedHotel = Join-Path $testDir 'before-kill'
+    Copy-Item $HotelRoot $savedHotel -Recurse
+    $savedVersions = Get-Content $VersionsFile -Raw
+    $beforeKill = Get-WebsiteTree
+    $recordFile = Join-Path $StateDir 'update-record.json'
+    function Reset-Hotel {
+        Remove-Item $HotelRoot -Recurse -Force
+        if (Test-Path $BackupRoot) { Remove-Item $BackupRoot -Recurse -Force }
+        Copy-Item $savedHotel $HotelRoot -Recurse
+        Set-Content $VersionsFile $savedVersions -NoNewline
+        Remove-Item $recordFile -ErrorAction SilentlyContinue
+        $script:Stopped.Clear(); $script:Manual.Clear(); $script:Calls.Clear(); $script:Played = @()
+        $script:Database = @(Get-HotelTables)
+        $script:Migration = 'ok'; $script:KillAt = ''; $script:BrokenEmulator = ''; $script:BrokenStarts = @(); $script:Unenabled = @(); $script:Unreadable = ''; $script:WebsiteCommands = @()
+        $script:LatestEmulator = 'v6.0.0'; $script:LatestClient = 'v7.0.0'
+    }
+    function Get-Restores { return @($Calls -eq 'restore database').Count }
+    # A service that does not start with Windows stays stopped.
+    function Restart-Pc { foreach ($name in @($script:Manual.Keys)) { $script:Stopped[$name] = $true } }
+    function Use-OldReleases { $script:LatestEmulator, $script:LatestClient = $oldReleases }
+    function Assert-SameHotel($Case) { Assert ((Get-WebsiteTree) -ceq $beforeKill -and (Get-Content $VersionsFile -Raw).Trim() -eq $savedVersions.Trim()) "$Case left another hotel" }
+    function Assert-UpdatedHotel($Case) {
+        Assert ((Get-Text (Join-Path $emulator 'Plus Emulator.exe')) -eq 'emulator v6.0.0' -and (Get-Text (Join-Path $client 'index.html')) -eq 'client v7.0.0') "$Case did not install the update"
+        Assert ((Get-Text (Join-Path $emulator 'backups/before-migration.sql')) -eq 'dump') "$Case lost the emulator's own backups"
+    }
+    $realFunctions = @{}
+    foreach ($name in 'Complete-Update', 'Remove-RecordPart') { $realFunctions[$name] = (Get-Item "function:$name").ScriptBlock }
+    function Stop-UpdateAt($Moment, [switch]$Rollback) {
+        foreach ($name in $realFunctions.Keys) { Set-Item "function:script:$name" { } }
+        $script:KillAt = $Moment
+        Assert (Test-UpdateFails -Yes -Rollback:$Rollback) "The update was not killed at: $Moment"
+        Assert ($LastError -eq 'killed') "Wrong error at ${Moment}: $LastError"
+        $script:KillAt = ''
+        # What the program still did after that moment does not count.
+        [IO.File]::WriteAllText($recordFile, $script:AtKill.Record)
+        $script:Stopped = $script:AtKill.Stopped; $script:Manual = $script:AtKill.Manual
+        foreach ($name in $realFunctions.Keys) { Set-Item "function:script:$name" $realFunctions[$name] }
+    }
+
+    # Killed after the pause. Nothing was changed, so the next run only starts the hotel, also when it cannot look for new versions.
+    Reset-Hotel
+    Stop-UpdateAt 'pause'
+    Assert ($script:Stopped.Count -eq 5) 'The hotel was not paused'
+    $Calls.Clear()
+    Invoke-TestUpdate -Check
+    Assert ($Terminal.Contains('did not finish') -and $Terminal.Contains('Install the update with: plusemu-update')) "Check did not name the killed update: $Terminal"
+    Assert ($script:Stopped.Count -eq 5 -and -not $Calls.Count) 'Check started the hotel'
+    $script:LatestEmulator = ''
+    function Get-ReleaseVersion { }
+    Assert (Test-UpdateFails -Yes) 'An update without releases was reported as success'
+    . ([scriptblock]::Create(($ast.FindAll({ $args[0] -is [Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -eq 'Get-ReleaseVersion' }, $false)[0]).Extent.Text))
+    Assert ($Calls -notcontains 'restore database') 'A pause was undone with a restore'
+    Assert-SameHotel 'A kill after the pause'
+    Assert-HotelRuns
+
+    # Killed after the old emulator left its place. The other options wait, and a rollback goes back to the version before that update.
+    Reset-Hotel
+    Stop-UpdateAt 'move'
+    Assert (-not (Test-Path $emulator)) 'The emulator folder did not move'
+    $refused = ''
+    try { Invoke-SetClientThemes *> $null } catch { $refused = "$_" }
+    Assert ($refused -like '*Run this first: plusemu-update*') "The themes changed a hotel that is not complete: $refused"
+    $Calls.Clear()
+    Invoke-TestUpdate -Yes -Rollback
+    Assert ((Get-Restores) -eq 0 -and $Calls -notcontains 'dump') 'A rollback of a killed update restored twice'
+    Assert-SameHotel 'A kill after a move'
+    Assert-HotelRuns
+    Invoke-TestUpdate -Yes
+    Assert-UpdatedHotel 'The run after a killed update'
+    Assert-HotelRuns
+
+    # The update did not reach the database, so a plain run puts the files back by itself and leaves the database alone.
+    Reset-Hotel
+    Stop-UpdateAt 'move'
+    Start-Service 'PlusManager'
+    Invoke-Players
+    Use-OldReleases
+    Invoke-TestUpdate -Yes
+    Assert ((Get-Restores) -eq 0 -and $Terminal -match 'restored to the version it had before') "A kill after a move was not undone: $Terminal"
+    Assert-SameHotel 'A plain run after a kill at a move'
+    Assert-HotelRuns
+
+    # Killed in the migration. Someone can have started the hotel by hand and stopped it again, so only the owner takes the database back.
+    foreach ($case in 'stopped', 'runs') {
+        Reset-Hotel
+        Stop-UpdateAt 'migration'
+        Start-EmulatorService
+        Invoke-Players
+        if ($case -eq 'stopped') { Stop-EmulatorService }
+        $recordBefore = Get-Content $recordFile -Raw
+        $databaseBefore = $script:Database -join "`n"
+        $Calls.Clear()
+        Assert (Test-UpdateFails -Yes) 'A plain run took the database back'
+        Assert (-not $Calls.Count -and ($script:Database -join "`n") -ceq $databaseBefore -and (Get-Content $recordFile -Raw) -ceq $recordBefore) "A plain run changed the hotel: $($Calls -join '; ')"
+        Assert ($LastError.Contains('plusemu-update -Rollback') -and $Terminal -match 'what players did since 20[0-9-]+ [0-9:]+ UTC is lost') "The run did not say what to do: $LastError $Terminal"
+        Invoke-TestUpdate -Yes -Rollback
+        Assert ((Get-Restores) -eq 1 -and $Terminal -match 'restored to the version it had before') "A killed migration was not undone: $Terminal"
+        Assert-SameHotel 'A kill in the migration'
+        $script:Played = @()
+        Assert-HotelRuns
+    }
+
+    # Players can come in from the moment that the new emulator starts, so nothing takes the database back by itself after that.
+    foreach ($case in 'runs', 'reboot') {
+        Reset-Hotel
+        Stop-UpdateAt 'start'
+        Invoke-Players
+        if ($case -eq 'reboot') { Restart-Pc; Assert $script:Stopped['PlusEMU'] 'The emulator started with Windows during the update' }
+        $Calls.Clear()
+        Invoke-TestUpdate -Yes
+        Assert ((Get-Restores) -eq 0) 'The progress of players was undone'
+        Assert ($Terminal.Contains('plusemu-update -Rollback')) "The run did not say how to go back: $Terminal"
+        Assert-UpdatedHotel 'A kill at the start'
+        Assert-HotelRuns
+    }
+    # The same goes for Ctrl+C, which runs only the end of the update itself.
+    Reset-Hotel
+    Stop-UpdateAt 'start'
+    Invoke-Players
+    $Calls.Clear()
+    Read-Record
+    $script:NotStarted = @()
+    Complete-Update *> $null
+    Assert ((Get-Restores) -eq 0) 'Ctrl+C undid the progress of players'
+    Assert-UpdatedHotel 'Ctrl+C at the start'
+    Assert-HotelRuns
+    # An emulator that does not start any more is no reason to take the database back either. A newer release can repair it.
+    Reset-Hotel
+    Stop-UpdateAt 'start'
+    Invoke-Players
+    Restart-Pc
+    $Calls.Clear()
+    $script:BrokenEmulator = 'v6.0.0'
+    Assert (Test-UpdateFails -Yes) 'An emulator that does not start was reported as success'
+    Assert-UpdatedHotel 'A broken emulator'
+    $script:LatestEmulator = 'v6.1.0'
+    Invoke-TestUpdate -Yes
+    Assert ((Get-Text (Join-Path $emulator 'Plus Emulator.exe')) -eq 'emulator v6.1.0' -and (Get-Restores) -eq 0) "A newer release did not repair the hotel: $Terminal"
+    Assert-HotelRuns
+    # In one run that nothing interrupted, an emulator that never answers brings the previous version back, because nobody could play.
+    Reset-Hotel
+    $script:BrokenEmulator = 'v6.0.0'
+    Assert (Test-UpdateFails -Yes) 'A new emulator that does not start was reported as success'
+    Assert-SameHotel 'A new emulator that does not start'
+    Assert-HotelRuns
+
+    # No means that nothing changes. Yes restores the backup once, after one question.
+    $askCode = (Get-Item function:Ask).ScriptBlock
+    function Ask($Question) { $script:Asked += $Question; return $script:Answer }
+    foreach ($moment in 'migration', 'start') {
+        Reset-Hotel
+        Stop-UpdateAt $moment
+        $recordBefore = Get-Content $recordFile -Raw
+        $Calls.Clear()
+        $script:Asked = @(); $script:Answer = 'n'
+        Assert (Test-UpdateFails -Rollback) 'A refused rollback was reported as success'
+        Assert (-not $Calls.Count -and $script:Asked.Count -eq 1) "A refused rollback changed something: $($Calls -join '; ')"
+        Assert ((Get-Content $recordFile -Raw) -ceq $recordBefore) 'A refused rollback changed the record'
+        $script:Asked = @(); $script:Answer = 'y'
+        Invoke-TestUpdate -Rollback
+        Assert ((Get-Restores) -eq 1 -and $script:Asked.Count -eq 1) "The rollback restored $(Get-Restores) times after $($script:Asked.Count) questions"
+        Assert-SameHotel "A rollback after a kill at: $moment"
+        $script:Played = @()
+        Assert-HotelRuns
+    }
+    Set-Item function:Ask $askCode
+
+    # A rollback that was killed is finished by another one. A plain run only does something when the database did not change yet.
+    foreach ($moment in 'files', 'restore') {
+        foreach ($finish in $true, $false) {
+            Reset-Hotel
+            Invoke-TestUpdate -Yes
+            Stop-UpdateAt $moment -Rollback
+            $Calls.Clear()
+            if ($moment -eq 'restore' -and -not $finish) {
+                Assert (Test-UpdateFails -Yes) 'A plain run finished a rollback'
+                Assert (-not $Calls.Count) "A plain run changed the hotel: $($Calls -join '; ')"
+                continue
+            }
+            Invoke-TestUpdate -Yes -Rollback:$finish
+            Assert ((Get-Restores) -eq [int]$finish) "A killed rollback restored $(Get-Restores) times"
+            if ($finish) { Assert-SameHotel 'A finished rollback'; $script:Played = @() } else { Assert-UpdatedHotel 'An undone rollback' }
+            Assert-HotelRuns
+        }
+    }
+    # Players can be in an emulator that runs without an answer on its web port, so the rollback stays and is not undone.
+    Reset-Hotel
+    Invoke-TestUpdate -Yes
+    $script:BrokenEmulator = $oldReleases[0]
+    $Calls.Clear()
+    Invoke-TestUpdate -Yes -Rollback
+    Assert ((Get-Restores) -eq 1) "The rollback restored $(Get-Restores) times"
+    Assert-SameHotel 'A rollback without an answer'
+    Assert ($Terminal -match 'Not everything runs: PlusEMU' -and $Terminal.Contains($UpdateLog) -and -not $script:Stopped['PlusEMU']) "The rollback did not warn: $Terminal"
+    $script:BrokenEmulator = ''
+    Use-OldReleases
+    Invoke-TestUpdate -Yes
+    Assert-SameHotel 'The run after a rollback without an answer'
+    $script:Played = @()
+    Assert-HotelRuns
+
+    # The backup of a client update has only the client, so nothing reads the emulator, and a rollback keeps what players did.
+    Reset-Hotel
+    $script:LatestEmulator = $oldReleases[0]
+    Use-LockedFile 'emulator/plugins/locked.db' { Invoke-TestUpdate -Yes }
+    Assert ((Get-Text (Join-Path $client 'index.html')) -eq 'client v7.0.0') "A locked plugin stopped a client update: $Terminal"
+    $backup = (Get-Snapshots)[-1].FullName
+    Assert (((Get-ChildItem $backup | Sort-Object Name).Name -join ' ') -eq 'files.tar.gz parts.txt SHA256SUMS versions.json' -and (Get-Text (Join-Path $backup 'parts.txt')) -eq 'client client-themes') "Wrong backup of a client update: $((Get-ChildItem $backup).Name -join ' ')"
+    Invoke-Players
+    Set-Content $VersionsFile ((Get-Content $VersionsFile -Raw) -replace '"AssetsVersion": *"[^"]*"', '"AssetsVersion": "later"')
+    $Calls.Clear()
+    Invoke-TestUpdate -Yes -Rollback
+    Assert ($Terminal.Contains('only these folders go back: client client-themes')) "The rollback did not say what goes back: $Terminal"
+    Assert (-not ($Calls -match '^(stop|start|dump|restore database)')) "The rollback of a client stopped the hotel: $($Calls -join '; ')"
+    Assert ((Get-WebsiteTree) -ceq $beforeKill -and (Get-Versions).AssetsVersion -eq 'later' -and (Get-Versions).ClientVersion -eq $oldReleases[1]) 'The rollback did not restore only the client'
+    Assert-HotelRuns
+    Invoke-TestUpdate -Yes -Rollback
+    Assert ((Get-Text (Join-Path $client 'index.html')) -eq 'client v7.0.0') 'A second rollback did not undo the first one'
+    Assert-HotelRuns
+    # The rollback of files opens the website again when a killed update closed it.
+    $script:LatestEmulator = 'v6.0.0'
+    Stop-UpdateAt 'pause'
+    Assert (Test-Path (Join-Path $HotelRoot 'cms/storage/framework/down')) 'The website was not closed'
+    Invoke-TestUpdate -Yes -Rollback
+    Assert ($Terminal.Contains('only these folders go back')) "The rollback was not of files only: $Terminal"
+    Assert-HotelRuns
+
+    # An update removes only the folder that it made itself.
+    Reset-Hotel
+    $owned = '.restore', '.previous', '.emulator-backups', '.update-mine'
+    foreach ($name in $owned) { Set-Content (Join-Path (New-Item -ItemType Directory (Join-Path $HotelRoot $name)).FullName 'file') 'mine' }
+    Invoke-TestUpdate -Yes
+    Invoke-TestUpdate -Yes -Rollback
+    $script:Migration = 'fail'
+    Assert (Test-UpdateFails -Yes) 'A failed migration was reported as success'
+    foreach ($name in $owned) { Assert ((Get-Text (Join-Path $HotelRoot "$name/file")) -eq 'mine') "The update removed $name" }
+
+    # The restore needs only the record and the backup, not the versions file. Without a restore, damaged versions count as unknown.
+    Reset-Hotel
+    Stop-UpdateAt 'migration'
+    Set-Content $VersionsFile '{"EmulatorVersion": "v6'
+    Invoke-TestUpdate -Yes -Rollback
+    Assert-SameHotel 'A kill with a damaged versions file'
+    Assert-HotelRuns
+    Set-Content $VersionsFile '{"EmulatorVersion": "v6'
+    $script:LatestEmulator = 'v6.0.0'; $script:LatestClient = 'v7.0.0'
+    Invoke-TestUpdate -Yes
+    Assert-UpdatedHotel 'An update with a damaged versions file'
+    Assert-HotelRuns
+
+    # The database is back, but the record cannot say so. Then nothing starts, because the next rollback restores the backup again.
+    Reset-Hotel
+    $script:Migration = 'fail'
+    $saveCode = (Get-Item function:Save-Record).ScriptBlock
+    function Save-Record { if ($script:Record.Step -eq 'starting') { throw 'The disk is full' }; & $saveCode }
+    Assert (Test-UpdateFails -Yes) 'A failed update was reported as success'
+    Set-Item function:Save-Record $saveCode
+    Assert ($script:Stopped.Count -eq 5 -and $Terminal.Contains('then run: plusemu-update -Rollback')) "The hotel started without a saved record: $Terminal"
+    $script:Migration = 'ok'
+    Invoke-TestUpdate -Yes -Rollback
+    Assert-SameHotel 'A restore without a saved record'
+    Assert-HotelRuns
+
+    # The restore of the database fails, so nothing may start.
+    Reset-Hotel
+    $script:Migration = 'fail'; $script:ImportFails = $true
+    Assert (Test-UpdateFails -Yes) 'A failed update was reported as success'
+    $script:Migration = 'ok'; $script:ImportFails = $false
+    Assert ($script:Stopped.Count -eq 5 -and $script:Manual.Count -eq 2) 'A hotel without its database was started'
+    Assert ($Terminal.Contains("Your backup is in $BackupRoot") -and $Terminal.Contains('try the restore again with: plusemu-update -Rollback')) "The failed restore did not say what to do: $Terminal"
+    Assert (Test-UpdateFails -Yes) 'A plain run restored the database'
+    Invoke-TestUpdate -Yes -Rollback
+    Assert-SameHotel 'A second restore'
+    Assert-HotelRuns
+
+    # The emulator keeps running while only the client is updated, so its plugins save data that a restore must not touch.
+    foreach ($times in 1, 999) {
+        foreach ($locked in $client, (Join-Path $HotelRoot '.update-*?client')) {
+            Reset-Hotel
+            $script:LatestEmulator = $oldReleases[0]
+            $script:LockedMoves = @{ $client = $times }
+            function Add-OwnerFolders($Dir, [string[]]$Names) { if ($Names -contains 'themes') { throw 'The client folder failed' } }
+            if ($locked -ne $client) { $script:LockedMoves = @{} }
+            $snapshotCode = (Get-Item function:New-Snapshot).ScriptBlock
+            function New-Snapshot { & $snapshotCode @args; Set-Content (Join-Path $emulator 'plugins/state.json') '6' }
+            Assert (Test-UpdateFails -Yes) 'A failed client update was reported as success'
+            Set-Item function:New-Snapshot $snapshotCode
+            Remove-Item function:Add-OwnerFolders
+            . ([scriptblock]::Create(($ast.FindAll({ $args[0] -is [Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -eq 'Add-OwnerFolders' }, $false)[0]).Extent.Text))
+            Assert ((Get-Text (Join-Path $emulator 'plugins/state.json')) -eq '6') 'A failed client update undid the data of a plugin'
+            Assert ((Get-Text (Join-Path $client 'index.html')) -ne 'client v7.0.0') 'A failed client update left the new client'
+            Assert (-not ($Calls -match '^(stop|start|restore database)')) "A failed client update stopped the hotel: $($Calls -join '; ')"
+            Assert-HotelRuns
+        }
+    }
+    $script:LockedMoves = @{}
+
+    # What does not start after a finished update is a warning, and the next run tries it again. It does not touch what the update already started.
+    foreach ($part in 'PlusManager', 'website') {
+        Reset-Hotel
+        $script:BrokenStarts = @($part)
+        Invoke-TestUpdate -Yes
+        Assert ($Terminal -match "Not everything runs: $part") "The update did not name ${part}: $Terminal"
+        Assert-UpdatedHotel "An update that did not start $part"
+        Assert ((@($script:Stopped.Keys) -join ', ') -eq $part) "Wrong parts are stopped: $(@($script:Stopped.Keys) -join ', ')"
+        Invoke-TestUpdate -Check
+        Assert ($Terminal.Contains($part) -and $Terminal.Contains('Everything is up to date.')) "Check did not name ${part}: $Terminal"
+        Assert-FinishedUpdate
+        $script:Stopped['PlusEMU'] = $true
+        Invoke-TestUpdate -Yes
+        Assert ($script:Stopped.Count -eq 2) 'A part that does not start was forgotten'
+        $script:BrokenStarts = @()
+        Invoke-TestUpdate -Yes
+        Assert-HotelRuns 'PlusEMU'
+        # It does not stop a rollback either.
+        Reset-Hotel
+        $script:BrokenStarts = @($part)
+        Invoke-TestUpdate -Yes
+        $script:BrokenStarts = @()
+        $Calls.Clear()
+        Invoke-TestUpdate -Yes -Rollback
+        Assert ((Get-Restores) -eq 1) 'The rollback did not restore the backup once'
+        Assert-SameHotel "A rollback without $part"
+        $script:Played = @()
+        Assert-HotelRuns
+    }
+    Reset-Hotel
+    $script:Unenabled = @('PlusEMU')
+    Invoke-TestUpdate -Yes
+    Assert ($Terminal -match 'Not everything runs: PlusEMU' -and (Test-Path $recordFile)) "An emulator that does not start with Windows was not named: $Terminal"
+    $script:Unenabled = @()
+    Invoke-TestUpdate -Yes
+    Assert-HotelRuns
+
+    # The backup starts only when nothing writes any more.
+    Reset-Hotel
+    # A queue worker ends its job and restarts first, whatever keeps its queue. Players stay in the hotel until all work is done.
+    function New-Command($Id, $Arguments) { return [pscustomobject]@{ ProcessId = $Id; CreationDate = [datetime]'2026-12-21'; CommandLine = "php.exe artisan $Arguments" } }
+    foreach ($work in 'queue:work beanstalkd', 'queue:work --force') {
+        $script:WebsiteCommands = @((New-Command 1 'queue:listen'), (New-Command 2 'schedule:work'), (New-Command 3 'queue:work redis'), (New-Command 4 $work))
+        $Calls.Clear()
+        Assert (Test-UpdateFails -Yes) "A backup was made during: $work"
+        Assert ($LastError -like "*did not finish its work within a minute*$work*") "Wrong error for ${work}: $LastError"
+        Assert ($Calls -like '*artisan queue:restart*') 'The queue workers were not asked to restart'
+        Assert ($Calls -notcontains 'dump' -and $Calls -notcontains 'stop') "Players were disconnected during: $work"
+        Assert-SameHotel $work
+        Assert-HotelRuns
+    }
+    # The update waits for a task that already runs while the hotel and the website stay open. Players stay until it is done.
+    $sleepCode = (Get-Item function:Start-Sleep).ScriptBlock
+    function Start-Sleep($Seconds) { if ($Seconds -eq 5) { $script:Waited++; Assert (-not $script:Stopped.Count) 'The hotel closed while a task ran' } }
+    foreach ($case in 'command', 'scheduler') {
+        foreach ($length in 100, 1000) {
+            Reset-Hotel
+            $script:Waited = 0
+            function Get-WebsiteCommands { if ($case -eq 'command' -and $script:Waited -lt $length) { New-Command 5 'import:furni' } }
+            function Test-SchedulerRuns { return $case -eq 'scheduler' -and $script:Waited -lt $length }
+            $name = if ($case -eq 'command') { 'import:furni' } else { 'Atom CMS scheduler' }
+            if ($length -eq 100) {
+                Invoke-TestUpdate -Yes
+                Assert ($Terminal -match "still runs: .*$name") "The update did not say what it waits for: $Terminal"
+                Assert-UpdatedHotel "An update that waited for the $case"
+            } else {
+                Assert (Test-UpdateFails -Yes) 'The update waited for ever'
+                Assert ($LastError -like "*after 15 minutes: *$name*Nothing was changed*" -and -not ($Calls -match '^(dump|stop)')) "Wrong error for a long task: $LastError"
+                Assert-SameHotel 'A long task'
+            }
+            Assert-HotelRuns
+        }
+    }
+    # A task that starts just before the pause stops the update before the backup.
+    Reset-Hotel
+    function Get-WebsiteCommands { }
+    function Test-SchedulerRuns { return [bool]$script:Stopped['website'] }
+    Assert (Test-UpdateFails -Yes) 'A backup was made while a task ran'
+    Assert ($LastError -like '*Atom CMS scheduler*' -and $Calls -notcontains 'dump' -and $Calls -notcontains 'stop') "Wrong error for a late task: $LastError"
+    Assert-SameHotel 'A late task'
+    Assert-HotelRuns
+    Set-Item function:Start-Sleep $sleepCode
+    function Get-WebsiteCommands { return $script:WebsiteCommands }
+    function Test-SchedulerRuns { return $false }
+    # Another website can use the same PHP, so only commands with the full path of this one count.
+    & {
+        . ([scriptblock]::Create(($ast.FindAll({ $args[0] -is [Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -eq 'Get-WebsiteCommands' }, $false)[0]).Extent.Text))
+        $HotelRoot = 'C:\Hotel'
+        function Join-Path($Path, $ChildPath) { return "$Path\$ChildPath" }
+        $mine = 'php.exe C:\Hotel\cms\artisan queue:work', '"C:\PHP\php.exe" "c:/hotel/cms/artisan" schedule:run', 'php.exe C:\Hotel\cms\artisan'
+        $other = 'php.exe artisan queue:work', 'php.exe C:\Shop\artisan queue:work', 'php.exe D:\C:\Hotel\cms\artisan-old x', 'php.exe C:\Hotel\cms\artisan.old x'
+        function Get-CimInstance { foreach ($line in $mine + $other) { [pscustomobject]@{ CommandLine = $line; ExecutablePath = "$PhpDir\php.exe" } } }
+        $found = @(Get-WebsiteCommands | ForEach-Object { $_.CommandLine })
+        Assert (($found -join '; ') -ceq ($mine -join '; ')) "Wrong commands of this website: $($found -join '; ')"
+    }
+    # A row that an earlier job left in the queue does not count.
+    Reset-Hotel
+    $sqlCode = (Get-Item function:Sql).ScriptBlock
+    function Sql([string]$Query, [string]$Database = '') { if ($Query -like '*reserved_at*') { return '1' }; & $sqlCode $Query $Database }
+    $script:WebsiteCommands = @((New-Command 1 'queue:listen'), (New-Command 3 'queue:work redis'))
+    Add-Content (Join-Path (Join-Path $HotelRoot 'cms') '.env') 'QUEUE_CONNECTION="database"'
+    Invoke-TestUpdate -Yes
+    Assert-UpdatedHotel 'A hotel with queue workers'
+    Assert-HotelRuns
+    Set-Item function:Sql $sqlCode
+    Reset-Hotel
+    $script:PoolHangs = $true
+    Assert (Test-UpdateFails -Yes) 'A backup was made while the website ran'
+    $script:PoolHangs = $false
+    Assert ($Calls -notcontains 'dump') 'A backup was made while the website ran'
+    # IIS starts it again when its last page has ended.
+    Use-OldReleases
+    Invoke-TestUpdate -Yes
+    Assert-SameHotel 'A website that did not stop'
+    Assert-HotelRuns
+    Reset-Hotel
+    foreach ($script:Unreadable in 'PlusEMU', 'PlusManager', 'website', 'pool') {
+        Assert (Test-UpdateFails -Yes) "A backup was made while the state of $script:Unreadable was unknown"
+        Assert ($Calls -notcontains 'dump') "A backup was made while the state of $script:Unreadable was unknown"
+        $script:Unreadable = ''
+        # What did not start again because of that comes back in the next run.
+        Use-OldReleases
+        Invoke-TestUpdate -Yes
+        Assert-SameHotel 'An unknown state'
+        Assert-HotelRuns
+        Reset-Hotel
+    }
+
+    # A camera that the owner stopped stays stopped when the client changes.
+    $script:CameraInstalled = $true
+    foreach ($byOwner in $true, $false) {
+        Reset-Hotel
+        $script:LatestEmulator = $oldReleases[0]
+        if ($byOwner) { $script:Stopped['PlusEMUCamera'] = $true }
+        Invoke-TestUpdate -Yes
+        Assert (($Calls -contains 'start PlusEMUCamera') -ne $byOwner) "The camera: $($Calls -join '; ')"
+    }
+    $script:CameraInstalled = $false
+
+    # Plus Manager and scripts read the exit code of a failed update.
+    $shell = (Get-Process -Id $PID).Path
+    $emptyPc = (New-Item -ItemType Directory (Join-Path $testDir 'empty-pc')).FullName
+    $installer = (Get-Content (Join-Path $root 'install.ps1') -Raw) -replace "'C:\\(ProgramData\\PlusEMU|Hotel|PHP)'", "'$emptyPc'"
+    Set-Content (Join-Path $emptyPc 'installer.ps1') $installer -Encoding UTF8
+    Set-Content (Join-Path $emptyPc 'plusemu-update.ps1') "& ([scriptblock]::Create((Get-Content '$(Join-Path $emptyPc 'installer.ps1')' -Raw -Encoding UTF8))) -Update @args"
+    $ErrorActionPreference = 'Continue'
+    $output = & $shell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $emptyPc 'plusemu-update.ps1') -Check 2>&1 | Out-String -Width 4096
+    $code = $LASTEXITCODE
+    $ErrorActionPreference = 'Stop'
+    Assert ($output -like '*Something went wrong:*') "The update command did not run: $output"
+    Assert ($code -ne 0) "A failed update ended with exit code ${code}: $output"
+
     Write-Host 'PowerShell update checks passed'
+    exit 0
 } catch {
     Write-Host "Failed: $_" -ForegroundColor Red
     Write-Host $_.ScriptStackTrace

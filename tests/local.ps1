@@ -270,6 +270,8 @@ try {
     foreach ($line in 'APP_URL="http://localhost"', 'NITRO_CLIENT_PATH="http://localhost/client"', 'FORCE_HTTPS="false"', 'SESSION_SECURE_COOKIE="false"', 'TRUSTED_PROXIES="127.0.0.1"') {
         Assert ($envText.Contains($line)) "Missing in .env: $line`n$envText"
     }
+    # The owner can change the website language, so a rerun leaves it alone.
+    Assert (-not $envText.Contains('APP_LOCALE')) 'A rerun set the website language'
     Expect-NoCall 'cloudflare'
     Set-Content (Join-Path $testDir 'queries.sql') ($Queries -join "`n")
     Assert (($Queries -join "`n").Contains("'http://localhost/client'")) "Website settings: $($Queries -join '; ')"

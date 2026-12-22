@@ -24,6 +24,7 @@ try {
     $BackupScript = Join-Path $StateDir 'plusemu-backup.ps1'
     $BackupLog = Join-Path $StateDir 'backup.log'
     $KeepNightly = 7
+    $KeepBackups = 3
     $BackupLockWait = 3600
     $script:Log = $BackupLog
     $script:Step = 0; $TotalSteps = 11
@@ -92,6 +93,15 @@ try {
     Assert (Test-Path (Join-Path $BackupRoot '20260101-000000-000')) 'Pruning removed an update snapshot'
     Remove-OldSnapshots
     Assert ((Get-Nightly).Count -eq 9) "The update's pruning removed nightly backups"
+
+    # Updates of only the client never push out the backups that hold the database.
+    foreach ($number in 1..4) {
+        New-Item -ItemType Directory -Path (Join-Path $BackupRoot "2026010$number-000000-001"), (Join-Path $BackupRoot "2026020$number-000000-001") | Out-Null
+        Set-Content (Join-Path $BackupRoot "2026020$number-000000-001/parts.txt") 'client'
+    }
+    Remove-OldSnapshots
+    $left = (Get-ChildItem $BackupRoot -Directory -Filter '2026*-001' | Sort-Object Name).Name -join ' '
+    Assert ($left -eq '20260102-000000-001 20260103-000000-001 20260104-000000-001 20260202-000000-001 20260203-000000-001 20260204-000000-001') "Wrong update backups left: $left"
 
     # An unfinished backup is removed by the next one.
     New-Item -ItemType Directory -Path (Join-Path $nightly '20260102-000000-000.partial') | Out-Null

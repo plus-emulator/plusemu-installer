@@ -1,6 +1,7 @@
 # The Rust website (Atom Nuxt and atom-rust) on a new install and on an installed PHP hotel, against fake releases, services and IIS.
 # Load function definitions only; never execute the installer's entry point.
 $ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.IO.Compression.FileSystem
 $root = Split-Path $PSScriptRoot -Parent
 $tokens = $null; $parseErrors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile("$root/install.ps1", [ref]$tokens, [ref]$parseErrors)
@@ -58,8 +59,11 @@ try {
         if ($exe -eq 'sc.exe' -and $args[1] -eq 'config') { $script:Services[$args[2]].StartType = 'Automatic' }
         if ($exe -eq 'sc.exe' -and $args[1] -eq 'delete') { $script:Services.Remove($args[2]) }
     }
-    function Get-Service([string[]]$Name) { foreach ($item in $Name) { if ($script:Services.Contains($item)) { $script:Services[$item] } } }
-    function Stop-Service([string[]]$Name) { foreach ($item in $Name) { $script:Services[$item].Status = 'Stopped' } }
+    $script:EmulatorService = [pscustomobject]@{ Name = 'PlusEMU'; Status = 'Running'; StartType = 'Automatic' }
+    function Get-Service([string[]]$Name) { foreach ($item in $Name) { if ($item -eq 'PlusEMU') { $script:EmulatorService } elseif ($script:Services.Contains($item)) { $script:Services[$item] } } }
+    function Set-Service($Name, $StartupType) { (Get-Service $Name).StartType = "$StartupType" }
+    function Get-CimInstance { return [pscustomobject]@{ ExitCode = 1 } }
+    function Stop-Service([string[]]$Name) { foreach ($item in $Name) { $script:Calls.Add("Stop-Service $item"); $script:Services[$item].Status = 'Stopped' } }
     function Start-Service([string[]]$Name) {
         $script:Calls.Add("Start-Service $($Name -join ', ')")
         foreach ($item in $Name) { $script:Services[$item].Status = 'Running' }
@@ -74,10 +78,32 @@ try {
     function Get-CheckedDownload($Base, $Asset, $File) { Copy-Item (Join-Path $Releases "$($Base.Split('/')[-1])-$Asset") $File; return $true }
     function Invoke-Tar([string[]]$Arguments) { & tar @Arguments 2>&1 | Out-Null; return $LASTEXITCODE }
     function Sql { return '0' }
-    function Invoke-DatabaseDump($File) { Set-Content $File 'dump' }
+    function Invoke-DatabaseDump($File) { $script:Calls.Add('dump'); Set-Content $File (@('users', 'rooms', 'items', 'furniture' | ForEach-Object { "CREATE TABLE ``$_`` (id INT);" }) + '-- Dump completed on 2026-01-01  0:00:00') }
+    function tar.exe { & tar @args }
     function Invoke-DatabaseRestore($File) { $script:Calls.Add('restore database') }
     function Move-Folder($From, $To) { Move-Item -LiteralPath $From $To }
-    foreach ($name in 'Assert-Administrator', 'Assert-UpdateSpace', 'Stop-EmulatorService', 'Start-EmulatorService', 'Set-LogCleanup', 'Set-HotelLanguage', 'Set-AirFirewall',
+    function Stop-EmulatorService { $script:Calls.Add('stop emulator'); $script:EmulatorService.Status = 'Stopped' }
+    function Start-EmulatorService { $script:Calls.Add('start emulator'); $script:EmulatorService.Status = 'Running' }
+    $script:SiteState = 'Started'
+    function Get-Website { return [pscustomobject]@{ State = $script:SiteState } }
+    function Stop-Website { $script:Calls.Add('stop website'); $script:SiteState = 'Stopped' }
+    function Start-Website { $script:Calls.Add('start website'); $script:SiteState = 'Started' }
+    $script:PoolState = 'Started'
+    function Get-WebAppPoolState { return [pscustomobject]@{ Value = $script:PoolState } }
+    function Stop-WebAppPool { $script:PoolState = 'Stopped' }
+    function Start-WebAppPool { $script:PoolState = 'Started' }
+    function Get-WebsiteCommands { return @() }
+    function Test-SchedulerRuns { return $false }
+    # Everything that writes to the hotel database stops before the backup and starts after $After.
+    function Assert-Paused($After) {
+        $order = "Wrong order: $($script:Calls -join '; ')"
+        $dump = $script:Calls.IndexOf('dump')
+        $done = $script:Calls.FindLastIndex([Predicate[string]] { param($call) $call -match $After })
+        foreach ($call in 'stop emulator', 'stop website') { $index = $script:Calls.IndexOf($call); Assert ($index -ge 0 -and $index -lt $dump) $order }
+        foreach ($call in 'start emulator', 'start website') { Assert ($done -ge 0 -and $script:Calls.LastIndexOf($call) -gt $done) $order }
+        Assert (-not (Test-Path (Join-Path $StateDir 'update-record.json'))) 'The pause was not removed'
+    }
+    foreach ($name in 'Get-ScheduledTask', 'Assert-Administrator', 'Assert-UpdateSpace', 'Set-LogCleanup', 'Set-HotelLanguage', 'Set-AirFirewall',
                       'Write-HealthCommand', 'Write-UpdateCommand', 'Get-InstallerFiles', 'Get-Derived', 'Write-GuideFile', 'Invoke-InstallHealthCheck',
                       'Use-CurrentHabbicons', 'Sync-RestoredClientThemes', 'Update-CameraService', 'Import-Module', 'New-WebVirtualDirectory') {
         Set-Item "function:$name" { }
@@ -219,6 +245,7 @@ try {
     Assert-Throws { Invoke-Update -Yes -Rust } 'The migration failed'
     $script:MigrationFails = $false
     Assert ($script:Calls -contains 'restore database') 'A failed switch kept the changed database'
+    Assert-Paused '^restore database$'
     Assert (-not (Test-Path (Join-Path $HotelRoot 'atom-rust'))) 'A failed switch left atom-rust behind'
 
     # A service that does not answer stops the switch.
@@ -238,11 +265,30 @@ try {
     Assert (@($script:Calls -match 'artisan optimize$').Count -eq 2) 'The restored settings of Atom CMS were not cached again'
     Assert (Test-Path (Join-Path $cms 'public\build\dusk')) 'A failed switch removed the PHP website themes'
 
+    # After a kill during the switch, the settings name the website that the hotel then has.
+    $completeCode = (Get-Item function:Complete-Update).ScriptBlock
+    foreach ($name in 'Save-State', 'Save-Versions') {
+        $code = (Get-Item "function:$name").ScriptBlock
+        Set-Item "function:$name" { throw 'killed' }
+        function Complete-Update { }
+        Assert-Throws { Invoke-Update -Yes -Rust } 'killed'
+        Set-Item "function:$name" $code
+        Set-Item function:Complete-Update $completeCode
+        Assert-Throws { Invoke-Update -Yes } 'plusemu-update -Rollback'
+        Invoke-Update -Yes -Rollback *> $null
+        Assert ((Get-Content $StateFile -Raw | ConvertFrom-Json).Backend -eq 'php') "A kill in $name left the Rust website in the settings"
+        Assert (-not (Test-Path (Join-Path $HotelRoot 'atom-rust'))) "A kill in $name left the Rust website"
+        Assert (-not (Test-Path (Join-Path $StateDir 'update-record.json'))) 'The next run did not undo the switch'
+    }
+
     # The switch.
     $script:Calls.Clear()
     function Update-ManagerServices { $script:Calls.Add('Update-ManagerServices') }
     Invoke-Update -Yes -Rust *> $null
     Assert ($script:Calls -contains 'Update-ManagerServices') 'Plus Manager did not get the Rust website services'
+    Assert-Paused '^icacls\.exe .*atom-rust'
+    $build = $script:Calls.FindIndex([Predicate[string]] { param($call) $call -match 'npm.cmd run build:housekeeping' })
+    Assert ($build -ge 0 -and $build -lt $script:Calls.IndexOf('stop emulator')) "The hotel waited for the build: $($script:Calls -join '; ')"
     $saved = Get-Content $StateFile -Raw | ConvertFrom-Json
     Assert ($saved.Backend -eq 'rust') 'The switch did not save the Rust website'
     $versions = Get-Content $VersionsFile -Raw | ConvertFrom-Json
@@ -317,9 +363,41 @@ try {
 
     # ---------------------------------------------------------------- updating a Rust hotel
 
+    function Assert-AllRun {
+        $services = @($script:EmulatorService) + @($script:Services.Values)
+        Assert (@($services | Where-Object { $_.Status -ne 'Running' -or $_.StartType -ne 'Automatic' }).Count -eq 0) "Not every service runs: $($services | Out-String)"
+        Assert ($script:SiteState -eq 'Started' -and $script:PoolState -eq 'Started') 'The website does not run'
+        Assert (-not (Test-Path (Join-Path $StateDir 'update-record.json'))) 'The update left its record behind'
+    }
+    function Get-RustVersion { return Get-Content (Join-Path $HotelRoot 'atom-rust/atom-rust.exe') }
+    function Get-NuxtVersion { return Get-Content (Join-Path $HotelRoot 'atom-nuxt/.output/server/index.mjs') }
     New-Releases 'v0.2.0'
     Set-EnvValue $rustEnv 'OWNER_SETTING' 'kept'
     Set-Content (Join-Path $HotelRoot 'atom-rust/storage/framework/sessions/visitor') 'session'
+    # Visitors cannot use the new website while the database can still go back to the backup.
+    function Wait-Emulator { $script:Calls.Add("emulator check with website $script:SiteState"); return -not $script:EmulatorFails }
+    $script:EmulatorFails = $true
+    $script:Calls.Clear()
+    Assert-Throws { Invoke-Update -Yes } "The emulator didn't start"
+    $script:EmulatorFails = $false
+    Assert ((Get-RustVersion) -eq 'atom-rust v0.1.0' -and (Get-NuxtVersion) -eq 'nuxt v0.1.0') 'A failed update left the new website'
+    Assert ($script:Calls -contains 'emulator check with website Stopped') "The website was open during the check: $($script:Calls -join '; ')"
+    Assert ($script:Calls.IndexOf('start website') -gt $script:Calls.IndexOf('restore database')) "Visitors came in before the restore: $($script:Calls -join '; ')"
+    # The previous emulator did not start either, so the next run starts it.
+    $script:Latest[$AtomRustRepo] = 'v0.1.0'; $script:Latest[$AtomNuxtRepo] = 'v0.1.0'
+    Invoke-Update -Yes *> $null
+    Assert-AllRun
+    # A website that does not start brings the previous one back.
+    $script:Latest[$AtomRustRepo] = 'v0.2.0'; $script:Latest[$AtomNuxtRepo] = 'v0.2.0'
+    $portAnswers = ${function:Test-PortAnswers}
+    function Test-PortAnswers($Port) { return $Port -ne 3100 -or (Get-NuxtVersion) -ne 'nuxt v0.2.0' }
+    $script:Calls.Clear()
+    Assert-Throws { Invoke-Update -Yes } 'does not answer on port 3100'
+    Set-Item function:Test-PortAnswers $portAnswers
+    Assert ((Get-RustVersion) -eq 'atom-rust v0.1.0' -and (Get-NuxtVersion) -eq 'nuxt v0.1.0') 'A failed update left the new website'
+    Assert ($script:Calls.IndexOf('start website') -gt $script:Calls.IndexOf('restore database')) "Visitors came in before the restore: $($script:Calls -join '; ')"
+    Assert-AllRun
+
     $script:Calls.Clear()
     Invoke-Update -Yes *> $null
     Assert ((Get-Content (Join-Path $HotelRoot 'atom-rust/atom-rust.exe')) -eq 'atom-rust v0.2.0') 'atom-rust was not updated'
@@ -327,10 +405,76 @@ try {
     Assert (@(Get-Content $rustEnv) -contains 'OWNER_SETTING="kept"') 'The update lost a setting of the owner'
     Assert (Test-Path (Join-Path $HotelRoot 'atom-rust/storage/framework/sessions/visitor')) 'The update signed every visitor out'
     Assert ((Get-Content $VersionsFile -Raw | ConvertFrom-Json).AtomRust -eq 'v0.2.0') 'The update did not save the new version'
+    Assert-Paused 'atom-rust\.exe migrate --force'
+    Assert ($script:Services.AtomRust.Status -eq 'Running' -and $script:Services.AtomNuxt.Status -eq 'Running') 'The update did not start the services again'
+    Assert-AllRun
     # Now the newest backup has the Rust website, so a rollback works.
     Invoke-Update -Yes -Rollback *> $null
     Assert ((Get-Content (Join-Path $HotelRoot 'atom-rust/atom-rust.exe')) -eq 'atom-rust v0.1.0') 'The rollback did not bring atom-rust back'
     Assert ($script:Services.AtomRust.Status -eq 'Running' -and $script:Services.AtomNuxt.Status -eq 'Running') 'The rollback did not start the services again'
+
+    # Atom Nuxt has no database of its own, so its update stops nothing else. A website that the owner stopped stays stopped.
+    Invoke-Update -Yes *> $null
+    New-Releases 'v0.3.0'
+    $script:Latest[$AtomRustRepo] = 'v0.2.0'
+    Stop-Service AtomNuxt, AtomRust
+    $script:Calls.Clear()
+    Invoke-Update -Yes *> $null
+    Assert ((Get-Content (Join-Path $HotelRoot 'atom-nuxt/.output/server/index.mjs')) -eq 'nuxt v0.3.0') 'Atom Nuxt was not updated'
+    Assert ($script:Calls -notcontains 'stop emulator') 'An Atom Nuxt update stopped the emulator'
+    Assert ($script:Services.AtomRust.Status -eq 'Stopped' -and $script:Services.AtomNuxt.Status -eq 'Stopped') 'The update started a website that the owner had stopped'
+    # Each service keeps its own state, and atom-rust is left alone.
+    foreach ($case in @(@('AtomRust', 'v0.4.0'), @('AtomNuxt', 'v0.5.0'))) {
+        Start-Service AtomRust, AtomNuxt
+        Stop-Service $case[0]
+        New-Releases $case[1]
+        $script:Latest[$AtomRustRepo] = 'v0.2.0'
+        $script:Calls.Clear()
+        Invoke-Update -Yes *> $null
+        Assert ((Get-NuxtVersion) -eq "nuxt $($case[1])") 'Atom Nuxt was not updated'
+        foreach ($name in 'AtomRust', 'AtomNuxt') { Assert (($script:Services[$name].Status -eq 'Stopped') -eq ($name -eq $case[0])) "$name did not keep its state when $($case[0]) was stopped" }
+        Assert (-not ($script:Calls -match '^(Start|Stop)-Service AtomRust|emulator|website$')) "The update touched more than Atom Nuxt: $($script:Calls -join '; ')"
+    }
+    # Its backup has only Atom Nuxt, so a rollback changes and stops nothing else. A copy that the owner made stays.
+    $owned = New-Item -ItemType Directory (Join-Path $HotelRoot 'atom-nuxt.old')
+    $script:Calls.Clear()
+    Invoke-Update -Yes -Rollback *> $null
+    Assert ((Get-NuxtVersion) -eq 'nuxt v0.4.0' -and (Get-Content $VersionsFile -Raw | ConvertFrom-Json).AtomNuxt -eq 'v0.4.0') 'The rollback did not bring Atom Nuxt back'
+    Assert (-not ($script:Calls -match 'Service AtomRust|emulator|website$|dump|restore database')) "The rollback touched more than Atom Nuxt: $($script:Calls -join '; ')"
+    Invoke-Update -Yes *> $null
+    Assert ((Get-NuxtVersion) -eq 'nuxt v0.5.0' -and (Test-Path $owned.FullName)) 'The update removed a folder of the owner'
+    Remove-Item $owned.FullName -Recurse
+    # When the new Atom Nuxt does not start, only that folder goes back.
+    Start-Service AtomRust, AtomNuxt
+    New-Releases 'v0.6.0'
+    $script:Latest[$AtomRustRepo] = 'v0.2.0'
+    function Test-PortAnswers($Port) { return $Port -ne 3100 -or (Get-NuxtVersion) -ne 'nuxt v0.6.0' }
+    Set-Content (Join-Path $HotelRoot 'emulator/plugin-data') 'saved meanwhile'
+    $script:Calls.Clear()
+    Assert-Throws { Invoke-Update -Yes } 'does not answer on port 3100'
+    Set-Item function:Test-PortAnswers $portAnswers
+    Assert ((Get-NuxtVersion) -eq 'nuxt v0.5.0') 'The previous Atom Nuxt did not come back'
+    Assert (-not ($script:Calls -match '^(Start|Stop)-Service AtomRust|emulator|website$|restore database')) "The recovery touched more than Atom Nuxt: $($script:Calls -join '; ')"
+    Assert-AllRun
+    # It stays stopped after a failed update too.
+    Stop-Service AtomNuxt
+    $script:PermissionsFail = $true
+    Assert-Throws { Invoke-Update -Yes } 'The permissions failed'
+    Assert ((Get-NuxtVersion) -eq 'nuxt v0.5.0' -and $script:Services.AtomNuxt.Status -eq 'Stopped') 'The recovery started Atom Nuxt or kept the new version'
+    Start-Service AtomNuxt
+    Invoke-Update -Yes *> $null
+    Assert-AllRun
+
+    # An update of atom-rust keeps the language that the owner gave the website. A new atom-rust takes over the language of Atom CMS.
+    Set-EnvValue $rustEnv 'APP_LOCALE' 'it'
+    Write-AtomRustEnv (Join-Path $HotelRoot 'atom-rust')
+    Assert ((Get-EnvValue $rustEnv 'APP_LOCALE') -eq 'it') 'The update changed the language of the website'
+    $newRust = Join-Path $testDir 'new-rust'
+    New-Item -ItemType Directory $newRust | Out-Null
+    Copy-Item (Join-Path $testDir 'build-rust-v0.1.0/.env.example') $newRust
+    Set-EnvValue $cmsEnv 'APP_LOCALE' 'nl'
+    Write-AtomRustEnv $newRust
+    Assert ((Get-EnvValue (Join-Path $newRust '.env') 'APP_LOCALE') -eq 'nl') 'A new atom-rust did not take over the language of Atom CMS'
 
     # ---------------------------------------------------------------- website settings on a Rust hotel
 
@@ -352,9 +496,10 @@ try {
     $script:Calls.Clear()
     Set-EnvValue $rustEnv 'SESSION_DRIVER' 'redis'
     Install-RustWebsite *> $null
-    Assert ((Get-Content (Join-Path $HotelRoot 'atom-rust/atom-rust.exe')) -eq 'atom-rust v0.1.0') 'A rerun replaced the installed atom-rust'
+    Assert ((Get-Content (Join-Path $HotelRoot 'atom-rust/atom-rust.exe')) -eq 'atom-rust v0.2.0') 'A rerun replaced the installed atom-rust'
     Assert (@(Get-Content $rustEnv) -contains 'SESSION_DRIVER="file"') 'A rerun did not write the settings again'
     # A new install gets the newest releases and starts them.
+    $script:Latest[$AtomNuxtRepo] = 'v0.2.0'
     Remove-Item (Join-Path $HotelRoot 'atom-rust'), (Join-Path $HotelRoot 'atom-nuxt'), (Join-Path $HotelRoot 'source') -Recurse -Force
     $script:Services.Clear()
     $script:Calls.Clear()
@@ -376,10 +521,19 @@ try {
     # Without the source code the hotel still works; the owner gets the command to download it.
     Remove-Item $source -Recurse -Force
     $script:CloneFails = $true
-    $output = Install-RustWebsite 6>&1 | Out-String
+    $output = Install-RustWebsite 6>&1 | Out-String -Width 4096
     $script:CloneFails = $false
     Assert (-not (Test-Path (Join-Path $source 'atom-rust'))) 'A failed download left a source folder'
     Assert ($output.Contains('git clone --branch v0.2.0 https://github.com/atom-projects/atom-rust.git')) "The owner did not get the download command: $output"
+
+    # A rerun of the installer after a killed update first starts the hotel again.
+    $script:Work = $null
+    New-Record
+    Suspend-Hotel
+    $script:Record = $null
+    function Read-Answers { Assert-AllRun; throw 'far enough' }
+    Assert-Throws { Install-Hotel 'token' } 'far enough'
+    Assert-AllRun
 
     # ---------------------------------------------------------------- the guide and the health check
 
