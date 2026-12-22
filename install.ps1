@@ -813,6 +813,8 @@ function Test-Prerequisites {
     # Use well-known SIDs so this works on non-English Windows (e.g. Administrateurs).
     & icacls.exe $StateDir /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "Could not protect $StateDir." }
+    # An existing hotel is closed at the end of the run, after its services have their own rights.
+    if (-not (Get-ChildItem $HotelRoot -Force | Select-Object -First 1)) { Close-Folder $HotelRoot }
     Set-Content -Path $script:Log -Value "PlusEMU installer log $(Get-Date -Format s)" -Encoding UTF8
 }
 
@@ -2471,6 +2473,66 @@ function Set-IisLimits($Site, [bool]$IsLocal = $false) {
 function Protect-File($File) { Run icacls.exe $File /inheritance:r /grant:r '*S-1-5-32-544:F' '*S-1-5-18:F' /Q }
 function Protect-Folder($Dir) { Run icacls.exe $Dir /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' /Q }
 
+# Folders in C:\ let every account of this PC change files. This keeps the rights of a folder, but such groups can only read it.
+# The administrator who runs this can still edit the files without "Run as administrator".
+function Close-Folder($Dir) {
+    $folder = Get-Item $Dir
+    $current = $folder.GetAccessControl('Access, Owner')
+    # The owner of the hotel can change the rights of a closed folder, and they stay.
+    if ($current.AreAccessRulesProtected) { return }
+    $everyone = 'S-1-1-0', 'S-1-5-4', 'S-1-5-11', 'S-1-5-32-545', 'S-1-5-32-547'
+    $readOnly = 0x1200A9
+    $genericRead = [int]0xA0000000
+    $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    $raw = New-Object Security.AccessControl.RawSecurityDescriptor -ArgumentList $current.GetSecurityDescriptorBinaryForm(), 0
+    $denied = @(); $allowed = @()
+    foreach ($ace in $raw.DiscretionaryAcl) {
+        $ace.AceFlags = $ace.AceFlags -band -bnot [Security.AccessControl.AceFlags]::Inherited
+        if ($ace.AceQualifier -ne 'AccessAllowed') { $denied += $ace; continue }
+        # -513 is Domain Users.
+        if ($ace.SecurityIdentifier.Value -in $everyone -or $ace.SecurityIdentifier.Value -match '^S-1-5-21-.*-513$') {
+            $ace.AccessMask = if ($ace.AccessMask -band 0x10000000) { $readOnly } else { $ace.AccessMask -band ($readOnly -bor $genericRead) }
+            if (-not $ace.AccessMask) { continue }
+        }
+        $allowed += $ace
+    }
+    if ($user.Value -ne 'S-1-5-18') {
+        $allowed += New-Object Security.AccessControl.CommonAce -ArgumentList 'ObjectInherit, ContainerInherit', 'AccessAllowed', 0x1301BF, $user, $false, $null
+    }
+    $rules = New-Object Security.AccessControl.RawAcl -ArgumentList 2, 16
+    foreach ($ace in $denied + $allowed) { $rules.InsertAce($rules.Count, $ace) }
+    $raw.DiscretionaryAcl = $rules
+    $bytes = New-Object byte[] $raw.BinaryLength
+    $raw.GetBinaryForm($bytes, 0)
+    $closed = New-Object Security.AccessControl.DirectorySecurity
+    $closed.SetSecurityDescriptorBinaryForm($bytes, 'Access')
+    $closed.SetAccessRuleProtection($true, $false)
+    # The owner of a folder can always change its rights: Administrators, SYSTEM, TrustedInstaller or this administrator.
+    $trusted = 'S-1-5-32-544', 'S-1-5-18', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464', $user.Value
+    foreach ($item in @($folder) + @(Get-ChildItem $Dir -Directory -Force | Where-Object { -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) })) {
+        if ($item.GetAccessControl('Owner').GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $trusted) {
+            Run icacls.exe $item.FullName /setowner '*S-1-5-32-544' /Q
+        }
+    }
+    $folder.SetAccessControl($closed)
+    Write-Log "Only administrators and the hotel's services can change files in $Dir now."
+}
+
+# The website and Plus Manager get their own rights before the rights of every account end.
+function Protect-HotelFolders {
+    try {
+        if (-not (Get-Acl $HotelRoot).AreAccessRulesProtected) {
+            Set-HotelPermissions
+            $manager = Join-Path $StateDir 'manager'
+            if ((Test-Path "$manager/.plusemu-installer") -and (Get-Service PlusManager -ErrorAction SilentlyContinue)) { Grant-ManagerAccess $manager }
+        }
+        foreach ($dir in $HotelRoot, $PhpDir) { if (Test-Path $dir) { Close-Folder $dir } }
+    } catch {
+        Write-Log "Protecting the hotel folders failed: $_"
+        Say "  Other accounts of this PC may still be able to change files in $HotelRoot. The hotel works as before. See $script:Log" 'Yellow'
+    }
+}
+
 # IIS needs to read the website, and write Atom's storage and cache.
 # Well-known SIDs: IIS_IUSRS, IUSR, Administrators, SYSTEM (locale-independent).
 function Set-CmsPermissions {
@@ -2487,6 +2549,11 @@ function Set-HotelPermissions {
         if (Test-Path $path) { Run icacls.exe $path /grant '*S-1-5-32-568:(OI)(CI)RX' '*S-1-5-17:(OI)(CI)RX' /Q }
     }
     Protect-Folder (Join-Path (Join-Path $HotelRoot 'emulator') 'Config')
+    # Housekeeping saves badges, ads and texts in the folders that its settings name.
+    foreach ($dir in 'c_images', 'gamedata') {
+        $path = Join-Path (Join-Path $HotelRoot 'hotel-files') $dir
+        if (Test-Path $path) { Run icacls.exe $path /grant 'IIS AppPool\Hotel:(OI)(CI)M' /Q }
+    }
     # The logo generator saves new logos there as the site.
     $images = "$HotelRoot\cms\public\assets\images"
     if (Test-Path $images) {
@@ -2681,6 +2748,78 @@ function Copy-ManagerDatabase($Source, $Destination) {
     if ($LASTEXITCODE -or -not (Test-Path $Destination)) { throw 'Could not back up the Manager database.' }
 }
 
+# A copy of the drive at one moment (a Windows shadow copy), so files that a program keeps open can be read. Returns the hotel folder in it.
+function Open-DriveCopy {
+    Close-DriveCopy
+    $link = Join-Path $StateDir 'backup-drive'
+    $drive = [IO.Path]::GetPathRoot($HotelRoot)
+    $made = Invoke-CimMethod -ClassName Win32_ShadowCopy -MethodName Create -Arguments @{ Volume = $drive; Context = 'ClientAccessible' } -OperationTimeoutSec 300 -ErrorAction Stop
+    if ($made.ReturnValue -ne 0) { throw "Windows made no shadow copy (code $($made.ReturnValue))." }
+    Set-Content "$link.id" $made.ShadowID -Encoding ASCII
+    $copy = Get-CimInstance Win32_ShadowCopy -ErrorAction Stop | Where-Object { $_.ID -eq $made.ShadowID }
+    & cmd.exe /c mklink /d $link "$($copy.DeviceObject)\" | Out-Null
+    if ($LASTEXITCODE) { throw 'Windows could not open the shadow copy.' }
+    return Join-Path $link $HotelRoot.Substring($drive.Length)
+}
+
+# Also removes the copy of a backup that was killed.
+function Close-DriveCopy {
+    $link = Join-Path $StateDir 'backup-drive'
+    # This removes the link only, never the files behind it.
+    try { [IO.Directory]::Delete($link) } catch [IO.DirectoryNotFoundException] { }
+    if (-not (Test-Path "$link.id")) { return }
+    $id = Get-Content "$link.id" -TotalCount 1
+    Get-CimInstance Win32_ShadowCopy -ErrorAction Stop | Where-Object { $_.ID -eq $id } | Remove-CimInstance -ErrorAction Stop
+    Remove-Item "$link.id"
+}
+
+# The files in these parts of the hotel, without the content of linked folders. Folders that cannot be read are in the list too.
+function Get-BackupFiles([string[]]$Parts) {
+    $waiting = New-Object 'Collections.Generic.Stack[string]'
+    foreach ($part in $Parts) { if ($part) { $waiting.Push($part) } }
+    while ($waiting.Count) {
+        $name = $waiting.Pop()
+        if ($name -eq 'emulator/plugins/.staging') { continue }
+        $path = Join-Path $HotelRoot $name
+        if (-not (Test-Path -LiteralPath $path -PathType Container)) { $name; continue }
+        try { $items = (New-Object IO.DirectoryInfo $path).GetFileSystemInfos() } catch { $name; continue }
+        foreach ($item in $items) {
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+            if ($item -is [IO.DirectoryInfo]) { $waiting.Push("$name/$($item.Name)") } else { "$name/$($item.Name)" }
+        }
+    }
+}
+
+# Writes the archive and returns the files that it misses.
+function Save-HotelFiles($Archive, [string[]]$Parts) {
+    # The staged plugin copies are the emulator's own cache.
+    $options = @('--exclude=emulator/plugins/.staging', '-czf', $Archive)
+    try {
+        if ((Invoke-Tar (@('-C', (Open-DriveCopy)) + $options + $Parts)) -eq 0) { return }
+        Write-Log 'The shadow copy could not be read to its end. The backup uses the open files.'
+    } catch {
+        Write-Log "No shadow copy: $_ The backup uses the open files."
+    } finally {
+        try { Close-DriveCopy } catch { Write-Log "The shadow copy could not be removed: $_ The next backup tries again." }
+    }
+    # tar leaves out the rest of a folder after a file that it cannot open, so such files are left out by name.
+    $files = @(Get-BackupFiles $Parts)
+    $locked = @($files | Where-Object {
+        $path = Join-Path $HotelRoot $_
+        try { [IO.File]::Open($path, 'Open', 'Read', 'Read').Dispose() } catch { Test-Path -LiteralPath $path }
+    })
+    # A command line has a limited length.
+    $skip = @($locked | Select-Object -First 100 | ForEach-Object { "--exclude=$($_ -replace '([\\*?\[\]])', '\$1')" })
+    $code = Invoke-Tar (@('-C', $HotelRoot) + $skip + $options + $Parts)
+    if ($code -notin 0, 1) { throw "Backing up the hotel files failed (tar exit code $code)." }
+    $locked
+    if ($code -eq 0) { return }
+    $entries = New-Object 'Collections.Generic.HashSet[string]'
+    foreach ($entry in Get-ArchiveEntries $Archive) { [void]$entries.Add($entry) }
+    # tar writes names with other than plain characters in its own way, so those cannot be compared.
+    $files | Where-Object { $_ -notin $locked -and $_ -notmatch '[^ -~]' -and -not $entries.Contains($_) -and (Test-Path -LiteralPath (Join-Path $HotelRoot $_)) }
+}
+
 function Invoke-NightlyBackup {
     $nightly = $NightlyRoot
     New-Item -ItemType Directory -Force -Path $nightly | Out-Null
@@ -2711,9 +2850,11 @@ function Invoke-NightlyBackup {
         Remove-Item $sql
         $files = @('emulator/Config', 'emulator/manager', 'emulator/plugins', 'client/configuration', 'client/plugins', 'client/themes', 'cms/.env', 'cms/storage/app', 'atom-rust/.env', 'hotel-files/gamedata', 'camera') |
             Where-Object { Test-Path (Join-Path $HotelRoot $_) }
-        # Exit code 1 only means a file changed while it was read. The staged plugin copies are the emulator's own cache.
-        $code = Invoke-Tar (@('-C', $HotelRoot, '--exclude=emulator/plugins/.staging', '-czf', (Join-Path $partial 'hotel.tar.gz')) + $files)
-        if ($code -notin 0, 1) { throw "Backing up the hotel files failed (tar exit code $code)." }
+        $missing = @(Save-HotelFiles (Join-Path $partial 'hotel.tar.gz') $files)
+        if ($missing.Count) {
+            Set-Content (Join-Path $partial 'missing.txt') $missing -Encoding UTF8
+            Write-Log "This backup misses $($missing.Count) file(s) that another program keeps open, such as $($missing[0]). missing.txt in the backup lists them."
+        }
         $settings = @('hotel.json', 'versions.json') | Where-Object { Test-Path (Join-Path $StateDir $_) }
         $db = Join-Path $StateDir 'manager/storage/app/manager.sqlite'
         if ((Test-Path "$StateDir/manager/.plusemu-installer") -and (Test-Path $db)) {
@@ -2749,7 +2890,8 @@ function Write-BackupCommand {
         $text += "`$$name = '$((Get-Variable $name).Value)'`r`n"
     }
     $text += "`$script:Log = '$BackupLog'`r`n"
-    foreach ($name in 'Write-Log', 'Find-MariaDb', 'Get-MariaDb', 'Sql', 'Invoke-DatabaseDump', 'Invoke-Tar', 'Invoke-Rclone', 'Send-BackupToR2', 'Copy-ManagerDatabase', 'Invoke-NightlyBackup') {
+    foreach ($name in 'Write-Log', 'Find-MariaDb', 'Get-MariaDb', 'Sql', 'Invoke-DatabaseDump', 'Invoke-Tar', 'Invoke-Rclone', 'Send-BackupToR2', 'Copy-ManagerDatabase', 'Get-ArchiveEntries',
+                      'Open-DriveCopy', 'Close-DriveCopy', 'Get-BackupFiles', 'Save-HotelFiles', 'Invoke-NightlyBackup') {
         $text += "function $name {$((Get-Item "function:$name").Definition)}`r`n"
     }
     $text += "try { Invoke-NightlyBackup } catch { Write-Log `"`$(Get-Date -Format s) Backup failed: `$_`"; exit 1 }`r`n"
@@ -3542,7 +3684,11 @@ function Test-HealthBackup {
         (Get-Item (Join-Path $dir 'r2.last') -ErrorAction SilentlyContinue).LastWriteTime -le $limit) {
         return 'No successful R2 upload in the last 12 hours.'
     }
-    if ($backups | Where-Object { $_.LastWriteTime -gt $limit }) { return }
+    if ($backups | Where-Object { $_.LastWriteTime -gt $limit }) {
+        $missing = Join-Path ($backups | Sort-Object Name | Select-Object -Last 1).FullName 'missing.txt'
+        if (Test-Path $missing) { return "The newest backup misses $(@(Get-Content $missing).Count) file(s) that another program kept open. $missing lists them." }
+        return
+    }
     if (-not $backups -and (Test-Path $BackupScript) -and (Get-Item $BackupScript).LastWriteTime -gt $limit) { return }
     return "The newest backup in $NightlyRoot is older than 12 hours."
 }
@@ -5609,7 +5755,12 @@ function Invoke-Update([switch]$Check, [switch]$Yes, [switch]$Rollback, [switch]
             Complete-Update
         }
         $manager = Join-Path $StateDir 'manager'
-        if (-not $Check -and (Test-Path "$manager/.plusemu-installer")) { Grant-ManagerAccess $manager }
+        if (-not $Check) {
+            if (Test-Path "$manager/.plusemu-installer") { Grant-ManagerAccess $manager }
+            # New hotel files bring a new gamedata folder.
+            if ($Assets) { Set-HotelPermissions }
+            Protect-HotelFolders
+        }
     } finally {
         $lock.Dispose()
     }
@@ -6077,7 +6228,7 @@ function Grant-ManagerAccess($Dir) {
     }
     foreach ($folder in 'hotel-files/assets/furniture','hotel-files/assets/figure','hotel-files/c_images/catalogue',
         'hotel-files/c_images/hof_furni','hotel-files/c_images/album1584','hotel-files/gamedata',
-        'client/configuration','client/themes','client/plugins','emulator/manager') {
+        'client/configuration','client/themes','client/plugins','emulator/manager','emulator/plugins') {
         $path = Join-Path $HotelRoot $folder
         if (-not (Test-Path $path)) { New-Item -ItemType Directory -Path $path -Force | Out-Null }
         if ((Get-Item $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Check the linked Manager folder $path." }
@@ -6393,6 +6544,7 @@ function Install-Hotel($SetupToken = (Read-SetupToken)) {
         catch { Say "  Manager setup did not finish. $_ Retry with plusemu-update -InstallManager." 'Yellow' }
     }
     if ($state.Air) { Complete-AirClient }
+    Protect-HotelFolders
     Complete-Install
 }
 

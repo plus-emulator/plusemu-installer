@@ -379,7 +379,7 @@ GRANT SELECT ON plus_manager_guard.row_tables TO 'plus_browser'@'127.0.0.1';
     $figure = [IO.Path]::GetFullPath((Join-Path $emulator 'manager/figuredata.xml'))
     $folders = @('hotel-files/assets/furniture', 'hotel-files/assets/figure', 'hotel-files/c_images/catalogue', 'hotel-files/c_images/hof_furni',
         'hotel-files/c_images/album1584', 'hotel-files/gamedata', 'client/configuration', 'client/themes', 'client/plugins',
-        'emulator/manager') | ForEach-Object { [IO.Path]::GetFullPath((Join-Path $HotelRoot $_)) } | Sort-Object
+        'emulator/manager', 'emulator/plugins') | ForEach-Object { [IO.Path]::GetFullPath((Join-Path $HotelRoot $_)) } | Sort-Object
     function Assert-ManagerFiles($Content) {
         $link = Get-Item (Join-Path $emulator 'Config/figuredata.xml') -Force
         Assert ((Test-Path $figure -PathType Leaf) -and -not (Get-Item $figure -Force).LinkType -and (Get-Content $figure) -eq $Content) "emulator/manager/figuredata.xml must be a file with $Content"

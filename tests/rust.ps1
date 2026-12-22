@@ -105,7 +105,7 @@ try {
     }
     foreach ($name in 'Get-ScheduledTask', 'Assert-Administrator', 'Assert-UpdateSpace', 'Set-LogCleanup', 'Set-HotelLanguage', 'Set-AirFirewall',
                       'Write-HealthCommand', 'Write-UpdateCommand', 'Get-InstallerFiles', 'Get-Derived', 'Write-GuideFile', 'Invoke-InstallHealthCheck',
-                      'Use-CurrentHabbicons', 'Sync-RestoredClientThemes', 'Update-CameraService', 'Import-Module', 'New-WebVirtualDirectory') {
+                      'Use-CurrentHabbicons', 'Sync-RestoredClientThemes', 'Update-CameraService', 'Import-Module', 'New-WebVirtualDirectory', 'Protect-HotelFolders') {
         Set-Item "function:$name" { }
     }
     function Wait-Emulator { return $true }

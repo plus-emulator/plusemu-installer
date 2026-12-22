@@ -86,6 +86,7 @@ try {
     function New-WebVirtualDirectory { }
     function Run { $script:Calls.Add("$args") }
     function Set-HotelPermissions { }
+    function Protect-HotelFolders { $script:Calls.Add('Protect-HotelFolders') }
     function cmd.exe { $script:Calls.Add("cmd.exe $args") }
     function Start-Website { }
     function Get-WebAppPoolState { return [pscustomobject]@{ Value = 'Started' } }

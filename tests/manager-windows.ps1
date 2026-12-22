@@ -177,6 +177,96 @@ try {
     Assert-HotelState $running
     if ((Test-Path (Get-RecordFile)) -or (Test-Path "$HotelRoot/cms/storage/framework/down")) { throw 'The pause stayed.' }
 
+    # Another account of this PC could change the hotel. After the update it can only read it.
+    $web = "$HotelRoot/hotel-files"
+    New-Item -ItemType Directory -Force -Path $PhpDir, "$web/c_images/album1584", "$web/gamedata", "$HotelRoot/emulator/plugins/.data", "$HotelRoot/client/plugins/own" | Out-Null
+    foreach ($file in "$PhpDir/php.exe", "$web/gamedata/ExternalTexts.json", "$HotelRoot/client/plugins/own/plugin.json", "$HotelRoot/emulator/plugins/own.dll") { Set-Content $file 'old' }
+    $password = "Aa1!$(New-Secret 20)"
+    $secure = ConvertTo-SecureString $password -AsPlainText -Force
+    New-LocalUser -Name visitor -Password $secure | Out-Null
+    Add-LocalGroupMember -SID 'S-1-5-32-545' -Member visitor -ErrorAction SilentlyContinue
+    $visitor = New-Object pscredential "$env:COMPUTERNAME\visitor", $secure
+    function Invoke-Visitor($Command) {
+        $process = Start-Process cmd.exe -ArgumentList "/c $Command" -Credential $visitor -WorkingDirectory $env:windir -WindowStyle Hidden -Wait -PassThru
+        return $process.ExitCode
+    }
+    $targets = "$PhpDir\php.exe", "$HotelRoot\new.txt", "$HotelRoot\emulator\Plus Emulator.exe", "$HotelRoot\emulator\plugins\own.dll", "$HotelRoot\emulator\new.dll",
+        "$HotelRoot\cms\artisan", "$HotelRoot\client\index.html", "$HotelRoot\hotel-files\gamedata\ExternalTexts.json"
+    function Get-VisitorWrites { foreach ($target in $targets) { if ((Invoke-Visitor "echo x>>`"$target`"") -eq 0) { $target } } }
+    $open = @(Get-VisitorWrites)
+    Write-Host "Before: another account could change $($open.Count) of $($targets.Count) files."
+    if ($open.Count -ne $targets.Count) { throw "This check cannot find open folders: $($open -join ', ')" }
+    Remove-Item "$HotelRoot\new.txt", "$HotelRoot\emulator\new.dll"
+    Set-Content "$HotelRoot/client/index.html" 'client'
+    # A folder that such an account made is its own, so it could open it again.
+    Run icacls.exe "$HotelRoot\client" /setowner visitor /Q
+    Protect-HotelFolders
+    $open = @(Get-VisitorWrites)
+    if ($open.Count) { throw "Another account can still change: $($open -join ', ')" }
+    if ((Invoke-Visitor "icacls `"$HotelRoot\client`" /grant visitor:F") -eq 0) { throw 'Another account can still change the rights of the client.' }
+    if ((Invoke-Visitor "type `"$HotelRoot\client\index.html`"") -ne 0) { throw 'Another account can no longer read the client.' }
+    Write-Host ((& icacls.exe $HotelRoot) -join "`n")
+    function Assert-Rights($Path, $Account) {
+        $rules = @((Get-Acl "$HotelRoot/$Path").Access | Where-Object { "$($_.IdentityReference)" -eq $Account -and $_.AccessControlType -eq 'Allow' -and ($_.FileSystemRights -band 'Modify') -eq 'Modify' })
+        if (-not $rules.Count) { throw "$Account cannot change $Path" }
+    }
+    foreach ($path in 'emulator/plugins', 'emulator/plugins/own.dll', 'client/plugins/own/plugin.json', 'hotel-files/gamedata/ExternalTexts.json', 'hotel-files/c_images/album1584') { Assert-Rights $path 'NT SERVICE\PlusManager' }
+    foreach ($path in 'hotel-files/gamedata/ExternalTexts.json', 'hotel-files/c_images/album1584') { Assert-Rights $path 'IIS APPPOOL\Hotel' }
+    foreach ($path in '', 'client/index.html', 'emulator/Plus Emulator.exe') { Assert-Rights $path 'NT AUTHORITY\SYSTEM'; Assert-Rights $path 'BUILTIN\Administrators' }
+    # IIS still serves the client.
+    $client = Get-ProbeResult @('-fsS', 'https://hotel.test/index.html')
+    if ($client.Code -ne 0 -or $client.Output -notmatch 'client') { throw "IIS cannot read the client: $($client.Output)" }
+    # Rights that the owner of the hotel gives later stay.
+    Run icacls.exe $HotelRoot /grant 'visitor:(OI)(CI)M' /Q
+    Protect-HotelFolders
+    if ((Invoke-Visitor "echo x>`"$HotelRoot\new.txt`"") -ne 0) { throw 'The rights that the owner gave are gone.' }
+    Run icacls.exe $HotelRoot /remove:g visitor /Q
+    Remove-Item "$HotelRoot\new.txt"
+
+    # The backup runs as SYSTEM and has the files that a program keeps to itself.
+    $data = "$HotelRoot/emulator/plugins/.data"
+    foreach ($file in 'a.db', 'exclusive.db', 'written.db', 'z.db') { Set-Content "$data/$file" $file }
+    $held = @([IO.File]::Open("$data/exclusive.db", 'Open', 'ReadWrite', 'None'), [IO.File]::Open("$data/written.db", 'Open', 'ReadWrite', 'ReadWrite'))
+    function Copy-ManagerDatabase($Source, $Destination) { Copy-Item $Source $Destination }
+    function Get-SavedData($Backup) { return (@(& tar.exe -tf "$($Backup.FullName)/hotel.tar.gz") -like 'emulator/plugins/.data/*.db' | Sort-Object | Split-Path -Leaf) -join ' ' }
+    function Get-NewestBackup { return Get-ChildItem $NightlyRoot -Directory | Sort-Object Name | Select-Object -Last 1 }
+    function Assert-NoDriveCopy($Before) {
+        if (@(Get-CimInstance Win32_ShadowCopy).Count -ne $Before) { throw 'A shadow copy stayed.' }
+        if (Get-ChildItem $StateDir -Force -Filter 'backup-drive*') { throw 'The link to the shadow copy stayed.' }
+    }
+    try {
+        $null = Invoke-Tar @('-C', $HotelRoot, '-czf', "$Downloads/plain.tar.gz", 'emulator/plugins')
+        $plain = (@(& tar.exe -tf "$Downloads/plain.tar.gz") -like '*.db' | Split-Path -Leaf) -join ' '
+        Write-Host "Before: a backup of the open files has: $plain"
+        if ($plain -like '*exclusive.db*') { throw 'This check has no locked file.' }
+        $copies = @(Get-CimInstance Win32_ShadowCopy).Count
+        # A backup that was killed left its copy.
+        $null = Open-DriveCopy
+        Write-BackupCommand
+        Start-ScheduledTask -TaskName 'PlusEMU nightly backup'
+        for ($i = 0; $i -lt 120 -and -not (Get-ScheduledTask -TaskName 'PlusEMU nightly backup' | Where-Object { $_.State -eq 'Ready' -and (Get-NewestBackup) }); $i++) { Start-Sleep 1 }
+        Get-Content $BackupLog -Tail 30 | Write-Host
+        $result = (Get-ScheduledTaskInfo -TaskName 'PlusEMU nightly backup').LastTaskResult
+        if ($result) { throw "The backup task failed with code $result." }
+        $backup = Get-NewestBackup
+        if ((Get-SavedData $backup) -ne 'a.db exclusive.db written.db z.db') { throw "The backup misses files. It has: $(Get-SavedData $backup)" }
+        if (Test-Path "$($backup.FullName)/missing.txt") { throw 'A complete backup names missing files.' }
+        New-Item -ItemType Directory -Force -Path "$Downloads/unpacked" | Out-Null
+        if ((Invoke-Tar @('-C', "$Downloads/unpacked", '-xzf', "$($backup.FullName)/hotel.tar.gz")) -ne 0) { throw 'The backup cannot be unpacked.' }
+        if ((Get-Content "$Downloads/unpacked/emulator/plugins/.data/exclusive.db") -ne 'exclusive.db') { throw 'The locked file is not right in the backup.' }
+        Assert-NoDriveCopy $copies
+        # Without a shadow copy, the backup has everything that can be read and names the rest.
+        function Open-DriveCopy { throw 'no shadow copy' }
+        Invoke-NightlyBackup
+        $backup = Get-NewestBackup
+        $lost = (@(Get-Content "$($backup.FullName)/missing.txt") | Sort-Object | Split-Path -Leaf) -join ' '
+        Write-Host "Without a shadow copy: $(Get-SavedData $backup), missing: $lost"
+        if ((Get-SavedData $backup) -notlike 'a.db*z.db' -or $lost -notlike 'exclusive.db*') { throw 'The backup without a shadow copy is wrong.' }
+        if ((Test-HealthBackup) -notlike 'The newest backup misses*') { throw 'The health check does not report the missing files.' }
+    } finally { $held | ForEach-Object { $_.Dispose() } }
+    Unregister-ScheduledTask -TaskName 'PlusEMU nightly backup' -Confirm:$false
+    Remove-Item $BackupScript
+
     # A rollback puts the files, their permissions and the database back, and leaves the stopped emulator stopped.
     Set-HotelPermissions
     Set-CmsPermissions
@@ -202,6 +292,8 @@ try {
     $restored = @(Get-Permissions)
     if (Compare-Object $permissions $restored) { throw "The rollback changed permissions: $($restored -join '; ')" }
     if ((Get-Content "$HotelRoot/.previous/file") -ne 'mine') { throw 'The rollback removed a folder of the owner.' }
+    $open = @(Get-VisitorWrites)
+    if ($open.Count) { throw "After the rollback another account can change: $($open -join ', ')" }
     if (Get-ChildItem $HotelRoot -Force -Filter '.update-*') { throw 'The rollback left its work folder.' }
     # A restore closes the settings of the website before they go to their place.
     $unpacked = Join-Path $HotelRoot '.restore'
