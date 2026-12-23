@@ -1738,6 +1738,7 @@ exec 8<&-
     load_installer_files
     config=$HOTEL_ROOT/client/configuration
     mkdir -p "$config" "$TEST_DIR/stock-config"
+    cp "$config"/*.example* "$TEST_DIR/stock-config/"
     write_client_config "$TEST_DIR/stock-config"
     write_client_config
     cmp "$config/ui-config.json" "$TEST_DIR/stock-config/ui-config.json"

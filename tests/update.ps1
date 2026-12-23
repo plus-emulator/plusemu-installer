@@ -1274,6 +1274,8 @@ try {
         # A rerun writes the installer's client settings again and keeps the owner's plugin list and theme.
         $stock = Join-Path $testDir 'stock-configuration'
         $config = Join-Path (Join-Path $HotelRoot 'client') 'configuration'
+        New-Item -ItemType Directory -Force $stock | Out-Null
+        Copy-Item (Join-Path $config '*.example*') $stock
         Write-ClientConfig $stock
         Write-ClientConfig $config
         Assert ((Get-Content (Join-Path $config 'ui-config.json') -Raw) -ceq (Get-Content (Join-Path $stock 'ui-config.json') -Raw)) 'A rerun without the owner settings changed ui-config.json'
