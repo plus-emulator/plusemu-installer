@@ -1402,6 +1402,16 @@ function Write-ClientConfig($Dir = (Join-Path (Join-Path $HotelRoot 'client') 'c
             } catch { }
         }
         Render (Join-Path $Templates $file) $path $values
+        # The release ships the defaults of every setting it knows. The installer chooses the plugins and the themes itself.
+        $example = @{ 'renderer-config.json' = 'renderer-config.json.example.json'; 'ui-config.json' = 'ui-config.example' }[$file]
+        if ($example -and (Test-Path (Join-Path $Dir $example))) {
+            try {
+                $shipped = Get-Content (Join-Path $Dir $example) -Raw -Encoding UTF8 | ConvertFrom-Json
+                foreach ($name in 'plugins.enabled', 'theme.active', 'theme.choices', 'theme.standard') { $shipped.PSObject.Properties.Remove($name) }
+                $settings = Merge-Json $shipped (Get-Content $path -Raw -Encoding UTF8 | ConvertFrom-Json)
+                Write-Utf8 $path ($settings | ConvertTo-Json -Depth 20)
+            } catch { }
+        }
         if (-not $kept.Count) { continue }
         $rendered = Get-Content $path -Raw -Encoding UTF8 | ConvertFrom-Json
         $before = $rendered | ConvertTo-Json -Depth 20

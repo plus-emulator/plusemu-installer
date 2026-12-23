@@ -1399,7 +1399,7 @@ write_client_config() { # write_client_config [dir]
     if curl -fsS -o /dev/null http://127.0.0.1:8080/api/gamedata/furnidata; then
         FURNIDATA_URL="$SITE_URL/api/gamedata/furnidata"
     fi
-    local config=${1:-$HOTEL_ROOT/client/configuration} file kept
+    local config=${1:-$HOTEL_ROOT/client/configuration} file kept example
     for file in renderer-config.json ui-config.json client-mode.json; do
         # The owner chooses the client plugins, the themes and the form of the client language, so a rerun keeps them.
         kept=''
@@ -1407,6 +1407,17 @@ write_client_config() { # write_client_config [dir]
             kept=$(jq -c 'with_entries(select(.key | IN("plugins.enabled", "theme.active", "theme.choices", "theme.standard", "base.locale")))' "$config/$file" 2> /dev/null) || kept=''
         fi
         render "$TEMPLATES/$file" "$config/$file"
+        # The release ships the defaults of every setting it knows. The installer chooses the plugins and the themes itself.
+        case $file in
+            renderer-config.json) example=$config/renderer-config.json.example.json ;;
+            ui-config.json) example=$config/ui-config.example ;;
+            *) example='' ;;
+        esac
+        if [ -n "$example" ] && [ -f "$example" ] &&
+            jq --indent 4 -s '(.[0] | del(."plugins.enabled", ."theme.active", ."theme.choices", ."theme.standard")) * .[1]' "$example" "$config/$file" > "$config/$file.new" 2> /dev/null; then
+            cat "$config/$file.new" > "$config/$file"
+        fi
+        rm -f "$config/$file.new"
         if [ -n "$kept" ] && ! jq -e --argjson kept "$kept" '. + $kept == .' "$config/$file" > /dev/null; then
             jq --indent 4 --argjson kept "$kept" '. + $kept' "$config/$file" > "$config/$file.new"
             cat "$config/$file.new" > "$config/$file"

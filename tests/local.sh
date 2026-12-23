@@ -204,6 +204,18 @@ only_localhost "$config/renderer-config.json" "$config/ui-config.json" "$config/
 [ "$(jq -r '."socket.url"' "$config/renderer-config.json")" = ws://localhost/ws ]
 [ "$(jq -r '."furnidata.url"' "$config/renderer-config.json")" = http://localhost/api/gamedata/furnidata ]
 [ "$(jq -r .apiBaseUrl "$config/client-mode.json")" = http://localhost ]
+# A new hotel gets the settings that only the client release knows. The installer's own values win, and it chooses the plugins and the themes.
+[ "$(jq -r '."from.release"' "$config/ui-config.json")" = null ]
+echo '{"from.release": true, "toolbar.hide.quests": false, "plugins.enabled": ["demo"], "theme.active": "demo", "theme.choices": ["demo"]}' > "$config/ui-config.example"
+echo '{"from.release": true, "socket.url": "wss://example.invalid"}' > "$config/renderer-config.json.example.json"
+write_client_config "$config"
+[ "$(jq -c '[."from.release", ."toolbar.hide.quests", ."plugins.enabled", ."theme.active", ."theme.choices"]' "$config/ui-config.json")" = '[true,true,null,null,null]' ]
+[ "$(jq -c '[."from.release", ."socket.url"]' "$config/renderer-config.json")" = '[true,"ws://localhost/ws"]' ]
+# A release file that is not plain JSON changes nothing.
+echo '{ // comment' > "$config/ui-config.example"
+write_client_config "$config"
+[ "$(jq -r '."from.release", ."toolbar.hide.quests"' "$config/ui-config.json" | xargs)" = 'null true' ]
+[ ! -e "$config/ui-config.json.new" ]
 
 # The emulator's per-IP limits are off: every local player comes from 127.0.0.1.
 emulator_config=$TEST_DIR/config.json

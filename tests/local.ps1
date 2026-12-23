@@ -252,6 +252,14 @@ try {
     Assert-OnlyLocalhost @((Join-Path $clientConfig 'renderer-config.json'), (Join-Path $clientConfig 'ui-config.json'), (Join-Path $clientConfig 'client-mode.json'))
     $renderer = Get-Content (Join-Path $clientConfig 'renderer-config.json') -Raw | ConvertFrom-Json
     Assert ($renderer.'socket.url' -eq 'ws://localhost/ws' -and $renderer.'furnidata.url' -eq 'http://localhost/api/gamedata/furnidata') "Renderer: $($renderer.'socket.url') $($renderer.'furnidata.url')"
+    # A new hotel gets the settings that only the client release knows. The installer's own values win, and it chooses the plugins and the themes.
+    Set-Content (Join-Path $clientConfig 'ui-config.example') '{"from.release": true, "toolbar.hide.quests": false, "plugins.enabled": ["demo"], "theme.active": "demo", "theme.choices": ["demo"]}'
+    Set-Content (Join-Path $clientConfig 'renderer-config.json.example.json') '{"from.release": true, "socket.url": "wss://example.invalid"}'
+    Write-ClientConfig $clientConfig
+    $ui = Get-Content (Join-Path $clientConfig 'ui-config.json') -Raw | ConvertFrom-Json
+    $renderer = Get-Content (Join-Path $clientConfig 'renderer-config.json') -Raw | ConvertFrom-Json
+    Assert ($ui.'from.release' -eq $true -and $ui.'toolbar.hide.quests' -eq $true -and -not $ui.'plugins.enabled' -and -not $ui.'theme.active' -and -not $ui.'theme.choices') "UI settings: $($ui | ConvertTo-Json)"
+    Assert ($renderer.'from.release' -eq $true -and $renderer.'socket.url' -eq 'ws://localhost/ws') "Renderer: $($renderer.'from.release') $($renderer.'socket.url')"
 
     # The emulator's per-IP limits are off: every local player comes from 127.0.0.1.
     $emulator = '{"Database":{},"Flash":{},"Nitro":{"MaxConnectionsPerIp":20},"Rcon":{}}' | ConvertFrom-Json
