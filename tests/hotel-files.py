@@ -100,5 +100,15 @@ class HotelFilesListingTest(unittest.TestCase):
         self.assertEqual(secret, hashlib.sha256(b'token-value').hexdigest())
 
 
+class HotelFilesNamesTest(unittest.TestCase):
+    def test_names_that_windows_cannot_store_stay_out_of_the_pack(self):
+        for name in ('looklike2\t.png', 'a?.png', 'a:b.png', 'a\\b.png', 'folder./a.png', 'a.png ', 'con.png', 'LPT1'):
+            self.assertFalse(tool.wanted('c_images/Quests/' + name), name)
+
+    def test_ordinary_names_stay_in_the_pack(self):
+        for name in ('looklike2.png', 'a b.png', 'a..b.png', 'console.png', "it's (1) & more+.png"):
+            self.assertTrue(tool.wanted('c_images/Quests/' + name), name)
+
+
 if __name__ == '__main__':
     unittest.main()

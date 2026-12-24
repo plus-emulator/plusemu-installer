@@ -1451,7 +1451,7 @@ EOF
 }
 
 download_hotel_files() {
-    step "Downloading the hotel files (furniture, clothes, badges, texts; about 550 MB)"
+    step "Downloading the hotel files (furniture, clothes, badges, texts; about 720 MB)"
     # A re-run installs the newest pack over the hotel files when it changed. Files the owner added stay.
     local files=$HOTEL_ROOT/hotel-files latest pack
     latest=$(pack_version) || latest=unknown
@@ -6551,7 +6551,7 @@ add_hotel_files() { # add_hotel_files <check: 0|1>: the stock files the hotel la
         say "  Hotel files:        $ASSETS_VERSION (up to date)"
         return
     fi
-    say "  Hotel files:        $ASSETS_VERSION -> ${bold}$latest${reset} (about 550 MB)"
+    say "  Hotel files:        $ASSETS_VERSION -> ${bold}$latest${reset} (about 720 MB)"
     if [ "$1" = 1 ]; then
         say ""
         say "  Install them with: sudo plusemu-update --assets"
@@ -7004,7 +7004,7 @@ update_main() {
         say "  Client (Volt):      $CLIENT_VERSION (up to date)"
     fi
     if [ "$update_assets" = 1 ]; then
-        say "  Hotel files:        $ASSETS_VERSION -> ${bold}$latest_assets${reset} (about 550 MB)"
+        say "  Hotel files:        $ASSETS_VERSION -> ${bold}$latest_assets${reset} (about 720 MB)"
     else
         say "  Hotel files:        $ASSETS_VERSION (up to date)"
     fi
