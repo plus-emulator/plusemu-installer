@@ -39,9 +39,27 @@
 # for housekeeping only. Switch an installed hotel with: plusemu-update -Rust. There is no way back to PHP.
 # Change the website theme of an installed hotel: plusemu-update -WebsiteTheme atom|dusk|official
 
-param([string]$GuideMode, [switch]$Local, [switch]$Update, [switch]$Check, [switch]$Yes, [switch]$Rollback, [switch]$Assets, [switch]$WithAssets, [switch]$InstallManager, [switch]$UpdateManager, [switch]$UpdateCms, [switch]$InstallCamera, [switch]$WithAir, [string]$Language, [switch]$Themes, [string]$WebsiteTheme, [switch]$Rust, [switch]$SetupBackups)
+[CmdletBinding(PositionalBinding = $false)]
+param([string]$GuideMode, [switch]$Local, [switch]$Update, [switch]$Check, [switch]$Yes, [switch]$Rollback, [switch]$Assets, [switch]$WithAssets, [switch]$InstallManager, [switch]$UpdateManager, [switch]$UpdateCms, [switch]$InstallCamera, [switch]$WithAir, [string]$Language, [switch]$Themes, [string]$WebsiteTheme, [switch]$Rust, [switch]$SetupBackups, [Parameter(ValueFromRemainingArguments = $true)][string[]]$OtherOptions)
 
-if ($args.Count) { throw "Unknown option: $($args[0])" }
+# Options written as on Linux work too: --website-theme official is -WebsiteTheme official.
+$textOptions = 'GuideMode', 'Language', 'WebsiteTheme'
+$switchOptions = 'Local', 'Update', 'Check', 'Yes', 'Rollback', 'Assets', 'WithAssets', 'InstallManager', 'UpdateManager', 'UpdateCms', 'InstallCamera', 'WithAir', 'Themes', 'Rust', 'SetupBackups'
+$others = @($OtherOptions | Where-Object { $null -ne $_ })
+for ($index = 0; $index -lt $others.Count; $index++) {
+    $name, $value = $others[$index] -split '=', 2
+    $option = if ($name -match '^--[a-z]') { $name -replace '-', '' }
+    if ($option -and $option -in $textOptions) {
+        if ($null -eq $value) { $index++; $value = if ($index -lt $others.Count) { $others[$index] } else { '' } }
+        Set-Variable $option $value
+        $PSBoundParameters[$option] = $value
+    } elseif ($option -and $option -in $switchOptions -and $null -eq $value) {
+        Set-Variable $option ([switch]$true)
+        $PSBoundParameters[$option] = [switch]$true
+    } else {
+        throw "Unknown option: $($others[$index]). Write options like this: plusemu-update -WebsiteTheme official"
+    }
+}
 # The update keeps its own $updateCms, and PowerShell names ignore case.
 $CmsRequested = [bool]$UpdateCms
 if ($PSBoundParameters.ContainsKey('Language') -and (-not $Language -or $Language.StartsWith('-'))) {

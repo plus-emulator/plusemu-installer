@@ -990,6 +990,31 @@ STUB
     folders+=(client/themes/new client/themes/new/css hotel-files/assets/furniture/new)
     (main update)
     converged '<figuredata release/>'
+    release_files=$(declare -f update_main)
+    eval "${release_files/update_main/release_files}"
+    update_main() { # an update that ends with an error after the new files are in place
+        trap finish_update EXIT
+        release_files
+        exit 1
+    }
+    if (main update); then fail 'The failed update must end with an error'; fi
+    converged '<figuredata release/>'
+
+    ( # the installer runs again on the installed hotel
+        for step in select_guide_mode preflight require_processor load_installer_files ask_questions derive_settings install_packages install_toolchains \
+            download_releases setup_database download_hotel_files start_emulator apply_client_themes install_camera install_cms language_apply \
+            configure_web secure_server write_guide install_update_command connect_cloudflare open_guide save_state finish; do
+            eval "$step() { :; }"
+        done
+        is_local() { return 1; }
+        rust_on() { return 1; }
+        air_on() { return 1; }
+        write_client_config() { release_files; }
+        SETUP_SSH=no RECORD=$tmp/access/record
+        record_file() { printf '%s\n' "$RECORD"; }
+        main
+    )
+    converged '<figuredata release/>'
     update_main() { :; }
     files_state >"$tmp/access/files"
     (main update)

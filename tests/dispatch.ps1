@@ -5,7 +5,7 @@ $ast = [Management.Automation.Language.Parser]::ParseFile("$root/install.ps1", [
 if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
 
 # Use the installer's parameters and dispatch without touching Windows services or files.
-$source = $ast.ParamBlock.Extent.Text
+$source = "$($ast.ParamBlock.Attributes.Extent.Text)`n$($ast.ParamBlock.Extent.Text)"
 foreach ($statement in $ast.EndBlock.Statements) {
     if ($statement.Extent.Text -like '$InstallerRepo *') { break }
     $source += "`n" + $statement.Extent.Text
@@ -59,6 +59,21 @@ if ((& $entry -Update -Check -Assets -Yes) -ne 'check assets') { throw 'Asset ch
 if ((& $entry -Update -WithAssets -Check) -ne 'check') { throw 'Legacy asset switch failed' }
 if ((& $entry -Update -Rust -Yes) -ne 'rust') { throw 'Rust switch failed' }
 if ((& $entry -Update -WebsiteTheme official -Yes) -ne 'website theme official') { throw 'Website theme change failed' }
+# Options written as on Linux, passed on by the update command as plain text.
+function Invoke-Entry { & $entry -Update @args }
+if ((Invoke-Entry --website-theme official) -ne 'website theme official') { throw 'The Linux form of -WebsiteTheme failed' }
+if ((Invoke-Entry --website-theme=dusk -Yes) -ne 'website theme dusk') { throw 'The Linux form of -WebsiteTheme with = failed' }
+if ((Invoke-Entry --language nl) -ne 'language') { throw 'The Linux form of -Language failed' }
+if ((Invoke-Entry --check --assets) -ne 'check assets') { throw 'The Linux form of the switches failed' }
+if ((Invoke-Entry -WebsiteTheme atom) -ne 'website theme atom') { throw 'The update command did not pass -WebsiteTheme on' }
+Assert-Rejected { Invoke-Entry --website-theme }
+Assert-Rejected { Invoke-Entry --website-theme habbo }
+Assert-Rejected { Invoke-Entry --website-theme official --themes }
+Assert-Rejected { Invoke-Entry --check=yes }
+foreach ($unknown in '--unknown', 'official', '-Unknown') {
+    $message = try { Invoke-Entry $unknown | Out-Null; 'accepted' } catch { "$_" }
+    if ($message -notlike "Unknown option: $unknown*") { throw "Wrong message for $unknown`: $message" }
+}
 if ((& $entry -InstallCamera) -ne 'camera') { throw 'Camera setup failed' }
 if ((& $entry -Update -InstallManager) -ne 'install manager') { throw 'Manager setup failed' }
 if ((& $entry -Update -Language nl) -ne 'language') { throw 'Language change failed' }
