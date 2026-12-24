@@ -6,7 +6,7 @@ Set up a complete Habbo hotel on your own server with one command. The installer
 - **Volt**, the game client
 - **Atom CMS**, the website and housekeeping
 - **MariaDB**, **PHP** and a web server (**nginx** on Linux, **IIS** on Windows)
-- The hotel files: furniture, clothes, badges and texts (about 550 MB)
+- The hotel files: furniture, clothes, badges and texts (about 720 MB)
 
 Everything runs on your server. Cloudflare sits in front of it to provide HTTPS and to hide your server's IP address.
 
@@ -789,7 +789,7 @@ plusemu-update -UpdateCms
   - Killed after the new emulator was started: it keeps the new version, because players can have been in the hotel. It starts the hotel and says how to go back with `rollback`, and since when progress is lost then.
 - Backs up the database, emulator, client and hotel files to `/var/backups/plusemu/` or `C:\ProgramData\PlusEMU\backups\` (newest 3 kept). When Atom CMS changes, the backup holds the website folder too, without `node_modules`. The backup of an update that changes only the client or Atom Nuxt holds only those folders, without the database. So does the backup of a new [website theme](#website-theme) on a Rust hotel. The newest 3 of these small backups are kept too, and they never replace a backup of the whole hotel. Before the update changes anything, it checks that it can read the whole backup, and that a backup of the whole hotel has the most important files and tables. The backup has a list of checksums (`SHA256SUMS`), which a restore checks first.
 - Installs the new versions and runs the database migrations.
-- Installs the newest hotel files pack (furniture, clothing, effects, badges, texts, icons, sounds, about 550 MB) whenever it changed, so the hotel never misses stock content. Files you added to `hotel-files` stay. The emulator's clothing data (`Config/figuredata.xml`) is replaced by the release's one that matches the pack.
+- Installs the newest hotel files pack (furniture, clothing, effects, badges, texts, icons, sounds, about 720 MB) whenever it changed, so the hotel never misses stock content. Files you added to `hotel-files` stay. The emulator's clothing data (`Config/figuredata.xml`) is replaced by the release's one that matches the pack.
 - Keeps your `Config/` and `configuration/` files and anything you added. New settings are added, your own values stay.
 - With `--update-cms` (Windows: `-UpdateCms`), updates Atom CMS to its newest release. Without it, the update only says when a new Atom CMS release is out. A hotel installed without a saved Atom CMS version gets it too. The installer builds the new version next to the running website, so the website stays online until the new version is ready. Then the emulator and the website stop for the backup. After the backup, it runs the Atom CMS database migrations and puts the new version in place. It keeps your `.env`, `storage` (uploads and logs) and generated logos. It never runs the Atom CMS setup again, so your settings, news and accounts stay. On a [Rust hotel](#rust-website) it builds the housekeeping only. A hotel whose emulator has no `user_currencies` table keeps its Atom CMS version.
 - Replaces your changes to Atom CMS's own files (for example an edited theme file) with the files of the new release. The check and the update say how many files you changed and how many commits of your own the hotel has. On a hotel from an older installer, the number of commits can be unknown. The update backup keeps them.

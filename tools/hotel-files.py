@@ -26,6 +26,7 @@ import json
 import os
 import pathlib
 import posixpath
+import re
 import sys
 import tarfile
 import time
@@ -45,6 +46,8 @@ PACK = 'hotel-files.tar.gz'
 INCLUDE_PREFIXES = ('assets/', 'c_images/', 'gamedata/', 'images/', 'sounds/', 'habbicons/')
 EXCLUDE_SUFFIXES = ('.nitro', '.pdn', '.rar', '.zip', '.sql')
 EXCLUDE_NAMES = ('Thumbs.db', 'desktop.ini')
+# Windows cannot store these names, and one of them makes the whole unpack fail there.
+WINDOWS_REFUSES = re.compile(r'[\x00-\x1f<>:"\\|?*]|[. ](/|$)|(^|/)(con|prn|aux|nul|com[0-9]|lpt[0-9])(\.|/|$)', re.IGNORECASE)
 
 
 def wanted(key):
@@ -52,6 +55,8 @@ def wanted(key):
         return False
     # Files directly under assets/ are the client's own hashed bundles, not hotel files.
     if key.startswith('assets/') and key.count('/') == 1:
+        return False
+    if WINDOWS_REFUSES.search(key):
         return False
     name = posixpath.basename(key)
     return not key.endswith(EXCLUDE_SUFFIXES) and name not in EXCLUDE_NAMES

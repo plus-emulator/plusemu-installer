@@ -1458,7 +1458,7 @@ function Initialize-HotelDatabase {
 }
 
 function Get-HotelFiles {
-    Step 'Downloading the hotel files (furniture, clothes, badges, texts; about 550 MB)'
+    Step 'Downloading the hotel files (furniture, clothes, badges, texts; about 720 MB)'
     $files = Join-Path $HotelRoot 'hotel-files'
     Read-Versions
     $latest = Get-PackVersion
@@ -5477,7 +5477,7 @@ function Update-HotelFiles([switch]$Check) {
     Say ''
     Say 'PlusEMU hotel files update' 'White'
     if ($installed -eq $latest) { Say "  Hotel files: $installed (up to date)" 'Green'; return }
-    Say "  Hotel files: $installed -> $latest (about 550 MB)"
+    Say "  Hotel files: $installed -> $latest (about 720 MB)"
     if ($Check) { Say ''; Say '  Install with: plusemu-update -Assets'; return }
     $free = (New-Object IO.DriveInfo $HotelRoot).AvailableFreeSpace / 1GB
     if ($free -lt 3) { throw "Not enough disk space: $([int]$free) GB free, at least 3 GB needed." }
@@ -5591,7 +5591,7 @@ function Update-Hotel([switch]$Check) {
     }
     if ($updateClient) { Say "  Client (Volt):      $($installed.ClientVersion) -> $latestClient" }
     else { Say "  Client (Volt):      $($installed.ClientVersion) (up to date)" }
-    if ($updateAssets) { Say "  Hotel files:        $($installed.AssetsVersion) -> $latestAssets (about 550 MB)" }
+    if ($updateAssets) { Say "  Hotel files:        $($installed.AssetsVersion) -> $latestAssets (about 720 MB)" }
     else { Say "  Hotel files:        $($installed.AssetsVersion) (up to date)" }
     if (Test-RustBackend) {
         if ($updateRust) { Say "  atom-rust:          $($installed.AtomRust) -> $latestRust" }
