@@ -2129,14 +2129,21 @@ manager_files() {
     for path in "$HOTEL_ROOT"/hotel-files/gamedata/{FigureData,FigureMap,ClothingPending}.json "$HOTEL_ROOT/client/configuration/ui-config.json" "$figure"; do
         if [ -f "$path" ] && [ ! -L "$path" ]; then files+=("$path"); fi
     done
-    chown -h ":$MANAGER_USER" "${folders[@]}"
-    chmod g+w "${folders[@]}"
+    chown -h ":$MANAGER_USER" "${folders[@]}" && chmod g+w "${folders[@]}" || die "Could not give Plus Manager access to the hotel folders."
     # Manager keeps a private umask. Only public uploads need to inherit read access for nginx.
     if ! command -v setfacl > /dev/null || ! find "${uploads[@]}" -name '.*' -prune -o -type d -exec setfacl -P -d -m u:www-data:rx {} +; then
         say "  nginx may not be able to read new Manager uploads. Check filesystem ACL support and run sudo plusemu-update --install-manager."
     fi
-    if [ "${#files[@]}" -gt 0 ]; then chown -h "$MANAGER_USER:$MANAGER_USER" "${files[@]}"; fi
+    if [ "${#files[@]}" -gt 0 ]; then
+        chown -h "$MANAGER_USER:$MANAGER_USER" "${files[@]}" || die "Could not give Plus Manager access to the hotel files."
+    fi
     if [ -f "$figure" ]; then chmod a+r "$figure"; fi
+}
+
+# The installer writes the Manager's folders and files as root, so every run gives them back, also one that fails.
+restore_manager_files() {
+    [ -f "$MANAGER_DIR/.plusemu-installer" ] || return 0
+    (manager_files) || say "  ${yellow}Plus Manager may not be able to change the hotel files. Run: sudo plusemu-update --install-manager${reset}"
 }
 
 # The plus-manager-system command. Plus Manager runs it as root through sudo, so it allows only what the Manager
@@ -6462,6 +6469,7 @@ not_started() { # says what does not run; fails when the emulator is part of it,
 }
 
 finish_update() { # the EXIT trap: undo an unfinished update, start the hotel again and remove temporary files
+    local status=$?
     # A second Ctrl+C must not stop the restore halfway.
     trap '' INT TERM
     rm -rf "${INSTALLER_TMP:-}"
@@ -6469,6 +6477,7 @@ finish_update() { # the EXIT trap: undo an unfinished update, start the hotel ag
     [ "${RECOVERY_FAILED:-0}" = 0 ] || return 0
     if [ -n "${UPDATE_STEP:-}" ] && [ -z "${NOT_STARTED:-}" ]; then recover_update || return 0; fi
     rm -rf "${WORK:-}"
+    if [ "$status" != 0 ]; then restore_manager_files; fi
 }
 
 unfinished_update() { # an update was killed or could not be undone. A service that did not start blocks nothing.
@@ -7279,8 +7288,7 @@ main() {
     if [ "${1:-}" = update ]; then
         shift
         update_main "$@"
-        # An update writes the Manager's folders and files as root, so they get the Manager's access back.
-        if [ -f "$MANAGER_DIR/.plusemu-installer" ] && [[ " $* " != *" --check "* ]]; then manager_files; fi
+        if [[ " $* " != *" --check "* ]]; then restore_manager_files; fi
         return
     fi
     while [ "$#" -gt 0 ]; do
@@ -7413,6 +7421,7 @@ main() {
         INSTALL_MANAGER=no manager_token=
         save_state
     fi
+    restore_manager_files
     finish
 }
 

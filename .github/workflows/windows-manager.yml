@@ -3,6 +3,7 @@ on:
   pull_request:
     paths:
       - install.ps1
+      - tests/dispatch.ps1
       - tests/manager*.ps1
       - tests/update.ps1
       - tests/rust.ps1
@@ -19,6 +20,9 @@ jobs:
     timeout-minutes: 18
     steps:
       - uses: actions/checkout@v7
+      - name: Check command options
+        shell: powershell
+        run: ./tests/dispatch.ps1
       - name: Check prompts and DNS
         shell: powershell
         run: ./tests/manager.ps1
