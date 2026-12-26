@@ -18,7 +18,8 @@ REAL_IP_CONF=$NGINX_DIR/conf.d/cloudflare-real-ip.conf
 SSL_DIR=$TEST_DIR/ssl
 HOTEL_ROOT=$TEST_DIR/hotel
 SITE=$NGINX_DIR/sites-available/hotel.conf
-mkdir -p "$TEST_DIR/fakebin" "$FAKE_DIR" "$NGINX_DIR/conf.d" "$NGINX_DIR/sites-available" "$NGINX_DIR/sites-enabled"
+UNIT_DIR=$TEST_DIR/systemd
+mkdir -p "$UNIT_DIR" "$TEST_DIR/fakebin" "$FAKE_DIR" "$NGINX_DIR/conf.d" "$NGINX_DIR/sites-available" "$NGINX_DIR/sites-enabled"
 for program in systemctl ufw chown; do
     printf '#!/usr/bin/env bash\necho "%s $*" >> "$FAKE_DIR/calls"\n' "$program" > "$TEST_DIR/fakebin/$program"
 done
@@ -112,5 +113,23 @@ done
 refresh_installed_hotel
 [ -d "$HOTEL_ROOT/cms/public/assets/images/generated-logos" ]
 grep -qxF "chown www-data:www-data $HOTEL_ROOT/cms/public/assets/images/generated-logos" "$FAKE_DIR/calls"
+
+# An update lets the emulator survive the end of one of its processes, once and without a restart.
+printf '[Unit]\nDescription=PlusEMU hotel emulator\n\n[Service]\nUser=plusemu\nRestart=always\n' > "$UNIT_DIR/plusemu.service"
+: > "$FAKE_DIR/calls"
+refresh_installed_hotel
+refresh_installed_hotel
+[ "$(sed -n '/^\[Service\]$/,$p' "$UNIT_DIR/plusemu.service")" = $'[Service]\nOOMPolicy=continue\nUser=plusemu\nRestart=always' ]
+[ "$(grep -c '^systemctl' "$FAKE_DIR/calls")" = 1 ]
+grep -qx 'systemctl daemon-reload' "$FAKE_DIR/calls"
+# A service file without a place for the setting gives a warning.
+printf '[Unit]\n' > "$UNIT_DIR/plusemu.service"
+: > "$TEST_DIR/terminal"
+refresh_installed_hotel
+grep -q 'Could not add OOMPolicy=continue' "$TEST_DIR/terminal"
+# An owner's own choice stays.
+printf '[Service]\nOOMPolicy=stop\n' > "$UNIT_DIR/plusemu.service"
+refresh_installed_hotel
+[ "$(cat "$UNIT_DIR/plusemu.service")" = $'[Service]\nOOMPolicy=stop' ]
 
 printf 'Bash web server checks passed\n' >&4
