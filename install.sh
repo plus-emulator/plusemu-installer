@@ -1520,6 +1520,7 @@ WorkingDirectory=$out
 ExecStart="$out/Plus Emulator"
 Restart=always
 RestartSec=5
+OOMPolicy=continue
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=full
@@ -6672,6 +6673,12 @@ restored_client_themes() { # after a restore: the saved choice of client looks i
     remember_client_themes
 }
 
+emulator_memory_policy() { # The emulator restarts its own processes. By default systemd stops the whole service when Linux ends one of them to free memory.
+    local unit=$UNIT_DIR/plusemu.service
+    if [ ! -f "$unit" ] || grep -q '^OOMPolicy=' "$unit"; then return 0; fi
+    sed -i '/^\[Service\]$/a OOMPolicy=continue' "$unit" && grep -q '^OOMPolicy=' "$unit" && systemctl daemon-reload
+}
+
 refresh_installed_hotel() {
     local site=$NGINX_DIR/sites-available/hotel.conf result=0
     add_client_fresh_rule || result=$?
@@ -6689,6 +6696,9 @@ refresh_installed_hotel() {
         say "      ${yellow}Could not add the website cache rules to $site. Nothing was changed there. See $LOG${reset}"
     fi
     website_logo_folder
+    if ! emulator_memory_policy; then
+        say "      ${yellow}Could not add OOMPolicy=continue to $UNIT_DIR/plusemu.service. See $LOG${reset}"
+    fi
     if ! (manager_refresh_services); then
         say "      ${yellow}Plus Manager could not get the hotel's services. Run: sudo plusemu-update --update-manager${reset}"
     fi
